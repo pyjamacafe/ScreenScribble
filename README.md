@@ -52,11 +52,15 @@ Built with **Swift 6**, **AppKit + Core Animation (`CALayer`)** for locked 120Hz
 
 Run one of the commands below in **Terminal** to download the latest release, verify its SHA-256 checksum, install **ScreenScribble.app** into `/Applications`, clear macOS quarantine attributes so Gatekeeper allows first launch, and open the app (see [scripts/install.sh](scripts/install.sh)):
 
-```bash
-# Using curl (built into macOS)
-curl -fsSL https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scripts/install.sh | bash
+Using `curl` (built into macOS):
 
-# Or using wget
+```bash
+curl -fsSL https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scripts/install.sh | bash
+```
+
+Or using `wget`:
+
+```bash
 wget -qO- https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scripts/install.sh | bash
 ```
 
