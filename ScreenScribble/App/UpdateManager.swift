@@ -203,64 +203,64 @@ final class UpdateManager {
         }
     }
 
+    private func fetchLatestRelease() async throws -> GitHubReleaseInfo {
+        var request = URLRequest(url: Self.latestReleaseAPIURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 15
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw UpdateError.network("Unexpected network response.")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw UpdateError.network("GitHub API returned HTTP \(http.statusCode).")
+        }
+
+        let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
+        defaults.set(Date(), forKey: DefaultsKey.lastUpdateCheckDate)
+
+        guard let latestVersion = SemanticVersion(dto.tag_name) else {
+            throw UpdateError.network("Could not parse release version '\(dto.tag_name)'.")
+        }
+        guard let zipAsset = dto.assets.first(where: { $0.name.hasSuffix(".zip") }),
+              let zipURL = URL(string: zipAsset.browser_download_url),
+              let htmlURL = URL(string: dto.html_url) else {
+            throw UpdateError.network("Release \(dto.tag_name) is still building or missing its .zip asset.")
+        }
+
+        let checksumURL = dto.assets
+            .first(where: { $0.name.localizedCaseInsensitiveContains("SHA256") })
+            .flatMap { URL(string: $0.browser_download_url) }
+
+        return GitHubReleaseInfo(
+            tagName: dto.tag_name,
+            version: latestVersion,
+            htmlURL: htmlURL,
+            zipDownloadURL: zipURL,
+            zipAssetName: zipAsset.name,
+            checksumURL: checksumURL,
+            releaseNotes: dto.body ?? ""
+        )
+    }
+
     func checkForUpdates(userInitiated: Bool) async {
         guard !isBusy else { return }
         if userInitiated {
             status = .checking
         }
 
-        var request = URLRequest(url: Self.latestReleaseAPIURL)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 15
-
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                if userInitiated { status = .failed("Unexpected network response.") }
-                return
-            }
-            guard (200...299).contains(http.statusCode) else {
+            let info = try await fetchLatestRelease()
+            guard let currentVersion = SemanticVersion(currentVersionString) else {
                 if userInitiated {
-                    status = .failed("GitHub API returned HTTP \(http.statusCode).")
+                    status = .failed("Could not parse current version '\(currentVersionString)'.")
                 }
                 return
             }
 
-            let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
-            defaults.set(Date(), forKey: DefaultsKey.lastUpdateCheckDate)
-
-            guard let latestVersion = SemanticVersion(dto.tag_name),
-                  let currentVersion = SemanticVersion(currentVersionString) else {
-                if userInitiated {
-                    status = .failed("Could not parse release version '\(dto.tag_name)'.")
-                }
-                return
-            }
-
-            if latestVersion > currentVersion {
-                guard let zipAsset = dto.assets.first(where: { $0.name.hasSuffix(".zip") }),
-                      let zipURL = URL(string: zipAsset.browser_download_url),
-                      let htmlURL = URL(string: dto.html_url) else {
-                    if userInitiated {
-                        status = .failed("Release \(dto.tag_name) is still building or missing its .zip asset.")
-                    }
-                    return
-                }
-
-                let checksumURL = dto.assets
-                    .first(where: { $0.name.localizedCaseInsensitiveContains("SHA256") })
-                    .flatMap { URL(string: $0.browser_download_url) }
-
-                let info = GitHubReleaseInfo(
-                    tagName: dto.tag_name,
-                    version: latestVersion,
-                    htmlURL: htmlURL,
-                    zipDownloadURL: zipURL,
-                    zipAssetName: zipAsset.name,
-                    checksumURL: checksumURL,
-                    releaseNotes: dto.body ?? ""
-                )
+            if info.version > currentVersion {
                 status = .updateAvailable(info)
             } else {
                 if userInitiated {
@@ -278,22 +278,32 @@ final class UpdateManager {
         }
     }
 
-    /// Downloads the latest release `.zip`, verifies SHA-256 (when published), strips quarantine xattr,
-    /// swaps the installed `.app` atomically, and relaunches ScreenScribble.
+    /// Always resolves the newest GitHub release before downloading, verifies SHA-256 (when published),
+    /// strips quarantine xattr, swaps the installed `.app` atomically, and relaunches ScreenScribble.
     func installAndRelaunch(_ release: GitHubReleaseInfo) async {
         guard !isBusy else { return }
-        status = .installing("Downloading \(release.tagName)…")
+        status = .installing("Checking latest release…")
+
+        // If a newer release shipped since this button was shown, jump directly to it instead of updating incrementally.
+        let targetRelease: GitHubReleaseInfo
+        if let latest = try? await fetchLatestRelease(), latest.version > release.version {
+            targetRelease = latest
+        } else {
+            targetRelease = release
+        }
+
+        status = .installing("Downloading \(targetRelease.tagName)…")
 
         let fm = FileManager.default
         let stagingDir = fm.temporaryDirectory.appendingPathComponent("ScreenScribbleUpdate-\(UUID().uuidString)", isDirectory: true)
-        let zipDest = stagingDir.appendingPathComponent(release.zipAssetName)
+        let zipDest = stagingDir.appendingPathComponent(targetRelease.zipAssetName)
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
 
         do {
             try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
             // 1. Download release ZIP
-            let (downloadedTempURL, zipResponse) = try await session.download(from: release.zipDownloadURL)
+            let (downloadedTempURL, zipResponse) = try await session.download(from: targetRelease.zipDownloadURL)
             guard let http = zipResponse as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw UpdateError.downloadFailed
             }
@@ -303,12 +313,12 @@ final class UpdateManager {
             try fm.moveItem(at: downloadedTempURL, to: zipDest)
 
             // 2. Verify SHA-256 checksum if SHA256.txt asset exists on the release
-            if let checksumURL = release.checksumURL {
+            if let checksumURL = targetRelease.checksumURL {
                 status = .installing("Verifying SHA-256 checksum…")
                 let (checksumData, checksumResp) = try await session.data(from: checksumURL)
                 if let csHTTP = checksumResp as? HTTPURLResponse, (200...299).contains(csHTTP.statusCode),
                    let checksumText = String(data: checksumData, encoding: .utf8),
-                   let expectedDigest = ChecksumParser.expectedSHA256(for: release.zipAssetName, in: checksumText) {
+                   let expectedDigest = ChecksumParser.expectedSHA256(for: targetRelease.zipAssetName, in: checksumText) {
                     let actualDigest = try Self.sha256Hex(of: zipDest)
                     guard actualDigest == expectedDigest else {
                         throw UpdateError.checksumMismatch
@@ -317,7 +327,7 @@ final class UpdateManager {
             }
 
             // 3. Extract archive using macOS ditto (preserves bundle signatures & symlinks)
-            status = .installing("Extracting \(release.tagName)…")
+            status = .installing("Extracting \(targetRelease.tagName)…")
             try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipDest.path, extractDir.path])
 
             let extractedApp = extractDir.appendingPathComponent("ScreenScribble.app", isDirectory: true)
@@ -351,8 +361,8 @@ final class UpdateManager {
             }
 
             // 6. Launch detached swap-and-relaunch helper and terminate current process
-            status = .installing("Relaunching \(release.tagName)…")
-            defaults.set(release.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
+            status = .installing("Relaunching \(targetRelease.tagName)…")
+            defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
             defaults.synchronize()
 
             try launchSwapScript(
@@ -460,6 +470,7 @@ final class UpdateManager {
     }
 
     private enum UpdateError: LocalizedError {
+        case network(String)
         case downloadFailed
         case checksumMismatch
         case appBundleNotFound
@@ -469,6 +480,8 @@ final class UpdateManager {
 
         var errorDescription: String? {
             switch self {
+            case .network(let message):
+                return message
             case .downloadFailed:
                 return "Failed to download the release archive from GitHub."
             case .checksumMismatch:
