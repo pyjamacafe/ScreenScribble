@@ -152,6 +152,20 @@ final class UpdateManager {
         isChecking || isInstalling
     }
 
+    /// Title shown directly in the menu bar dropdown.
+    var menuItemTitle: String {
+        switch status {
+        case .updateAvailable(let release):
+            return "Update to \(release.tagName)"
+        case .checking:
+            return "Checking for Update…"
+        case .installing(let step):
+            return step
+        case .idle, .upToDate, .justUpdated, .failed:
+            return "Check for Update"
+        }
+    }
+
     init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
         self.defaults = defaults
         self.session = session
@@ -171,11 +185,17 @@ final class UpdateManager {
         }
     }
 
-    /// Performs a single lightweight check on launch if automatic checks are enabled and at least 24h have elapsed.
+    /// Performs a lightweight silent check on launch if automatic checks are enabled.
     func checkOnLaunchIfNeeded() {
-        guard checkAutomatically else { return }
+        checkIfStale(minimumInterval: 60 * 10)
+    }
+
+    /// Performs a silent background check if automatic checks are enabled and `minimumInterval` has elapsed.
+    func checkIfStale(minimumInterval: TimeInterval = 60 * 30) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard checkAutomatically, !isBusy else { return }
         if let lastCheck = defaults.object(forKey: DefaultsKey.lastUpdateCheckDate) as? Date,
-           Date().timeIntervalSince(lastCheck) < 60 * 60 * 24 {
+           Date().timeIntervalSince(lastCheck) < minimumInterval {
             return
         }
         Task {
@@ -245,6 +265,8 @@ final class UpdateManager {
             } else {
                 if userInitiated {
                     status = .upToDate(currentVersion: currentVersionString)
+                } else if case .justUpdated = status {
+                    // Preserve the post-update banner in Settings
                 } else {
                     status = .idle
                 }

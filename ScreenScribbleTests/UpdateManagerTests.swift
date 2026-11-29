@@ -45,4 +45,35 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertNotNil(parsed, "CFBundleShortVersionString '\(shortVersion ?? "")' must be valid SemVer")
         XCTAssertGreaterThanOrEqual(parsed!, SemanticVersion("1.2.0")!)
     }
+
+    @MainActor
+    func testMenuItemTitleReflectsUpdateAvailability() {
+        let suiteName = "com.screenscribble.tests.updater.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = UpdateManager(defaults: defaults)
+        XCTAssertEqual(manager.menuItemTitle, "Check for Update")
+
+        manager.status = .upToDate(currentVersion: "1.3.4")
+        XCTAssertEqual(manager.menuItemTitle, "Check for Update")
+
+        manager.status = .checking
+        XCTAssertEqual(manager.menuItemTitle, "Checking for Update…")
+
+        let release = GitHubReleaseInfo(
+            tagName: "v1.4.0",
+            version: SemanticVersion("1.4.0")!,
+            htmlURL: URL(string: "https://github.com/pyjamacafe/ScreenScribble/releases/tag/v1.4.0")!,
+            zipDownloadURL: URL(string: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v1.4.0/ScreenScribble-v1.4.0-macos27-arm64.zip")!,
+            zipAssetName: "ScreenScribble-v1.4.0-macos27-arm64.zip",
+            checksumURL: nil,
+            releaseNotes: ""
+        )
+        manager.status = .updateAvailable(release)
+        XCTAssertEqual(manager.menuItemTitle, "Update to v1.4.0")
+
+        manager.status = .installing("Downloading v1.4.0…")
+        XCTAssertEqual(manager.menuItemTitle, "Downloading v1.4.0…")
+    }
 }

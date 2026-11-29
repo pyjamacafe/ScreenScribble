@@ -48,6 +48,7 @@ struct ScreenScribbleApp: App {
             menuBarContent
                 .onAppear {
                     wireSettingsAction()
+                    controller.updateManager.checkIfStale()
                 }
         }
         .menuBarExtraStyle(.menu)
@@ -254,31 +255,20 @@ struct ScreenScribbleApp: App {
 
         Divider()
 
-        if let release = controller.updateManager.availableRelease {
-            Menu("Update Available (\(release.tagName))") {
-                Button("Install \(release.tagName) & Relaunch") {
-                    wireSettingsAction()
-                    state.onOpenSettings?()
-                    Task {
-                        await controller.updateManager.installAndRelaunch(release)
-                    }
+        Button(controller.updateManager.menuItemTitle) {
+            wireSettingsAction()
+            state.onOpenSettings?()
+            if let release = controller.updateManager.availableRelease {
+                Task {
+                    await controller.updateManager.installAndRelaunch(release)
                 }
-                .disabled(controller.updateManager.isBusy)
-
-                Button("View Release Notes on GitHub…") {
-                    controller.updateManager.openReleasesPage()
-                }
-            }
-        } else {
-            Button(controller.updateManager.isInstalling ? "Installing Update…" : (controller.updateManager.isChecking ? "Checking for Updates…" : "Check for Updates…")) {
-                wireSettingsAction()
-                state.onOpenSettings?()
+            } else {
                 Task {
                     await controller.updateManager.checkForUpdates(userInitiated: true)
                 }
             }
-            .disabled(controller.updateManager.isBusy)
         }
+        .disabled(controller.updateManager.isBusy)
 
         Button("Settings…") {
             wireSettingsAction()
