@@ -282,13 +282,22 @@ final class AnnotationCanvasView: NSView {
         addCursorRect(bounds, cursor: ToolCursorFactory.cursor(for: state))
     }
 
-    /// Commits any in-flight Pen/Sharpie/Eraser gesture cleanly when entering pass-through (e.g., releasing Fn).
+    /// Commits any in-flight Pen/Sharpie/Eraser gesture cleanly (e.g., on mouseUp, entering pass-through,
+    /// or recovering from a dropped mouseUp over Sidecar).
     func finishActiveGestureIfNeeded() {
         let scale = window?.backingScaleFactor ?? 2.0
 
         if isDrawingPen {
             isDrawingPen = false
             strokeBuilder.finish()
+            guard !strokeBuilder.points.isEmpty else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                activePenLayer.path = nil
+                CATransaction.commit()
+                return
+            }
+
             let committed = CommittedStroke(
                 kind: .pen,
                 points: strokeBuilder.points,
@@ -308,6 +317,14 @@ final class AnnotationCanvasView: NSView {
         } else if isDrawingSharpie {
             isDrawingSharpie = false
             strokeBuilder.finish()
+            guard !strokeBuilder.points.isEmpty else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                activeSharpieLayer.setPath(nil)
+                CATransaction.commit()
+                return
+            }
+
             let committed = CommittedStroke(
                 kind: .sharpie,
                 points: strokeBuilder.points,
@@ -326,6 +343,7 @@ final class AnnotationCanvasView: NSView {
                 redoStack.removeAll()
                 onHistoryStateChanged?()
             } else {
+                // Pure GPU Core Animation fade (0% CPU, no timer/displayLink loop)
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 fadingSharpies.append(committed)
@@ -349,6 +367,75 @@ final class AnnotationCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        handlePointerDown(at: pt)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        handlePointerDragged(at: pt)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        handlePointerUp()
+    }
+
+    func handlePointerDown(at pt: CGPoint) {
+        // If Sidecar dropped a prior mouseUp during palm-rejection recovery, commit the
+        // previous in-flight stroke instead of silently discarding it.
+        if isDrawingPen || isDrawingSharpie || isErasing {
+            finishActiveGestureIfNeeded()
+        }
+        beginStroke(at: pt)
+    }
+
+    func handlePointerDragged(at pt: CGPoint) {
+        switch state.activeTool {
+        case .pen:
+            // Auto-recover if Sidecar delivers mouseDragged without a preceding mouseDown
+            // (e.g., after iPadOS palm-rejection reset or secondary-display focus handoff).
+            if !isDrawingPen {
+                beginStroke(at: pt)
+                return
+            }
+            if strokeBuilder.append(pt) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                activePenLayer.path = strokeBuilder.path
+                CATransaction.commit()
+            }
+
+        case .sharpie:
+            if !isDrawingSharpie {
+                beginStroke(at: pt)
+                return
+            }
+            if strokeBuilder.append(pt) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                activeSharpieLayer.setPath(strokeBuilder.path)
+                CATransaction.commit()
+            }
+
+        case .eraser:
+            if !isErasing {
+                beginStroke(at: pt)
+                return
+            }
+            let start = lastEraserPoint ?? pt
+            eraseStrokes(from: start, to: pt)
+            lastEraserPoint = pt
+
+        case .focus:
+            updateFocus(at: pt)
+        }
+    }
+
+    func handlePointerUp() {
+        guard state.activeTool != .focus else { return }
+        finishActiveGestureIfNeeded()
+    }
+
+    private func beginStroke(at pt: CGPoint) {
         let scale = window?.backingScaleFactor ?? 2.0
 
         switch state.activeTool {
@@ -387,116 +474,42 @@ final class AnnotationCanvasView: NSView {
         }
     }
 
-    override func mouseDragged(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        switch state.activeTool {
-        case .pen:
-            guard isDrawingPen else { return }
-            if strokeBuilder.append(pt) {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                activePenLayer.path = strokeBuilder.path
-                CATransaction.commit()
-            }
-
-        case .sharpie:
-            guard isDrawingSharpie else { return }
-            if strokeBuilder.append(pt) {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                activeSharpieLayer.setPath(strokeBuilder.path)
-                CATransaction.commit()
-            }
-
-        case .eraser:
-            guard isErasing else { return }
-            let start = lastEraserPoint ?? pt
-            eraseStrokes(from: start, to: pt)
-            lastEraserPoint = pt
-
-        case .focus:
-            updateFocus(at: pt)
-        }
+    // Absorb stray secondary clicks, palm multi-touch gestures, and Apple Pencil mode-change events
+    // while actively annotating so Sidecar palm contacts or accidental squeezes don't disrupt strokes.
+    override func rightMouseDown(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.rightMouseDown(with: event); return }
     }
 
-    override func mouseUp(with event: NSEvent) {
-        let scale = window?.backingScaleFactor ?? 2.0
+    override func rightMouseDragged(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.rightMouseDragged(with: event); return }
+    }
 
-        switch state.activeTool {
-        case .pen:
-            guard isDrawingPen else { return }
-            isDrawingPen = false
-            strokeBuilder.finish()
+    override func rightMouseUp(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.rightMouseUp(with: event); return }
+    }
 
-            let committed = CommittedStroke(
-                kind: .pen,
-                points: strokeBuilder.points,
-                lineWidth: state.penWidth.points,
-                color: state.penColor.cgColor,
-                contentsScale: scale
-            )
+    override func otherMouseDown(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.otherMouseDown(with: event); return }
+    }
 
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            strokes.append(committed)
-            committedStrokesLayer.addSublayer(committed.layer)
-            activePenLayer.path = nil
-            CATransaction.commit()
+    override func magnify(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.magnify(with: event); return }
+    }
 
-            undoStack.append(.addStroke(committed))
-            redoStack.removeAll()
-            onHistoryStateChanged?()
+    override func smartMagnify(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.smartMagnify(with: event); return }
+    }
 
-        case .sharpie:
-            guard isDrawingSharpie else { return }
-            isDrawingSharpie = false
-            strokeBuilder.finish()
+    override func rotate(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.rotate(with: event); return }
+    }
 
-            let committed = CommittedStroke(
-                kind: .sharpie,
-                points: strokeBuilder.points,
-                lineWidth: SharpieStrokeLayer.baseLineWidth,
-                color: state.sharpieColor.cgColor,
-                contentsScale: scale
-            )
+    override func swipe(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.swipe(with: event); return }
+    }
 
-            if state.sharpiePersistent {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                strokes.append(committed)
-                committedStrokesLayer.addSublayer(committed.layer)
-                activeSharpieLayer.setPath(nil)
-                CATransaction.commit()
-
-                undoStack.append(.addStroke(committed))
-                redoStack.removeAll()
-                onHistoryStateChanged?()
-            } else {
-                // Pure GPU Core Animation fade (0% CPU, no timer/displayLink loop)
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                fadingSharpies.append(committed)
-                fadingSharpiesLayer.addSublayer(committed.layer)
-                activeSharpieLayer.setPath(nil)
-                CATransaction.commit()
-
-                animateAndExpireFadingSharpie(committed, duration: state.sharpieFadeDuration)
-                onHistoryStateChanged?()
-            }
-
-        case .eraser:
-            isErasing = false
-            lastEraserPoint = nil
-            if !pendingErasedBatch.isEmpty {
-                undoStack.append(.eraseStrokes(pendingErasedBatch))
-                redoStack.removeAll()
-                pendingErasedBatch.removeAll(keepingCapacity: true)
-                onHistoryStateChanged?()
-            }
-
-        case .focus:
-            break
-        }
+    override func changeMode(with event: NSEvent) {
+        guard !state.effectivePassThrough else { super.changeMode(with: event); return }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -517,8 +530,12 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard state.activeTool == .focus, !state.effectivePassThrough else {
+        guard !state.effectivePassThrough else {
             super.scrollWheel(with: event)
+            return
+        }
+        guard state.activeTool == .focus else {
+            // Absorb accidental 2-finger / palm scroll events on Sidecar while drawing.
             return
         }
         let delta = event.scrollingDeltaY

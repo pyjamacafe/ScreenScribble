@@ -257,4 +257,51 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertEqual(state.activeTool, .focus)
         XCTAssertTrue(showedOverlay)
     }
+
+    @MainActor
+    func testSidecarCanvasRecoversFromMissedMouseDownAndMissedMouseUp() {
+        let suiteName = "com.screenscribble.tests.sidecar.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.activeTool = .pen
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+
+        // 1. Missed mouseDown (Sidecar palm-rejection recovery sends mouseDragged directly)
+        canvas.handlePointerDragged(at: CGPoint(x: 20, y: 20))
+        canvas.handlePointerDragged(at: CGPoint(x: 60, y: 40))
+        canvas.handlePointerUp()
+        XCTAssertTrue(canvas.hasStrokes)
+        XCTAssertTrue(canvas.canUndo)
+
+        // 2. Missed mouseUp before next mouseDown commits the first in-flight stroke instead of discarding it
+        canvas.clearAll(recordUndo: false)
+        XCTAssertFalse(canvas.hasStrokes)
+        canvas.handlePointerDown(at: CGPoint(x: 10, y: 10))
+        canvas.handlePointerDragged(at: CGPoint(x: 50, y: 10))
+        // Next stroke begins without an intervening mouseUp
+        canvas.handlePointerDown(at: CGPoint(x: 10, y: 100))
+        canvas.handlePointerDragged(at: CGPoint(x: 50, y: 100))
+        canvas.handlePointerUp()
+
+        // Undo removes stroke #2 while stroke #1 remains intact; second undo removes stroke #1
+        canvas.undo()
+        XCTAssertTrue(canvas.hasStrokes)
+        canvas.undo()
+        XCTAssertFalse(canvas.hasStrokes)
+
+        // 3. Sharpie & Eraser also auto-recover when mouseDown is missed
+        state.activeTool = .sharpie
+        state.sharpiePersistent = true
+        canvas.handlePointerDragged(at: CGPoint(x: 100, y: 100))
+        canvas.handlePointerDragged(at: CGPoint(x: 180, y: 100))
+        canvas.handlePointerUp()
+        XCTAssertTrue(canvas.hasStrokes)
+
+        state.activeTool = .eraser
+        canvas.handlePointerDragged(at: CGPoint(x: 140, y: 100))
+        canvas.handlePointerUp()
+        XCTAssertFalse(canvas.hasStrokes)
+    }
 }
