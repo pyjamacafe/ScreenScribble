@@ -97,6 +97,19 @@ private struct GeneralSettingsPane: View {
                     }
                 }
 
+                Toggle(isOn: $state.pencilOnlyMode) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Apple Pencil / Stylus Only")
+                        Text(
+                            state.pencilOnlyMode
+                                ? "Canvas only accepts Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored on the canvas."
+                                : "Automatic Pencil Lock still ignores non-stylus events whenever Apple Pencil is detected on Sidecar."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
                 Toggle(isOn: Binding(
                     get: { state.isToolbarVisible },
                     set: { state.setToolbarVisible($0) }

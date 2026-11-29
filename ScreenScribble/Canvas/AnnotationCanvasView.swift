@@ -39,6 +39,12 @@ final class AnnotationCanvasView: NSView {
     private var lastEraserPoint: CGPoint?
     private var pendingErasedBatch: [(stroke: CommittedStroke, index: Int)] = []
 
+    // Apple Pencil / stylus lock state (auto-ignores non-stylus input while Pencil is active/nearby)
+    static let pencilLockGraceInterval: TimeInterval = 1.5
+    private var isStylusInProximity: Bool = false
+    private var lastStylusEventTimestamp: TimeInterval?
+    private var activeGestureIsStylus: Bool = false
+
     // Tracking area enabled ONLY when Focus tool is active and visible (0 idle events otherwise)
     private var focusTrackingArea: NSTrackingArea?
 
@@ -175,6 +181,9 @@ final class AnnotationCanvasView: NSView {
         isDrawingPen = false
         isDrawingSharpie = false
         isErasing = false
+        activeGestureIsStylus = false
+        isStylusInProximity = false
+        lastStylusEventTimestamp = nil
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
 
@@ -286,6 +295,7 @@ final class AnnotationCanvasView: NSView {
     /// or recovering from a dropped mouseUp over Sidecar).
     func finishActiveGestureIfNeeded() {
         let scale = window?.backingScaleFactor ?? 2.0
+        defer { activeGestureIsStylus = false }
 
         if isDrawingPen {
             isDrawingPen = false
@@ -365,36 +375,85 @@ final class AnnotationCanvasView: NSView {
         }
     }
 
+    func isPencilLockActive(at timestamp: TimeInterval) -> Bool {
+        if isStylusInProximity { return true }
+        if let last = lastStylusEventTimestamp, (timestamp - last) < Self.pencilLockGraceInterval {
+            return true
+        }
+        return false
+    }
+
+    func shouldAcceptDrawingPointer(isStylus: Bool, at timestamp: TimeInterval) -> Bool {
+        if isStylus {
+            lastStylusEventTimestamp = timestamp
+            return true
+        }
+        if state.pencilOnlyMode {
+            return false
+        }
+        if activeGestureIsStylus && (isDrawingPen || isDrawingSharpie || isErasing) {
+            return false
+        }
+        return !isPencilLockActive(at: timestamp)
+    }
+
+    override func tabletProximity(with event: NSEvent) {
+        handleTabletProximity(isEntering: event.isEnteringProximity, at: event.timestamp)
+    }
+
+    override func tabletPoint(with event: NSEvent) {
+        lastStylusEventTimestamp = event.timestamp
+    }
+
+    func handleTabletProximity(isEntering: Bool, at timestamp: TimeInterval) {
+        isStylusInProximity = isEntering
+        if isEntering {
+            lastStylusEventTimestamp = timestamp
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        handlePointerDown(at: pt)
+        handlePointerDown(at: pt, isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
     }
 
     override func mouseDragged(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        handlePointerDragged(at: pt)
+        handlePointerDragged(at: pt, isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
     }
 
     override func mouseUp(with event: NSEvent) {
-        handlePointerUp()
+        handlePointerUp(isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
     }
 
-    func handlePointerDown(at pt: CGPoint) {
+    func handlePointerDown(at pt: CGPoint, isStylus: Bool = false, timestamp: TimeInterval = 0) {
+        if state.activeTool != .focus {
+            guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        } else if isStylus {
+            lastStylusEventTimestamp = timestamp
+        }
+
         // If Sidecar dropped a prior mouseUp during palm-rejection recovery, commit the
         // previous in-flight stroke instead of silently discarding it.
         if isDrawingPen || isDrawingSharpie || isErasing {
             finishActiveGestureIfNeeded()
         }
-        beginStroke(at: pt)
+        beginStroke(at: pt, isStylus: isStylus)
     }
 
-    func handlePointerDragged(at pt: CGPoint) {
+    func handlePointerDragged(at pt: CGPoint, isStylus: Bool = false, timestamp: TimeInterval = 0) {
+        if state.activeTool != .focus {
+            guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        } else if isStylus {
+            lastStylusEventTimestamp = timestamp
+        }
+
         switch state.activeTool {
         case .pen:
             // Auto-recover if Sidecar delivers mouseDragged without a preceding mouseDown
             // (e.g., after iPadOS palm-rejection reset or secondary-display focus handoff).
             if !isDrawingPen {
-                beginStroke(at: pt)
+                beginStroke(at: pt, isStylus: isStylus)
                 return
             }
             if strokeBuilder.append(pt) {
@@ -406,7 +465,7 @@ final class AnnotationCanvasView: NSView {
 
         case .sharpie:
             if !isDrawingSharpie {
-                beginStroke(at: pt)
+                beginStroke(at: pt, isStylus: isStylus)
                 return
             }
             if strokeBuilder.append(pt) {
@@ -418,7 +477,7 @@ final class AnnotationCanvasView: NSView {
 
         case .eraser:
             if !isErasing {
-                beginStroke(at: pt)
+                beginStroke(at: pt, isStylus: isStylus)
                 return
             }
             let start = lastEraserPoint ?? pt
@@ -430,13 +489,17 @@ final class AnnotationCanvasView: NSView {
         }
     }
 
-    func handlePointerUp() {
+    func handlePointerUp(isStylus: Bool = false, timestamp: TimeInterval = 0) {
+        if isStylus {
+            lastStylusEventTimestamp = timestamp
+        }
         guard state.activeTool != .focus else { return }
         finishActiveGestureIfNeeded()
     }
 
-    private func beginStroke(at pt: CGPoint) {
+    private func beginStroke(at pt: CGPoint, isStylus: Bool) {
         let scale = window?.backingScaleFactor ?? 2.0
+        activeGestureIsStylus = isStylus
 
         switch state.activeTool {
         case .pen:

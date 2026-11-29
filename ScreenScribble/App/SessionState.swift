@@ -578,6 +578,7 @@ final class SessionState {
         static let focusRadius = "focusRadius"
         static let focusDimOpacity = "focusDimOpacity"
         static let autoClearOnHide = "autoClearOnHide"
+        static let pencilOnlyMode = "pencilOnlyMode"
         static let defaultBoardStyle = "defaultBoardStyle"
         static let fnKeyMode = "fnKeyMode"
         static let globalHotkey = "globalHotkey"
@@ -686,6 +687,12 @@ final class SessionState {
 
     var autoClearOnHide: Bool {
         didSet { defaults.set(autoClearOnHide, forKey: DefaultsKey.autoClearOnHide) }
+    }
+
+    /// When enabled, canvas drawing strictly accepts stylus/Apple Pencil (`.tabletPoint`) input
+    /// and ignores non-stylus mouse/trackpad clicks.
+    var pencilOnlyMode: Bool {
+        didSet { defaults.set(pencilOnlyMode, forKey: DefaultsKey.pencilOnlyMode) }
     }
 
     /// Preferred board backdrop when toggling Board Mode on from transparent (light whiteboard or dark blackboard).
@@ -846,6 +853,7 @@ final class SessionState {
         let savedDim = defaults.double(forKey: DefaultsKey.focusDimOpacity)
         self.focusDimOpacity = savedDim > 0 ? min(max(savedDim, 0.20), 0.90) : 0.62
         self.autoClearOnHide = defaults.bool(forKey: DefaultsKey.autoClearOnHide)
+        self.pencilOnlyMode = defaults.bool(forKey: DefaultsKey.pencilOnlyMode)
         let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardMode.init(rawValue:))
         self.preferredBoardStyle = (savedBoard == .blackboard) ? .blackboard : .whiteboard
         self.fnKeyMode = defaults.string(forKey: DefaultsKey.fnKeyMode).flatMap(FnKeyMode.init(rawValue:)) ?? .passThrough

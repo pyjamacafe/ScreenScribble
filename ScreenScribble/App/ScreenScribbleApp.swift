@@ -253,6 +253,11 @@ struct ScreenScribbleApp: App {
             set: { state.autoClearOnHide = $0 }
         ))
 
+        Toggle("Apple Pencil / Stylus Only", isOn: Binding(
+            get: { state.pencilOnlyMode },
+            set: { state.pencilOnlyMode = $0 }
+        ))
+
         Divider()
 
         Button(controller.updateManager.menuItemTitle) {

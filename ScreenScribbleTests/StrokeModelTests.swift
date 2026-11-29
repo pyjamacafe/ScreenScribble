@@ -304,4 +304,67 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp()
         XCTAssertFalse(canvas.hasStrokes)
     }
+
+    @MainActor
+    func testAutomaticPencilLockAndPencilOnlyMode() {
+        let suiteName = "com.screenscribble.tests.pencillock.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.activeTool = .pen
+        XCTAssertFalse(state.pencilOnlyMode)
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+
+        // 1. Stylus enters proximity -> non-stylus pointer events are ignored
+        canvas.handleTabletProximity(isEntering: true, at: 10.0)
+        XCTAssertTrue(canvas.isPencilLockActive(at: 10.1))
+        canvas.handlePointerDown(at: CGPoint(x: 50, y: 50), isStylus: false, timestamp: 10.1)
+        canvas.handlePointerDragged(at: CGPoint(x: 100, y: 50), isStylus: false, timestamp: 10.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 10.3)
+        XCTAssertFalse(canvas.hasStrokes)
+
+        // 2. Stylus draws cleanly while in proximity; mid-stroke non-stylus events are ignored;
+        //    non-stylus mouseUp still commits the active stylus stroke safely (Sidecar quirk).
+        canvas.handlePointerDown(at: CGPoint(x: 20, y: 20), isStylus: true, timestamp: 10.5)
+        canvas.handlePointerDragged(at: CGPoint(x: 60, y: 20), isStylus: true, timestamp: 10.6)
+        canvas.handlePointerDown(at: CGPoint(x: 400, y: 400), isStylus: false, timestamp: 10.65)
+        canvas.handlePointerDragged(at: CGPoint(x: 450, y: 400), isStylus: false, timestamp: 10.68)
+        canvas.handlePointerUp(isStylus: false, timestamp: 10.7)
+        XCTAssertTrue(canvas.hasStrokes)
+        canvas.undo()
+        XCTAssertFalse(canvas.hasStrokes)
+
+        // 3. After leaving proximity, grace window still blocks non-stylus events, then releases
+        canvas.handleTabletProximity(isEntering: false, at: 11.0)
+        XCTAssertTrue(canvas.isPencilLockActive(at: 11.5))
+        canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 11.5)
+        canvas.handlePointerDragged(at: CGPoint(x: 80, y: 30), isStylus: false, timestamp: 11.6)
+        canvas.handlePointerUp(isStylus: false, timestamp: 11.7)
+        XCTAssertFalse(canvas.hasStrokes)
+
+        // Past grace window (10.6 + 1.5 = 12.1), mouse/trackpad works again
+        XCTAssertFalse(canvas.isPencilLockActive(at: 13.0))
+        canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 13.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 80, y: 30), isStylus: false, timestamp: 13.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 13.2)
+        XCTAssertTrue(canvas.hasStrokes)
+
+        // 4. Strict Pencil / Stylus Only mode persists and ignores non-stylus input unconditionally
+        canvas.clearAll(recordUndo: false)
+        state.pencilOnlyMode = true
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertTrue(reloaded.pencilOnlyMode)
+
+        canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 50.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 90, y: 30), isStylus: false, timestamp: 50.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 50.2)
+        XCTAssertFalse(canvas.hasStrokes)
+
+        canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: true, timestamp: 51.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 90, y: 30), isStylus: true, timestamp: 51.1)
+        canvas.handlePointerUp(isStylus: true, timestamp: 51.2)
+        XCTAssertTrue(canvas.hasStrokes)
+    }
 }
