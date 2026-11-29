@@ -17,7 +17,9 @@ final class CanvasPanel: NSPanel {
         level = .mainMenu
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
-        backgroundColor = .clear
+        // Barely non-zero alpha (rounds to 0 visually) ensures WindowServer never treats
+        // transparent areas on secondary / Sidecar displays as click-through holes.
+        backgroundColor = NSColor(white: 0, alpha: 0.001)
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false

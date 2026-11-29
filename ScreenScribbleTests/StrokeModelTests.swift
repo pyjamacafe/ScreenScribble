@@ -351,6 +351,16 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: false, timestamp: 13.2)
         XCTAssertTrue(canvas.hasStrokes)
 
+        // 3b. Dropped proximity-exit packet (isEntering: true with no matching false) still auto-expires
+        canvas.clearAll(recordUndo: false)
+        canvas.handleTabletProximity(isEntering: true, at: 20.0)
+        XCTAssertTrue(canvas.isPencilLockActive(at: 20.5))
+        XCTAssertFalse(canvas.isPencilLockActive(at: 22.0))
+        canvas.handlePointerDown(at: CGPoint(x: 40, y: 40), isStylus: false, timestamp: 22.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 90, y: 40), isStylus: false, timestamp: 22.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 22.2)
+        XCTAssertTrue(canvas.hasStrokes)
+
         // 4. Strict Pencil / Stylus Only mode persists and ignores non-stylus input unconditionally
         canvas.clearAll(recordUndo: false)
         state.pencilOnlyMode = true

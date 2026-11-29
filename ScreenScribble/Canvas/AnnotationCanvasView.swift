@@ -376,11 +376,17 @@ final class AnnotationCanvasView: NSView {
     }
 
     func isPencilLockActive(at timestamp: TimeInterval) -> Bool {
-        if isStylusInProximity { return true }
-        if let last = lastStylusEventTimestamp, (timestamp - last) < Self.pencilLockGraceInterval {
-            return true
+        guard let last = lastStylusEventTimestamp else {
+            isStylusInProximity = false
+            return false
         }
-        return false
+        let elapsed = timestamp - last
+        if elapsed >= Self.pencilLockGraceInterval {
+            // Auto-expire proximity in case Sidecar dropped the leaving-proximity packet.
+            isStylusInProximity = false
+            return false
+        }
+        return isStylusInProximity || elapsed < Self.pencilLockGraceInterval
     }
 
     func shouldAcceptDrawingPointer(isStylus: Bool, at timestamp: TimeInterval) -> Bool {
@@ -413,6 +419,9 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if let window, !window.isKeyWindow, !state.effectivePassThrough {
+            window.makeKey()
+        }
         let pt = convert(event.locationInWindow, from: nil)
         handlePointerDown(at: pt, isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
     }
@@ -541,6 +550,9 @@ final class AnnotationCanvasView: NSView {
     // while actively annotating so Sidecar palm contacts or accidental squeezes don't disrupt strokes.
     override func rightMouseDown(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.rightMouseDown(with: event); return }
+        if isDrawingPen || isDrawingSharpie || isErasing {
+            finishActiveGestureIfNeeded()
+        }
     }
 
     override func rightMouseDragged(with event: NSEvent) {
