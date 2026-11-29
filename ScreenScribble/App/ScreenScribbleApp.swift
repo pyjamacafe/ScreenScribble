@@ -89,7 +89,11 @@ struct ScreenScribbleApp: App {
         Menu("Tool: \(state.activeTool.title)") {
             ForEach(AnnotationTool.allCases) { tool in
                 Button {
-                    state.selectTool(tool, ensureVisible: true)
+                    if tool == .focus {
+                        state.toggleFocus(ensureVisible: true)
+                    } else {
+                        state.selectTool(tool, ensureVisible: true)
+                    }
                 } label: {
                     HStack {
                         Image(systemName: tool.symbolName)

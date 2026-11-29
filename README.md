@@ -27,7 +27,7 @@ Built with **Swift 6**, **AppKit + Core Animation (`CALayer`)** for locked 120Hz
 | Pen Tool | `P` (configurable) |
 | Sharpie Tool | `S` (configurable) |
 | Eraser Tool (Pen & Sharpie) | `E` (configurable) |
-| Focus Spotlight | `F` (configurable) |
+| Toggle Focus Spotlight | `F` (configurable) |
 | Select Pen Color (1–7) / Sharpie Color (1–4) | `1` – `7` |
 | Increase / Decrease Pen Width | `+` / `-` |
 | Resize Focus Circle | Scroll or `[` / `]` |
@@ -50,24 +50,14 @@ Built with **Swift 6**, **AppKit + Core Animation (`CALayer`)** for locked 120Hz
 
 ### Quick Install (Terminal)
 
-Run this command in **Terminal** to download the latest release, install **ScreenScribble.app** into `/Applications`, clear macOS quarantine attributes so Gatekeeper allows first launch, and open the app:
+Run one of the commands below in **Terminal** to download the latest release, verify its SHA-256 checksum, install **ScreenScribble.app** into `/Applications`, clear macOS quarantine attributes so Gatekeeper allows first launch, and open the app (see [scripts/install.sh](scripts/install.sh)):
 
 ```bash
-(
-  set -euo pipefail
-  TMP=$(mktemp -d)
-  trap 'rm -rf "$TMP"' EXIT
-  URL=$(curl -fsSL https://api.github.com/repos/pyjamacafe/ScreenScribble/releases/latest \
-    | grep -Eo 'https://github\.com/pyjamacafe/ScreenScribble/releases/download/[^"]+\.zip' \
-    | sed -n '1p')
-  curl -fL --progress-bar "$URL" -o "$TMP/ScreenScribble.zip"
-  ditto -x -k "$TMP/ScreenScribble.zip" "$TMP"
-  pkill -x ScreenScribble 2>/dev/null || true
-  rm -rf /Applications/ScreenScribble.app
-  mv "$TMP/ScreenScribble.app" /Applications/
-  xattr -cr /Applications/ScreenScribble.app
-  open /Applications/ScreenScribble.app
-)
+# Using curl (built into macOS)
+curl -fsSL https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scripts/install.sh | bash
+
+# Or using wget
+wget -qO- https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scripts/install.sh | bash
 ```
 
 > Future updates can be installed directly from the menu bar via the built-in updater.

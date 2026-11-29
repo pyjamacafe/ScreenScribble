@@ -399,7 +399,7 @@ final class OverlayWindowManager {
             return true
         }
         if state.shortcut(for: .focus).matches(event: event) {
-            state.selectTool(.focus)
+            state.toggleFocus()
             return true
         }
         if state.shortcut(for: .toggleBoard).matches(event: event) {

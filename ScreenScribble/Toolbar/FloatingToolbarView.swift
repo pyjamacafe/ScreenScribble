@@ -127,9 +127,12 @@ struct FloatingToolbarView: View {
                     state.selectTool(.sharpie)
                     activeDrawer = .none
                 }
-            case .eraser, .focus:
+            case .eraser:
                 activeDrawer = .none
-                state.selectTool(tool)
+                state.selectTool(.eraser)
+            case .focus:
+                activeDrawer = .none
+                state.toggleFocus()
             }
         } label: {
             ZStack(alignment: .bottomTrailing) {
@@ -463,7 +466,7 @@ struct FloatingToolbarView: View {
         case .eraser:
             return "Eraser (\(key)) — Selectively erase Pen & Sharpie strokes"
         case .focus:
-            return "Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
+            return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
         }
     }
 }

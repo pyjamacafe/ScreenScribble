@@ -207,4 +207,54 @@ final class StrokeModelTests: XCTestCase {
         state.decreasePenWidth()
         XCTAssertEqual(state.penWidth, .medium)
     }
+
+    @MainActor
+    func testFocusShortcutTogglesBackToPreviousTool() {
+        let suiteName = "com.screenscribble.tests.focus.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+
+        // Pen -> Focus -> Pen
+        XCTAssertEqual(state.activeTool, .pen)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .focus)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .pen)
+
+        // Sharpie -> Focus -> Sharpie
+        state.selectTool(.sharpie)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .focus)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .sharpie)
+
+        // Eraser -> Focus -> Eraser
+        state.selectTool(.eraser)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .focus)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .eraser)
+
+        // When Focus is suppressed by Pass-Through, toggleFocus re-enables Focus first
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .focus)
+        state.isPassThrough = true
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .focus)
+        XCTAssertFalse(state.isPassThrough)
+        state.toggleFocus()
+        XCTAssertEqual(state.activeTool, .eraser)
+
+        // When overlay is hidden and activeTool is already .focus, ensureVisible shows Focus instead of toggling it off
+        state.selectTool(.focus)
+        state.isOverlayVisible = false
+        var showedOverlay = false
+        state.onShowOverlay = { showedOverlay = true }
+        state.toggleFocus(ensureVisible: true)
+        XCTAssertEqual(state.activeTool, .focus)
+        XCTAssertTrue(showedOverlay)
+    }
 }

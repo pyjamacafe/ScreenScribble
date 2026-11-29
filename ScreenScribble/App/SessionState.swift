@@ -312,7 +312,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .pen: return "Pen Tool"
         case .sharpie: return "Sharpie Tool"
         case .eraser: return "Eraser Tool"
-        case .focus: return "Focus Spotlight"
+        case .focus: return "Toggle Focus Spotlight"
         case .toggleBoard: return "Toggle Whiteboard / Board"
         case .toggleToolbar: return "Toggle Floating Toolbar"
         case .togglePassThrough: return "Toggle Pass-Through"
@@ -600,7 +600,14 @@ final class SessionState {
     var isToolbarVisible: Bool = false
     var isPassThrough: Bool = false
     var isFnKeyPressed: Bool = false
-    var activeTool: AnnotationTool = .pen
+    var activeTool: AnnotationTool = .pen {
+        didSet {
+            if activeTool != .focus {
+                lastNonFocusTool = activeTool
+            }
+        }
+    }
+    private(set) var lastNonFocusTool: AnnotationTool = .pen
     var boardMode: BoardMode = .transparent
     var canUndo: Bool = false
     var canRedo: Bool = false
@@ -934,6 +941,15 @@ final class SessionState {
             onShowOverlay?()
         } else {
             onToolOrBoardChanged?()
+        }
+    }
+
+    /// Toggles Focus Spotlight on/off. When turning off, restores the last active non-focus tool.
+    func toggleFocus(ensureVisible: Bool = false) {
+        if activeTool == .focus && !isPassThrough && (!ensureVisible || isOverlayVisible) {
+            selectTool(lastNonFocusTool, ensureVisible: ensureVisible)
+        } else {
+            selectTool(.focus, ensureVisible: ensureVisible)
         }
     }
 
