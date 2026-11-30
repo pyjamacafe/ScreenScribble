@@ -1,11 +1,11 @@
 import AppKit
 import CoreGraphics
 
-/// Cached, Retina-crisp custom cursor generator for Pen (standard arrow + colored ink dot)
+/// Cached, Retina-crisp custom cursor generator for Pen (color-matched macOS-style arrow)
 /// and Sharpie (glowing dot matching the stroke diameter). Zero runtime allocation after first use.
 @MainActor
 enum ToolCursorFactory {
-    private static var penCache: [String: NSCursor] = [:]
+    private static var penCache: [PenColor: NSCursor] = [:]
     private static var sharpieCache: [String: NSCursor] = [:]
 
     static func cursor(for state: SessionState) -> NSCursor {
@@ -22,68 +22,57 @@ enum ToolCursorFactory {
     }
 
     static func penCursor(color: PenColor, width: PenWidth) -> NSCursor {
-        let key = "\(color.rawValue)-\(width.rawValue)"
-        if let cached = penCache[key] {
+        if let cached = penCache[color] {
             return cached
         }
 
-        let arrow = NSCursor.arrow
-        let arrowImage = arrow.image
-        let arrowSize = arrowImage.size
-        let hotSpot = arrow.hotSpot
-
-        let canvasWidth = max(arrowSize.width + 6, 32)
-        let canvasHeight = max(arrowSize.height + 6, 32)
-        let canvasSize = NSSize(width: canvasWidth, height: canvasHeight)
-
-        let dotRadius: CGFloat
-        switch width {
-        case .thin: dotRadius = 3.5
-        case .medium: dotRadius = 4.5
-        case .thick: dotRadius = 5.5
-        }
+        let hotSpot = NSCursor.arrow.hotSpot
+        let canvasSize = NSSize(width: max(hotSpot.x + 22, 28), height: max(hotSpot.y + 24, 28))
 
         let image = NSImage(size: canvasSize, flipped: true) { _ in
-            // 1. Draw the native macOS arrow cursor at its exact origin so hotSpot stays pixel-identical.
-            arrowImage.draw(
-                in: NSRect(origin: .zero, size: arrowSize),
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1.0,
-                respectFlipped: true,
-                hints: nil
-            )
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
 
-            // 2. Draw the colored ink dot neatly beside the lower-right of the arrow.
-            let dotCenter = NSPoint(
-                x: min(canvasSize.width - dotRadius - 2.0, hotSpot.x + 15.0),
-                y: min(canvasSize.height - dotRadius - 2.0, hotSpot.y + 18.0)
-            )
-            let dotRect = NSRect(
-                x: dotCenter.x - dotRadius,
-                y: dotCenter.y - dotRadius,
-                width: dotRadius * 2,
-                height: dotRadius * 2
-            )
+            // Classic macOS pointer geometry anchored with its tip at `hotSpot`.
+            let ox = hotSpot.x
+            let oy = hotSpot.y
+            let arrow = NSBezierPath()
+            arrow.move(to: NSPoint(x: ox, y: oy))
+            arrow.line(to: NSPoint(x: ox, y: oy + 16.5))
+            arrow.line(to: NSPoint(x: ox + 4.1, y: oy + 12.6))
+            arrow.line(to: NSPoint(x: ox + 6.8, y: oy + 18.2))
+            arrow.line(to: NSPoint(x: ox + 9.1, y: oy + 17.1))
+            arrow.line(to: NSPoint(x: ox + 6.4, y: oy + 11.6))
+            arrow.line(to: NSPoint(x: ox + 11.8, y: oy + 11.6))
+            arrow.close()
 
-            // Subtle contrast ring so both White and Ink Black dots stay clearly visible on any background.
-            let outerRing = NSBezierPath(ovalIn: dotRect.insetBy(dx: -1.25, dy: -1.25))
-            NSColor.black.withAlphaComponent(0.35).setFill()
-            outerRing.fill()
+            let outlineColor: NSColor = (color == .white)
+                ? NSColor(srgbRed: 0.10, green: 0.10, blue: 0.12, alpha: 0.95)
+                : NSColor.white.withAlphaComponent(0.98)
 
-            let innerRing = NSBezierPath(ovalIn: dotRect.insetBy(dx: -0.75, dy: -0.75))
-            NSColor.white.withAlphaComponent(0.95).setFill()
-            innerRing.fill()
+            // 1. Subtle drop shadow + high-contrast outer border (drawn beneath the fill).
+            ctx.saveGState()
+            let shadow = NSShadow()
+            shadow.shadowOffset = NSSize(width: 0, height: -1.1)
+            shadow.shadowBlurRadius = 1.8
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.32)
+            shadow.set()
 
-            let dotPath = NSBezierPath(ovalIn: dotRect)
+            arrow.lineWidth = 2.6
+            arrow.lineJoinStyle = .round
+            arrow.lineCapStyle = .round
+            outlineColor.setStroke()
+            arrow.stroke()
+            ctx.restoreGState()
+
+            // 2. Crisp active pen-color fill on top.
             color.nsColor.setFill()
-            dotPath.fill()
+            arrow.fill()
 
             return true
         }
 
         let cursor = NSCursor(image: image, hotSpot: hotSpot)
-        penCache[key] = cursor
+        penCache[color] = cursor
         return cursor
     }
 
