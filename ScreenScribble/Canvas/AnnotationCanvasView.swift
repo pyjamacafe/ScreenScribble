@@ -36,16 +36,18 @@ final class AnnotationCanvasView: NSView {
     private var isDrawingPen: Bool = false
     private var isDrawingSharpie: Bool = false
     private var isErasing: Bool = false
+    private var isTrackingFocus: Bool = false
     private var lastEraserPoint: CGPoint?
     private var pendingErasedBatch: [(stroke: CommittedStroke, index: Int)] = []
 
     // Apple Pencil / stylus lock state (auto-ignores non-stylus input while Pencil is active/nearby)
     static let pencilLockGraceInterval: TimeInterval = 1.5
-    static let sidecarDowngradeTimeTolerance: TimeInterval = 0.05
-    static let sidecarDowngradeDistanceTolerance: CGFloat = 10.0
+    static let sidecarDowngradeTimeTolerance: TimeInterval = 0.10
+    static let sidecarDowngradeDistanceTolerance: CGFloat = 15.0
 
     private var isStylusInProximity: Bool = false
     private var lastStylusEventTimestamp: TimeInterval?
+    private var lastStylusPoint: CGPoint?
     private var activeGestureIsStylus: Bool = false
     private var activeStylusStartTimestamp: TimeInterval?
     private var activeStylusStartPoint: CGPoint?
@@ -54,6 +56,10 @@ final class AnnotationCanvasView: NSView {
 
     private var isDrawingActive: Bool {
         isDrawingPen || isDrawingSharpie || isErasing
+    }
+
+    private var isGestureActive: Bool {
+        isDrawingActive || isTrackingFocus
     }
 
     // Tracking area enabled ONLY when Focus tool is active and visible (0 idle events otherwise)
@@ -204,6 +210,7 @@ final class AnnotationCanvasView: NSView {
         isDrawingPen = false
         isDrawingSharpie = false
         isErasing = false
+        isTrackingFocus = false
         activeGestureIsStylus = false
         activeStylusStartTimestamp = nil
         activeStylusStartPoint = nil
@@ -211,6 +218,7 @@ final class AnnotationCanvasView: NSView {
         ignoredNonStylusTouchDuringStylusGesture = false
         isStylusInProximity = false
         lastStylusEventTimestamp = nil
+        lastStylusPoint = nil
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
 
@@ -330,6 +338,7 @@ final class AnnotationCanvasView: NSView {
             )
         }
         defer {
+            isTrackingFocus = false
             activeGestureIsStylus = false
             activeStylusStartTimestamp = nil
             activeStylusStartPoint = nil
@@ -430,30 +439,38 @@ final class AnnotationCanvasView: NSView {
     }
 
     private func isSidecarStylusDowngrade(at pt: CGPoint, timestamp: TimeInterval) -> Bool {
-        guard activeGestureIsStylus,
-              isDrawingActive,
-              let startTS = activeStylusStartTimestamp,
-              let startPt = activeStylusStartPoint else {
-            return false
+        guard activeGestureIsStylus, isGestureActive else { return false }
+
+        if let startTS = activeStylusStartTimestamp,
+           let startPt = activeStylusStartPoint,
+           abs(timestamp - startTS) <= Self.sidecarDowngradeTimeTolerance,
+           hypot(pt.x - startPt.x, pt.y - startPt.y) <= Self.sidecarDowngradeDistanceTolerance {
+            return true
         }
-        let dt = abs(timestamp - startTS)
-        let dist = hypot(pt.x - startPt.x, pt.y - startPt.y)
-        return dt <= Self.sidecarDowngradeTimeTolerance && dist <= Self.sidecarDowngradeDistanceTolerance
+
+        if let lastTS = lastStylusEventTimestamp,
+           let lastPt = lastStylusPoint,
+           abs(timestamp - lastTS) <= Self.sidecarDowngradeTimeTolerance,
+           hypot(pt.x - lastPt.x, pt.y - lastPt.y) <= Self.sidecarDowngradeDistanceTolerance {
+            return true
+        }
+
+        return false
     }
 
     func shouldAcceptDrawingPointer(isStylus: Bool, at timestamp: TimeInterval) -> Bool {
         if isStylus {
             lastStylusEventTimestamp = timestamp
-            if activeGestureHandedOffFromStylus && isDrawingActive {
+            if activeGestureHandedOffFromStylus && isGestureActive {
                 activeGestureIsStylus = true
                 activeGestureHandedOffFromStylus = false
             }
             return true
         }
-        if activeGestureHandedOffFromStylus && isDrawingActive {
+        if activeGestureHandedOffFromStylus && isGestureActive {
             return true
         }
-        if activeGestureIsStylus && isDrawingActive {
+        if activeGestureIsStylus && isGestureActive {
             ignoredNonStylusTouchDuringStylusGesture = true
             DiagnosticLogger.shared.log("canvas", "rejectPointer", details: "reason=activeStylusGesture ts=\(String(format: "%.3f", timestamp))")
             return false
@@ -472,6 +489,20 @@ final class AnnotationCanvasView: NSView {
             )
         }
         return !locked
+    }
+
+    func shouldAcceptFocusHoverOrScroll(isStylus: Bool, at timestamp: TimeInterval) -> Bool {
+        if isStylus {
+            lastStylusEventTimestamp = timestamp
+            return true
+        }
+        if state.pencilOnlyMode {
+            return false
+        }
+        if activeGestureIsStylus && isGestureActive {
+            return false
+        }
+        return !isPencilLockActive(at: timestamp)
     }
 
     override func tabletProximity(with event: NSEvent) {
@@ -508,24 +539,27 @@ final class AnnotationCanvasView: NSView {
     }
 
     func handlePointerDown(at pt: CGPoint, isStylus: Bool = false, timestamp: TimeInterval = 0) {
-        if state.activeTool != .focus {
-            // Sidecar occasionally re-emits the same Apple Pencil touch as a mouse(0) event at the
-            // exact same timestamp & location and continues the stroke as mouse(0). Hand off cleanly
-            // instead of rejecting the entire rest of the stroke.
-            if !isStylus && isSidecarStylusDowngrade(at: pt, timestamp: timestamp) {
-                activeGestureIsStylus = false
-                activeGestureHandedOffFromStylus = true
-                ignoredNonStylusTouchDuringStylusGesture = false
-                DiagnosticLogger.shared.log(
-                    "canvas",
-                    "stylusDowngradeHandoff",
-                    details: String(format: "ts=%.3f pt=(%.1f,%.1f)", timestamp, pt.x, pt.y)
-                )
-                return
+        // Sidecar occasionally re-emits the active Apple Pencil touch as a mouse(0) event at the
+        // same timestamp & location (either at stroke start or mid-stroke) and continues as mouse(0).
+        // Hand off cleanly instead of rejecting the rest of the stroke or focus drag.
+        if !isStylus && isSidecarStylusDowngrade(at: pt, timestamp: timestamp) {
+            activeGestureIsStylus = false
+            activeGestureHandedOffFromStylus = true
+            ignoredNonStylusTouchDuringStylusGesture = false
+            DiagnosticLogger.shared.log(
+                "canvas",
+                "stylusDowngradeHandoff",
+                details: String(format: "phase=down tool=%@ ts=%.3f pt=(%.1f,%.1f)", state.activeTool.rawValue, timestamp, pt.x, pt.y)
+            )
+            if state.activeTool == .focus {
+                updateFocus(at: pt)
             }
-            guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
-        } else if isStylus {
-            lastStylusEventTimestamp = timestamp
+            return
+        }
+
+        guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        if isStylus {
+            lastStylusPoint = pt
         }
 
         // If Sidecar dropped a prior mouseUp during palm-rejection recovery, commit the
@@ -537,10 +571,20 @@ final class AnnotationCanvasView: NSView {
     }
 
     func handlePointerDragged(at pt: CGPoint, isStylus: Bool = false, timestamp: TimeInterval = 0) {
-        if state.activeTool != .focus {
-            guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
-        } else if isStylus {
-            lastStylusEventTimestamp = timestamp
+        if !isStylus && isSidecarStylusDowngrade(at: pt, timestamp: timestamp) {
+            activeGestureIsStylus = false
+            activeGestureHandedOffFromStylus = true
+            ignoredNonStylusTouchDuringStylusGesture = false
+            DiagnosticLogger.shared.log(
+                "canvas",
+                "stylusDowngradeHandoff",
+                details: String(format: "phase=drag tool=%@ ts=%.3f pt=(%.1f,%.1f)", state.activeTool.rawValue, timestamp, pt.x, pt.y)
+            )
+        }
+
+        guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        if isStylus {
+            lastStylusPoint = pt
         }
 
         switch state.activeTool {
@@ -580,6 +624,10 @@ final class AnnotationCanvasView: NSView {
             lastEraserPoint = pt
 
         case .focus:
+            if !isTrackingFocus {
+                beginStroke(at: pt, isStylus: isStylus, timestamp: timestamp)
+                return
+            }
             updateFocus(at: pt)
         }
     }
@@ -588,13 +636,22 @@ final class AnnotationCanvasView: NSView {
         if isStylus {
             lastStylusEventTimestamp = timestamp
         }
-        guard state.activeTool != .focus else { return }
 
-        // If a stray palm/finger touch was rejected during an active Apple Pencil stroke,
-        // ignore its matching non-stylus mouseUp so the Pencil stroke stays uninterrupted.
-        if !isStylus && activeGestureIsStylus && isDrawingActive && ignoredNonStylusTouchDuringStylusGesture {
+        // If a stray palm/finger touch was rejected during an active Apple Pencil gesture,
+        // ignore its matching non-stylus mouseUp so the Pencil stroke/focus stays uninterrupted.
+        if !isStylus && activeGestureIsStylus && isGestureActive && ignoredNonStylusTouchDuringStylusGesture {
             ignoredNonStylusTouchDuringStylusGesture = false
             DiagnosticLogger.shared.log("canvas", "ignorePalmMouseUp", details: String(format: "ts=%.3f", timestamp))
+            return
+        }
+
+        if state.activeTool == .focus {
+            isTrackingFocus = false
+            activeGestureIsStylus = false
+            activeStylusStartTimestamp = nil
+            activeStylusStartPoint = nil
+            activeGestureHandedOffFromStylus = false
+            ignoredNonStylusTouchDuringStylusGesture = false
             return
         }
 
@@ -651,6 +708,7 @@ final class AnnotationCanvasView: NSView {
             eraseStrokes(from: pt, to: pt)
 
         case .focus:
+            isTrackingFocus = true
             updateFocus(at: pt)
         }
     }
@@ -705,13 +763,23 @@ final class AnnotationCanvasView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
+        let isStylus = event.subtype == .tabletPoint
+        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
         let pt = convert(event.locationInWindow, from: nil)
+        if isStylus {
+            lastStylusPoint = pt
+        }
         updateFocus(at: pt)
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
+        let isStylus = event.subtype == .tabletPoint
+        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
         let pt = convert(event.locationInWindow, from: nil)
+        if isStylus {
+            lastStylusPoint = pt
+        }
         DiagnosticLogger.shared.log("focus", "mouseEntered", details: String(format: "local=(%.1f,%.1f) sub=%d", pt.x, pt.y, event.subtype.rawValue))
         updateFocus(at: pt)
     }
@@ -733,6 +801,7 @@ final class AnnotationCanvasView: NSView {
             DiagnosticLogger.shared.log("canvas", "absorb.scrollWheel", details: String(format: "dy=%.2f precise=%@", event.scrollingDeltaY, "\(event.hasPreciseScrollingDeltas)"))
             return
         }
+        guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: event.timestamp) else { return }
         let delta = event.scrollingDeltaY
         guard abs(delta) > 0.01 else { return }
         let step = event.hasPreciseScrollingDeltas ? delta * 0.65 : delta * 8.0
