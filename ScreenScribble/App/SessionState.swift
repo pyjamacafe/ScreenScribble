@@ -579,6 +579,7 @@ final class SessionState {
         static let focusDimOpacity = "focusDimOpacity"
         static let autoClearOnHide = "autoClearOnHide"
         static let pencilOnlyMode = "pencilOnlyMode"
+        static let diagnosticLoggingEnabled = "diagnosticLoggingEnabled"
         static let defaultBoardStyle = "defaultBoardStyle"
         static let fnKeyMode = "fnKeyMode"
         static let globalHotkey = "globalHotkey"
@@ -692,7 +693,18 @@ final class SessionState {
     /// When enabled, canvas drawing strictly accepts stylus/Apple Pencil (`.tabletPoint`) input
     /// and ignores non-stylus mouse/trackpad clicks.
     var pencilOnlyMode: Bool {
-        didSet { defaults.set(pencilOnlyMode, forKey: DefaultsKey.pencilOnlyMode) }
+        didSet {
+            defaults.set(pencilOnlyMode, forKey: DefaultsKey.pencilOnlyMode)
+            DiagnosticLogger.shared.log("state", "pencilOnlyMode", details: "enabled=\(self.pencilOnlyMode)")
+        }
+    }
+
+    /// Opt-in diagnostic logging for troubleshooting Sidecar/iPad touch, stylus, focus, and overlay issues.
+    var diagnosticLoggingEnabled: Bool {
+        didSet {
+            defaults.set(diagnosticLoggingEnabled, forKey: DefaultsKey.diagnosticLoggingEnabled)
+            onDiagnosticLoggingChanged?(diagnosticLoggingEnabled)
+        }
     }
 
     /// Preferred board backdrop when toggling Board Mode on from transparent (light whiteboard or dark blackboard).
@@ -828,6 +840,7 @@ final class SessionState {
     @ObservationIgnored var onKeystrokesHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onDisplaySelectionChanged: (() -> Void)?
     @ObservationIgnored var onKeystrokesConfigChanged: (() -> Void)?
+    @ObservationIgnored var onDiagnosticLoggingChanged: ((Bool) -> Void)?
     @ObservationIgnored var onOpenSettings: (() -> Void)?
 
     init(defaults: UserDefaults = .standard) {
@@ -854,6 +867,7 @@ final class SessionState {
         self.focusDimOpacity = savedDim > 0 ? min(max(savedDim, 0.20), 0.90) : 0.62
         self.autoClearOnHide = defaults.bool(forKey: DefaultsKey.autoClearOnHide)
         self.pencilOnlyMode = defaults.bool(forKey: DefaultsKey.pencilOnlyMode)
+        self.diagnosticLoggingEnabled = defaults.bool(forKey: DefaultsKey.diagnosticLoggingEnabled)
         let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardMode.init(rawValue:))
         self.preferredBoardStyle = (savedBoard == .blackboard) ? .blackboard : .whiteboard
         self.fnKeyMode = defaults.string(forKey: DefaultsKey.fnKeyMode).flatMap(FnKeyMode.init(rawValue:)) ?? .passThrough
@@ -940,7 +954,13 @@ final class SessionState {
     }
 
     func selectTool(_ tool: AnnotationTool, ensureVisible: Bool = false) {
+        let previous = activeTool
         activeTool = tool
+        DiagnosticLogger.shared.log(
+            "state",
+            "selectTool",
+            details: "from=\(previous.rawValue) to=\(tool.rawValue) ensureVisible=\(ensureVisible) overlay=\(self.isOverlayVisible) passThrough=\(self.isPassThrough)"
+        )
         if isPassThrough {
             isPassThrough = false
             onPassThroughChanged?()
@@ -954,6 +974,11 @@ final class SessionState {
 
     /// Toggles Focus Spotlight on/off. When turning off, restores the last active non-focus tool.
     func toggleFocus(ensureVisible: Bool = false) {
+        DiagnosticLogger.shared.log(
+            "state",
+            "toggleFocus",
+            details: "activeTool=\(self.activeTool.rawValue) lastNonFocus=\(self.lastNonFocusTool.rawValue) passThrough=\(self.isPassThrough) overlay=\(self.isOverlayVisible) ensureVisible=\(ensureVisible)"
+        )
         if activeTool == .focus && !isPassThrough && (!ensureVisible || isOverlayVisible) {
             selectTool(lastNonFocusTool, ensureVisible: ensureVisible)
         } else {
@@ -988,6 +1013,7 @@ final class SessionState {
 
     func togglePassThrough() {
         isPassThrough.toggle()
+        DiagnosticLogger.shared.log("state", "togglePassThrough", details: "isPassThrough=\(self.isPassThrough) effective=\(self.effectivePassThrough)")
         onPassThroughChanged?()
     }
 
@@ -996,11 +1022,13 @@ final class SessionState {
         if mode == .draw {
             isPassThrough = false
         }
+        DiagnosticLogger.shared.log("state", "setFnKeyMode", details: "mode=\(mode.rawValue) effective=\(self.effectivePassThrough)")
     }
 
     func setFnKeyPressed(_ pressed: Bool) {
         guard isFnKeyPressed != pressed else { return }
         isFnKeyPressed = pressed
+        DiagnosticLogger.shared.log("state", "setFnKeyPressed", details: "pressed=\(pressed) effective=\(self.effectivePassThrough)")
         onPassThroughChanged?()
     }
 

@@ -56,11 +56,13 @@ final class OverlayWindowManager {
         state.onKeystrokesConfigChanged = { [weak self] in self?.syncKeystrokes(promptIfNeeded: true) }
         state.onHotkeyChanged = { [weak self] shortcut in
             self?.hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: shortcut) { [weak self] in
+                DiagnosticLogger.shared.log("hotkey", "toggleOverlay", details: "shortcut=\(shortcut.displayString)")
                 self?.toggleOverlay()
             }
         }
         state.onKeystrokesHotkeyChanged = { [weak self] shortcut in
             self?.hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: shortcut) { [weak self] in
+                DiagnosticLogger.shared.log("hotkey", "toggleKeystrokes", details: "shortcut=\(shortcut.displayString)")
                 self?.state.toggleKeystrokes()
             }
         }
@@ -70,10 +72,14 @@ final class OverlayWindowManager {
     }
 
     private func registerGlobalHotkeys() {
-        hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: state.shortcut(for: .toggleOverlay)) { [weak self] in
+        let overlayShortcut = state.shortcut(for: .toggleOverlay)
+        hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: overlayShortcut) { [weak self] in
+            DiagnosticLogger.shared.log("hotkey", "toggleOverlay", details: "shortcut=\(overlayShortcut.displayString)")
             self?.toggleOverlay()
         }
-        hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: state.shortcut(for: .toggleKeystrokes)) { [weak self] in
+        let ksShortcut = state.shortcut(for: .toggleKeystrokes)
+        hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: ksShortcut) { [weak self] in
+            DiagnosticLogger.shared.log("hotkey", "toggleKeystrokes", details: "shortcut=\(ksShortcut.displayString)")
             self?.state.toggleKeystrokes()
         }
     }
@@ -104,6 +110,11 @@ final class OverlayWindowManager {
         reconcileScreens()
 
         state.isOverlayVisible = true
+        DiagnosticLogger.shared.log(
+            "overlay",
+            "show",
+            details: "panels=\(self.canvasPanels.count) tool=\(self.state.activeTool.rawValue) passThrough=\(self.state.effectivePassThrough)"
+        )
         fnKeyMonitor.start(needsGlobalFallback: state.effectivePassThrough) { [weak self] pressed in
             self?.state.setFnKeyPressed(pressed)
         }
@@ -114,6 +125,11 @@ final class OverlayWindowManager {
 
     func hideOverlay(suppressAutoClear: Bool = false) {
         guard state.isOverlayVisible else { return }
+        DiagnosticLogger.shared.log(
+            "overlay",
+            "hide",
+            details: "suppressAutoClear=\(suppressAutoClear) autoClear=\(self.state.autoClearOnHide) tool=\(self.state.activeTool.rawValue)"
+        )
         state.isOverlayVisible = false
         fnKeyMonitor.stop()
         state.isFnKeyPressed = false
@@ -293,6 +309,11 @@ final class OverlayWindowManager {
     private func syncPassThrough() {
         guard state.isOverlayVisible else { return }
         let passThrough = state.effectivePassThrough
+        DiagnosticLogger.shared.log(
+            "overlay",
+            "syncPassThrough",
+            details: "effective=\(passThrough) manual=\(self.state.isPassThrough) fnPressed=\(self.state.isFnKeyPressed) fnMode=\(self.state.fnKeyMode.rawValue)"
+        )
         fnKeyMonitor.updateFallbackNeeded(passThrough)
 
         let cursorLocation = NSEvent.mouseLocation
@@ -399,6 +420,7 @@ final class OverlayWindowManager {
             return true
         }
         if state.shortcut(for: .focus).matches(event: event) {
+            DiagnosticLogger.shared.log("overlay", "keyShortcut", details: "action=focus keyCode=\(event.keyCode) display=\(displayID)")
             state.toggleFocus()
             return true
         }
@@ -433,6 +455,7 @@ final class OverlayWindowManager {
         }
 
         if event.keyCode == UInt16(kVK_Escape) {
+            DiagnosticLogger.shared.log("overlay", "keyShortcut", details: "action=escapeHide display=\(displayID)")
             hideOverlay(suppressAutoClear: false)
             return true
         }

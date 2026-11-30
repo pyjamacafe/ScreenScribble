@@ -14,6 +14,17 @@ final class AppController {
         self.windowManager = OverlayWindowManager(state: session)
         let updater = UpdateManager()
         self.updateManager = updater
+
+        // Wire diagnostic logging toggle (skipped during automated XCTest host runs).
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            session.onDiagnosticLoggingChanged = { [weak session] enabled in
+                DiagnosticLogger.shared.setEnabled(enabled, state: session)
+            }
+            if session.diagnosticLoggingEnabled {
+                DiagnosticLogger.shared.setEnabled(true, state: session)
+            }
+        }
+
         updater.checkOnLaunchIfNeeded()
         presentOnboardingOnFirstLaunchIfNeeded()
     }
@@ -257,6 +268,17 @@ struct ScreenScribbleApp: App {
             get: { state.pencilOnlyMode },
             set: { state.pencilOnlyMode = $0 }
         ))
+
+        Toggle("Collect Diagnostic Logs", isOn: Binding(
+            get: { state.diagnosticLoggingEnabled },
+            set: { state.diagnosticLoggingEnabled = $0 }
+        ))
+
+        if state.diagnosticLoggingEnabled {
+            Button("Reveal Diagnostic Log…") {
+                DiagnosticLogger.shared.revealLogInFinder()
+            }
+        }
 
         Divider()
 

@@ -163,6 +163,11 @@ final class AnnotationCanvasView: NSView {
             let localPoint = localPointFromScreen(cursorScreenPoint)
             let isCursorOnThisDisplay = bounds.contains(localPoint)
             let scale = window?.backingScaleFactor ?? 2.0
+            DiagnosticLogger.shared.log(
+                "focus",
+                "syncToolAndFocusState",
+                details: "active=\(isCursorOnThisDisplay) scr=(\(String(format: "%.1f,%.1f", cursorScreenPoint.x, cursorScreenPoint.y))) local=(\(String(format: "%.1f,%.1f", localPoint.x, localPoint.y))) bounds=(\(Int(self.bounds.width))x\(Int(self.bounds.height)))"
+            )
             focusSpotlightLayer.setActive(
                 isCursorOnThisDisplay,
                 center: localPoint,
@@ -171,6 +176,13 @@ final class AnnotationCanvasView: NSView {
                 scale: scale
             )
         } else {
+            if !focusSpotlightLayer.isHidden {
+                DiagnosticLogger.shared.log(
+                    "focus",
+                    "syncToolAndFocusState.hide",
+                    details: "overlay=\(self.state.isOverlayVisible) passThrough=\(self.state.effectivePassThrough) tool=\(self.state.activeTool.rawValue)"
+                )
+            }
             focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
         }
 
@@ -295,6 +307,13 @@ final class AnnotationCanvasView: NSView {
     /// or recovering from a dropped mouseUp over Sidecar).
     func finishActiveGestureIfNeeded() {
         let scale = window?.backingScaleFactor ?? 2.0
+        if isDrawingPen || isDrawingSharpie || isErasing {
+            DiagnosticLogger.shared.log(
+                "canvas",
+                "finishGesture",
+                details: "pen=\(self.isDrawingPen) sharpie=\(self.isDrawingSharpie) eraser=\(self.isErasing) wasStylus=\(self.activeGestureIsStylus) pts=\(self.strokeBuilder.points.count)"
+            )
+        }
         defer { activeGestureIsStylus = false }
 
         if isDrawingPen {
@@ -395,12 +414,23 @@ final class AnnotationCanvasView: NSView {
             return true
         }
         if state.pencilOnlyMode {
+            DiagnosticLogger.shared.log("canvas", "rejectPointer", details: "reason=pencilOnlyMode ts=\(String(format: "%.3f", timestamp))")
             return false
         }
         if activeGestureIsStylus && (isDrawingPen || isDrawingSharpie || isErasing) {
+            DiagnosticLogger.shared.log("canvas", "rejectPointer", details: "reason=activeStylusGesture ts=\(String(format: "%.3f", timestamp))")
             return false
         }
-        return !isPencilLockActive(at: timestamp)
+        let locked = isPencilLockActive(at: timestamp)
+        if locked {
+            let elapsed = lastStylusEventTimestamp.map { timestamp - $0 } ?? -1
+            DiagnosticLogger.shared.log(
+                "canvas",
+                "rejectPointer",
+                details: "reason=pencilLock ts=\(String(format: "%.3f", timestamp)) elapsed=\(String(format: "%.3f", elapsed)) inProx=\(self.isStylusInProximity)"
+            )
+        }
+        return !locked
     }
 
     override func tabletProximity(with event: NSEvent) {
@@ -416,6 +446,7 @@ final class AnnotationCanvasView: NSView {
         if isEntering {
             lastStylusEventTimestamp = timestamp
         }
+        DiagnosticLogger.shared.log("canvas", "tabletProximity", details: "entering=\(isEntering) ts=\(String(format: "%.3f", timestamp))")
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -509,6 +540,11 @@ final class AnnotationCanvasView: NSView {
     private func beginStroke(at pt: CGPoint, isStylus: Bool) {
         let scale = window?.backingScaleFactor ?? 2.0
         activeGestureIsStylus = isStylus
+        DiagnosticLogger.shared.log(
+            "canvas",
+            "beginStroke",
+            details: "tool=\(self.state.activeTool.rawValue) isStylus=\(isStylus) pt=(\(String(format: "%.1f,%.1f", pt.x, pt.y)))"
+        )
 
         switch state.activeTool {
         case .pen:
@@ -550,6 +586,7 @@ final class AnnotationCanvasView: NSView {
     // while actively annotating so Sidecar palm contacts or accidental squeezes don't disrupt strokes.
     override func rightMouseDown(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.rightMouseDown(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.rightMouseDown", details: "drawing=\(self.isDrawingPen || self.isDrawingSharpie || self.isErasing)")
         if isDrawingPen || isDrawingSharpie || isErasing {
             finishActiveGestureIfNeeded()
         }
@@ -565,26 +602,32 @@ final class AnnotationCanvasView: NSView {
 
     override func otherMouseDown(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.otherMouseDown(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.otherMouseDown", details: "btn=\(event.buttonNumber)")
     }
 
     override func magnify(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.magnify(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.magnify", details: String(format: "mag=%.3f", event.magnification))
     }
 
     override func smartMagnify(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.smartMagnify(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.smartMagnify", details: "")
     }
 
     override func rotate(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.rotate(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.rotate", details: String(format: "rot=%.3f", event.rotation))
     }
 
     override func swipe(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.swipe(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.swipe", details: "")
     }
 
     override func changeMode(with event: NSEvent) {
         guard !state.effectivePassThrough else { super.changeMode(with: event); return }
+        DiagnosticLogger.shared.log("canvas", "absorb.changeMode", details: "")
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -596,11 +639,14 @@ final class AnnotationCanvasView: NSView {
     override func mouseEntered(with event: NSEvent) {
         guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
         let pt = convert(event.locationInWindow, from: nil)
+        DiagnosticLogger.shared.log("focus", "mouseEntered", details: String(format: "local=(%.1f,%.1f) sub=%d", pt.x, pt.y, event.subtype.rawValue))
         updateFocus(at: pt)
     }
 
     override func mouseExited(with event: NSEvent) {
         guard state.activeTool == .focus else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        DiagnosticLogger.shared.log("focus", "mouseExited", details: String(format: "local=(%.1f,%.1f) sub=%d hidingSpotlight=true", pt.x, pt.y, event.subtype.rawValue))
         focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
     }
 
@@ -611,6 +657,7 @@ final class AnnotationCanvasView: NSView {
         }
         guard state.activeTool == .focus else {
             // Absorb accidental 2-finger / palm scroll events on Sidecar while drawing.
+            DiagnosticLogger.shared.log("canvas", "absorb.scrollWheel", details: String(format: "dy=%.2f precise=%@", event.scrollingDeltaY, "\(event.hasPreciseScrollingDeltas)"))
             return
         }
         let delta = event.scrollingDeltaY
@@ -658,6 +705,7 @@ final class AnnotationCanvasView: NSView {
     private func updateFocus(at localPoint: CGPoint) {
         let scale = window?.backingScaleFactor ?? 2.0
         if focusSpotlightLayer.isHidden {
+            DiagnosticLogger.shared.log("focus", "updateFocus.show", details: String(format: "local=(%.1f,%.1f) radius=%.0f", localPoint.x, localPoint.y, state.focusRadius))
             focusSpotlightLayer.setActive(
                 true,
                 center: localPoint,

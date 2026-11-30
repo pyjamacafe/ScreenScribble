@@ -13,6 +13,7 @@
 		A10000102C00000100000001 /* FnKeyMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000122C00000100000001 /* FnKeyMonitor.swift */; };
 		A10000112C00000100000001 /* UpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000132C00000100000001 /* UpdateManager.swift */; };
 		A10000172C00000100000001 /* AppRelauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000192C00000100000001 /* AppRelauncher.swift */; };
+		A10000192C00000100000001 /* DiagnosticLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001B2C00000100000001 /* DiagnosticLogger.swift */; };
 		A10000182C00000100000001 /* PermissionOnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001A2C00000100000001 /* PermissionOnboardingView.swift */; };
 		A10000042C00000100000001 /* OverlayWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000042C00000100000001 /* OverlayWindowManager.swift */; };
 		A10000052C00000100000001 /* CanvasPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000052C00000100000001 /* CanvasPanel.swift */; };
@@ -54,6 +55,7 @@
 		B10000122C00000100000001 /* FnKeyMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FnKeyMonitor.swift; sourceTree = "<group>"; };
 		B10000132C00000100000001 /* UpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateManager.swift; sourceTree = "<group>"; };
 		B10000192C00000100000001 /* AppRelauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRelauncher.swift; sourceTree = "<group>"; };
+		B100001B2C00000100000001 /* DiagnosticLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticLogger.swift; sourceTree = "<group>"; };
 		B100001A2C00000100000001 /* PermissionOnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionOnboardingView.swift; sourceTree = "<group>"; };
 		B10000042C00000100000001 /* OverlayWindowManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayWindowManager.swift; sourceTree = "<group>"; };
 		B10000052C00000100000001 /* CanvasPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CanvasPanel.swift; sourceTree = "<group>"; };
@@ -132,6 +134,7 @@
 				B10000122C00000100000001 /* FnKeyMonitor.swift */,
 				B10000132C00000100000001 /* UpdateManager.swift */,
 				B10000192C00000100000001 /* AppRelauncher.swift */,
+				B100001B2C00000100000001 /* DiagnosticLogger.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -323,6 +326,7 @@
 				A10000102C00000100000001 /* FnKeyMonitor.swift in Sources */,
 				A10000112C00000100000001 /* UpdateManager.swift in Sources */,
 				A10000172C00000100000001 /* AppRelauncher.swift in Sources */,
+				A10000192C00000100000001 /* DiagnosticLogger.swift in Sources */,
 				A10000182C00000100000001 /* PermissionOnboardingView.swift in Sources */,
 				A10000042C00000100000001 /* OverlayWindowManager.swift in Sources */,
 				A10000052C00000100000001 /* CanvasPanel.swift in Sources */,

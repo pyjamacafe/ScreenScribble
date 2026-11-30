@@ -70,12 +70,13 @@ final class FnKeyMonitor {
     private func handleFlagsChanged(_ event: NSEvent) {
         guard event.keyCode == UInt16(kVK_Function) else { return }
         let pressed = event.modifierFlags.contains(.function)
-        reportIfChanged(pressed)
+        reportIfChanged(pressed, source: "flagsChanged")
     }
 
-    private func reportIfChanged(_ pressed: Bool) {
+    private func reportIfChanged(_ pressed: Bool, source: String) {
         guard pressed != lastReportedPressed else { return }
         lastReportedPressed = pressed
+        DiagnosticLogger.shared.log("fnkey", "changed", details: "pressed=\(pressed) source=\(source)")
         onStateChange?(pressed)
         reconcileFallbackTimer()
     }
@@ -98,7 +99,7 @@ final class FnKeyMonitor {
         let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isMonitoring else { return }
-                self.reportIfChanged(Self.currentSystemFnPressed())
+                self.reportIfChanged(Self.currentSystemFnPressed(), source: "fallbackTimer")
             }
         }
         timer.tolerance = 0.01

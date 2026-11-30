@@ -35,6 +35,8 @@ private struct GeneralSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var updateManager: UpdateManager
     @State private var launchAtLogin: Bool = false
+    @State private var logFileSizeText: String = "Empty"
+    @State private var copiedLogPath: Bool = false
 
     var body: some View {
         Form {
@@ -143,6 +145,59 @@ private struct GeneralSettingsPane: View {
                 .pickerStyle(.segmented)
             }
 
+            Section("Diagnostics") {
+                Toggle(isOn: $state.diagnosticLoggingEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Collect Diagnostic Logs")
+                        Text(
+                            state.diagnosticLoggingEnabled
+                                ? "Recording pointer, stylus, touch, focus, and overlay events locally to ~/ScreenScribble-diagnostics.log."
+                                : "Off by default (zero overhead). Enable to capture input & overlay events for troubleshooting issues like Sidecar touch."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: state.diagnosticLoggingEnabled) { _, _ in
+                    logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
+                }
+
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Log File: \(logFileSizeText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(DiagnosticLogger.shared.logFileURL.path)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+
+                    Button("Reveal Log") {
+                        DiagnosticLogger.shared.revealLogInFinder()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(copiedLogPath ? "Copied" : "Copy Path") {
+                        DiagnosticLogger.shared.copyLogPathToPasteboard()
+                        copiedLogPath = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedLogPath = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Clear") {
+                        DiagnosticLogger.shared.clearLog()
+                        logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
             Section("Updates") {
                 Toggle("Check for Updates Automatically", isOn: $updateManager.checkAutomatically)
 
@@ -188,6 +243,7 @@ private struct GeneralSettingsPane: View {
         .onAppear {
             launchAtLogin = state.launchAtLogin
             state.refreshConnectedDisplays()
+            logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
         }
     }
 

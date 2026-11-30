@@ -377,4 +377,89 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: true, timestamp: 51.2)
         XCTAssertTrue(canvas.hasStrokes)
     }
+
+    @MainActor
+    func testDiagnosticLoggingTogglePersistsAndWritesStructuredLogsOnlyWhenEnabled() throws {
+        let suiteName = "com.screenscribble.tests.diag.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        XCTAssertFalse(state.diagnosticLoggingEnabled)
+
+        state.diagnosticLoggingEnabled = true
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertTrue(reloaded.diagnosticLoggingEnabled)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScreenScribbleDiagTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logger = DiagnosticLogger(logDirectoryURL: tempDir)
+
+        // When disabled, log() does not evaluate autoclosure or create a file.
+        var evaluatedWhileDisabled = false
+        logger.log("test", "ignored", details: {
+            evaluatedWhileDisabled = true
+            return "should-not-write"
+        }())
+        logger.flush()
+        XCTAssertFalse(evaluatedWhileDisabled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logger.logFileURL.path))
+
+        // Enabling writes session header + subsequent log entries.
+        logger.setEnabled(true, state: state, installEventMonitors: false)
+        logger.log("canvas", "rejectPointer", details: "reason=pencilLock")
+        logger.setEnabled(false, state: state, installEventMonitors: false)
+        logger.flush()
+
+        let contents = try String(contentsOf: logger.logFileURL, encoding: .utf8)
+        XCTAssertTrue(contents.contains("[session] start"))
+        XCTAssertTrue(contents.contains("[canvas] rejectPointer reason=pencilLock"))
+        XCTAssertTrue(contents.contains("[session] stop"))
+
+        // Clear removes the log file cleanly.
+        logger.clearLog()
+        logger.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logger.logFileURL.path))
+    }
+
+    @MainActor
+    func testDiagnosticLoggerSafelyFormatsMouseAndKeyNSEvents() {
+        if let mouseEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 120, y: 240),
+            modifierFlags: [.shift],
+            timestamp: 42.5,
+            windowNumber: 7,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 0.75
+        ) {
+            let formatted = DiagnosticLogger.formatNSEvent(mouseEvent)
+            XCTAssertTrue(formatted.contains("ts=42.500"))
+            XCTAssertTrue(formatted.contains("clicks=1"))
+            XCTAssertTrue(formatted.contains("p=0.75"))
+            XCTAssertTrue(formatted.contains("mods=S"))
+        }
+
+        if let keyEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 43.0,
+            windowNumber: 7,
+            context: nil,
+            characters: "f",
+            charactersIgnoringModifiers: "f",
+            isARepeat: false,
+            keyCode: 3
+        ) {
+            let formatted = DiagnosticLogger.formatNSEvent(keyEvent)
+            XCTAssertTrue(formatted.contains("keyCode=3"))
+            XCTAssertTrue(formatted.contains("mods=M"))
+            XCTAssertFalse(formatted.contains("sub="))
+        }
+    }
 }
