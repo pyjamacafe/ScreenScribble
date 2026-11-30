@@ -245,7 +245,8 @@ final class OverlayWindowManager {
                 let panel = CanvasPanel(screenFrame: screen.frame)
                 let canvasView = AnnotationCanvasView(
                     frame: NSRect(origin: .zero, size: screen.frame.size),
-                    state: state
+                    state: state,
+                    displayPersistentID: DisplayInfo.persistentIdentifier(for: id)
                 )
                 canvasView.autoresizingMask = [.width, .height]
                 canvasView.onHistoryStateChanged = { [weak self] in

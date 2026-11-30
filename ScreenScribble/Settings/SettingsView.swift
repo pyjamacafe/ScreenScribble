@@ -194,20 +194,57 @@ private struct GeneralSettingsPane: View {
 
             Section("Displays") {
                 ForEach(state.connectedDisplays) { display in
-                    Toggle(isOn: Binding(
-                        get: { state.isDisplayEnabled(display.id) },
-                        set: { state.setDisplayEnabled($0, for: display.id) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(display.name)
-                            Text(display.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    let isEnabled = state.isDisplayEnabled(display.id)
+                    let isDisplayPencilOnly = state.isDisplayPencilOnly(display.id)
+                    HStack(spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { isEnabled },
+                            set: { state.setDisplayEnabled($0, for: display.id) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(display.name)
+                                Text(display.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if isEnabled {
+                            Button {
+                                state.setPencilOnly(!isDisplayPencilOnly, for: display.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "applepencil")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("Pencil Only")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .foregroundStyle(isDisplayPencilOnly || state.pencilOnlyMode ? Color.accentColor : .secondary)
+                                .background {
+                                    Capsule().fill(
+                                        isDisplayPencilOnly || state.pencilOnlyMode
+                                            ? Color.accentColor.opacity(0.16)
+                                            : Color.primary.opacity(0.07)
+                                    )
+                                }
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.96))
+                            .disabled(state.pencilOnlyMode)
+                            .help(
+                                state.pencilOnlyMode
+                                    ? "All displays are locked to Apple Pencil Only below."
+                                    : (isDisplayPencilOnly
+                                        ? "This display ignores palm & mouse touches (click to allow mouse/trackpad)."
+                                        : "Lock only this display (e.g. Sidecar iPad) to Apple Pencil input.")
+                            )
                         }
                     }
                 }
 
-                Text("Unchecked displays are completely excluded — no overlay is created and clicks work normally.")
+                Text("Unchecked displays are completely excluded. Toggle \"Pencil Only\" on a Sidecar iPad to ignore resting palms forever while keeping Mac trackpad drawing active on other screens.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -228,11 +265,11 @@ private struct GeneralSettingsPane: View {
 
                 Toggle(isOn: $state.pencilOnlyMode) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Apple Pencil / Stylus Only")
+                        Text("Apple Pencil / Stylus Only (All Displays)")
                         Text(
                             state.pencilOnlyMode
-                                ? "Canvas only accepts Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored on the canvas."
-                                : "Automatic Pencil Lock still ignores non-stylus events whenever Apple Pencil is detected on Sidecar."
+                                ? "All displays strictly accept Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored."
+                                : "Automatic Sticky Pencil Lock stays engaged per-display after Pencil use (even when lifted outside hover) until you glide your Mac mouse/trackpad."
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)

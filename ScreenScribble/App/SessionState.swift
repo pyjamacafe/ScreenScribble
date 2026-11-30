@@ -525,6 +525,7 @@ final class SessionState {
         static let focusDimOpacity = "focusDimOpacity"
         static let autoClearOnHide = "autoClearOnHide"
         static let pencilOnlyMode = "pencilOnlyMode"
+        static let pencilOnlyDisplayIDs = "pencilOnlyDisplayIDs"
         static let diagnosticLoggingEnabled = "diagnosticLoggingEnabled"
         static let defaultBoardStyle = "defaultBoardStyle"
         static let globalHotkey = "globalHotkey"
@@ -659,6 +660,14 @@ final class SessionState {
         }
     }
 
+    /// Persistent set of display UUIDs locked to Apple Pencil / stylus input only (e.g., Sidecar iPad).
+    var pencilOnlyDisplayIDs: Set<String> {
+        didSet {
+            defaults.set(Array(pencilOnlyDisplayIDs), forKey: DefaultsKey.pencilOnlyDisplayIDs)
+            DiagnosticLogger.shared.log("state", "pencilOnlyDisplays", details: "count=\(self.pencilOnlyDisplayIDs.count)")
+        }
+    }
+
     /// Independently toggleable KeyCastr-style keystroke HUD (works even when drawing overlay is hidden).
     var showKeystrokes: Bool {
         didSet {
@@ -789,6 +798,9 @@ final class SessionState {
 
         let savedExcluded = defaults.stringArray(forKey: DefaultsKey.excludedDisplayIDs) ?? []
         self.excludedDisplayIDs = Set(savedExcluded)
+
+        let savedPencilOnlyDisplays = defaults.stringArray(forKey: DefaultsKey.pencilOnlyDisplayIDs) ?? []
+        self.pencilOnlyDisplayIDs = Set(savedPencilOnlyDisplays)
 
         self.showKeystrokes = defaults.bool(forKey: DefaultsKey.showKeystrokes)
         self.keystrokeStyle = defaults.string(forKey: DefaultsKey.keystrokeStyle).flatMap(KeystrokeVisualStyle.init(rawValue:)) ?? .stack
@@ -979,6 +991,22 @@ final class SessionState {
 
     func enableAllDisplays() {
         excludedDisplayIDs.removeAll()
+    }
+
+    func isPencilOnly(for persistentDisplayID: String) -> Bool {
+        pencilOnlyMode || (!persistentDisplayID.isEmpty && pencilOnlyDisplayIDs.contains(persistentDisplayID))
+    }
+
+    func isDisplayPencilOnly(_ persistentDisplayID: String) -> Bool {
+        pencilOnlyDisplayIDs.contains(persistentDisplayID)
+    }
+
+    func setPencilOnly(_ enabled: Bool, for persistentDisplayID: String) {
+        if enabled {
+            pencilOnlyDisplayIDs.insert(persistentDisplayID)
+        } else {
+            pencilOnlyDisplayIDs.remove(persistentDisplayID)
+        }
     }
 
     var enabledDisplayCount: Int {

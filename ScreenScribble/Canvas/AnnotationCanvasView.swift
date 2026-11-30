@@ -16,6 +16,7 @@ final class AnnotationCanvasView: NSView {
     }
 
     private let state: SessionState
+    let displayPersistentID: String
 
     // Core Animation stack
     private let boardLayer = CALayer()
@@ -46,8 +47,13 @@ final class AnnotationCanvasView: NSView {
     static let staleStylusGestureInterval: TimeInterval = 1.0
     static let sidecarDowngradeTimeTolerance: TimeInterval = 0.10
     static let sidecarDowngradeDistanceTolerance: CGFloat = 15.0
+    static let mouseGlideUnlockMinMoves: Int = 4
+    static let mouseGlideUnlockMinDistance: CGFloat = 40.0
+    static let mouseGlideResetGap: TimeInterval = 0.25
+    static let mouseGlideMaxSingleStep: CGFloat = 120.0
 
     private var isStylusInProximity: Bool = false
+    private var isStickyPencilLocked: Bool = false
     private var lastStylusEventTimestamp: TimeInterval?
     private var lastStylusPoint: CGPoint?
     private var activeGestureIsStylus: Bool = false
@@ -55,6 +61,16 @@ final class AnnotationCanvasView: NSView {
     private var activeStylusStartPoint: CGPoint?
     private var activeGestureHandedOffFromStylus: Bool = false
     private var ignoredNonStylusTouchDuringStylusGesture: Bool = false
+    private var nonStylusGlideCount: Int = 0
+    private var nonStylusGlideStartPoint: CGPoint?
+    private var lastNonStylusGlideTimestamp: TimeInterval?
+    private var lastNonStylusGlidePoint: CGPoint?
+
+    private var isDisplayPencilOnly: Bool {
+        state.isPencilOnly(for: displayPersistentID)
+    }
+
+    var isStickyPencilLockEngaged: Bool { isStickyPencilLocked }
 
     private var isDrawingActive: Bool {
         isDrawingPen || isDrawingSharpie || isErasing
@@ -76,9 +92,11 @@ final class AnnotationCanvasView: NSView {
     var hasStrokes: Bool { !strokes.isEmpty || !fadingSharpies.isEmpty }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
+    var isFocusSpotlightVisible: Bool { !focusSpotlightLayer.isHidden }
 
-    init(frame: NSRect, state: SessionState) {
+    init(frame: NSRect, state: SessionState, displayPersistentID: String = "") {
         self.state = state
+        self.displayPersistentID = displayPersistentID
         super.init(frame: frame)
         wantsLayer = true
         setupLayerStack()
@@ -228,8 +246,10 @@ final class AnnotationCanvasView: NSView {
         activeGestureHandedOffFromStylus = false
         ignoredNonStylusTouchDuringStylusGesture = false
         isStylusInProximity = false
+        isStickyPencilLocked = false
         lastStylusEventTimestamp = nil
         lastStylusPoint = nil
+        resetNonStylusGlideTracker()
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
 
@@ -444,6 +464,9 @@ final class AnnotationCanvasView: NSView {
     }
 
     func isPencilLockActive(at timestamp: TimeInterval) -> Bool {
+        if isStickyPencilLocked {
+            return true
+        }
         guard let last = lastStylusEventTimestamp else {
             isStylusInProximity = false
             return false
@@ -455,6 +478,55 @@ final class AnnotationCanvasView: NSView {
             return false
         }
         return isStylusInProximity || elapsed < Self.pencilLockGraceInterval
+    }
+
+    private func resetNonStylusGlideTracker() {
+        nonStylusGlideCount = 0
+        nonStylusGlideStartPoint = nil
+        lastNonStylusGlideTimestamp = nil
+        lastNonStylusGlidePoint = nil
+    }
+
+    /// Unlocks sticky per-display Pencil Lock when the user intentionally glides a real Mac mouse/trackpad
+    /// smoothly across the screen (4+ continuous `mouseMoved` events covering ≥40 pt after the Pencil
+    /// grace interval). Resting/shifting Sidecar palms do not produce smooth hover glides, so they stay locked out.
+    private func recordNonStylusHoverForStickyUnlock(at pt: CGPoint, timestamp: TimeInterval) {
+        guard isStickyPencilLocked, !isDisplayPencilOnly else { return }
+        if let lastStylus = lastStylusEventTimestamp, timestamp - lastStylus < Self.pencilLockGraceInterval {
+            resetNonStylusGlideTracker()
+            return
+        }
+
+        if let prevTS = lastNonStylusGlideTimestamp,
+           let prevPt = lastNonStylusGlidePoint {
+            let dt = timestamp - prevTS
+            let stepDist = hypot(pt.x - prevPt.x, pt.y - prevPt.y)
+            if dt < 0 || dt > Self.mouseGlideResetGap || stepDist > Self.mouseGlideMaxSingleStep {
+                nonStylusGlideCount = 1
+                nonStylusGlideStartPoint = pt
+            } else if stepDist >= 1.5 {
+                nonStylusGlideCount += 1
+            }
+        } else {
+            nonStylusGlideCount = 1
+            nonStylusGlideStartPoint = pt
+        }
+
+        lastNonStylusGlideTimestamp = timestamp
+        lastNonStylusGlidePoint = pt
+
+        if nonStylusGlideCount >= Self.mouseGlideUnlockMinMoves,
+           let startPt = nonStylusGlideStartPoint,
+           hypot(pt.x - startPt.x, pt.y - startPt.y) >= Self.mouseGlideUnlockMinDistance {
+            isStickyPencilLocked = false
+            isStylusInProximity = false
+            resetNonStylusGlideTracker()
+            DiagnosticLogger.shared.log(
+                "canvas",
+                "stickyPencilLock.unlockedByMouseGlide",
+                details: String(format: "ts=%.3f pt=(%.1f,%.1f)", timestamp, pt.x, pt.y)
+            )
+        }
     }
 
     private func isSidecarStylusDowngrade(at pt: CGPoint, timestamp: TimeInterval) -> Bool {
@@ -479,7 +551,9 @@ final class AnnotationCanvasView: NSView {
 
     func shouldAcceptDrawingPointer(isStylus: Bool, at timestamp: TimeInterval) -> Bool {
         if isStylus {
+            isStickyPencilLocked = true
             lastStylusEventTimestamp = timestamp
+            resetNonStylusGlideTracker()
             if activeGestureHandedOffFromStylus && isGestureActive {
                 activeGestureIsStylus = true
                 activeGestureHandedOffFromStylus = false
@@ -494,7 +568,7 @@ final class AnnotationCanvasView: NSView {
             DiagnosticLogger.shared.log("canvas", "rejectPointer", details: "reason=activeStylusGesture ts=\(String(format: "%.3f", timestamp))")
             return false
         }
-        if state.pencilOnlyMode {
+        if isDisplayPencilOnly {
             DiagnosticLogger.shared.log("canvas", "rejectPointer", details: "reason=pencilOnlyMode ts=\(String(format: "%.3f", timestamp))")
             return false
         }
@@ -504,7 +578,7 @@ final class AnnotationCanvasView: NSView {
             DiagnosticLogger.shared.log(
                 "canvas",
                 "rejectPointer",
-                details: "reason=pencilLock ts=\(String(format: "%.3f", timestamp)) elapsed=\(String(format: "%.3f", elapsed)) inProx=\(self.isStylusInProximity)"
+                details: "reason=pencilLock ts=\(String(format: "%.3f", timestamp)) elapsed=\(String(format: "%.3f", elapsed)) inProx=\(self.isStylusInProximity) sticky=\(self.isStickyPencilLocked)"
             )
         }
         return !locked
@@ -527,6 +601,10 @@ final class AnnotationCanvasView: NSView {
         return false
     }
 
+    private static func isStylusEvent(_ event: NSEvent) -> Bool {
+        event.subtype == .tabletPoint || event.subtype == .tabletProximity
+    }
+
     override func tabletProximity(with event: NSEvent) {
         handleTabletProximity(isEntering: event.isEnteringProximity, at: event.timestamp)
     }
@@ -538,9 +616,28 @@ final class AnnotationCanvasView: NSView {
     func handleTabletProximity(isEntering: Bool, at timestamp: TimeInterval) {
         isStylusInProximity = isEntering
         if isEntering {
+            isStickyPencilLocked = true
             lastStylusEventTimestamp = timestamp
+            resetNonStylusGlideTracker()
         }
         DiagnosticLogger.shared.log("canvas", "tabletProximity", details: "entering=\(isEntering) ts=\(String(format: "%.3f", timestamp))")
+    }
+
+    /// Updates stylus hover/proximity lock from `.mouseMoved` events (even in Pen/Sharpie/Eraser modes)
+    /// because Sidecar delivers Apple Pencil hover as `mouseMoved` with `.tabletProximity`/`.tabletPoint`.
+    func handlePointerMoved(at pt: CGPoint, isStylus: Bool, timestamp: TimeInterval) {
+        if isStylus {
+            isStylusInProximity = true
+            isStickyPencilLocked = true
+            lastStylusEventTimestamp = timestamp
+            lastStylusPoint = pt
+            resetNonStylusGlideTracker()
+        } else {
+            recordNonStylusHoverForStickyUnlock(at: pt, timestamp: timestamp)
+        }
+        guard state.activeTool == .focus, state.isOverlayVisible else { return }
+        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else { return }
+        updateFocus(at: pt)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -548,16 +645,16 @@ final class AnnotationCanvasView: NSView {
             window.makeKey()
         }
         let pt = convert(event.locationInWindow, from: nil)
-        handlePointerDown(at: pt, isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
+        handlePointerDown(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     override func mouseDragged(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        handlePointerDragged(at: pt, isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
+        handlePointerDragged(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     override func mouseUp(with event: NSEvent) {
-        handlePointerUp(isStylus: event.subtype == .tabletPoint, timestamp: event.timestamp)
+        handlePointerUp(isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     func handlePointerDown(at pt: CGPoint, isStylus: Bool = false, timestamp: TimeInterval = 0) {
@@ -580,6 +677,10 @@ final class AnnotationCanvasView: NSView {
         }
 
         if state.activeTool == .focus {
+            if !isStylus && (isDisplayPencilOnly || isStickyPencilLocked) {
+                DiagnosticLogger.shared.log("focus", "rejectTouch", details: String(format: "phase=down reason=pencilLock ts=%.3f", timestamp))
+                return
+            }
             guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else {
                 if activeGestureIsStylus && isTrackingFocus {
                     ignoredNonStylusTouchDuringStylusGesture = true
@@ -614,6 +715,10 @@ final class AnnotationCanvasView: NSView {
         }
 
         if state.activeTool == .focus {
+            if !isStylus && (isDisplayPencilOnly || isStickyPencilLocked) {
+                DiagnosticLogger.shared.log("focus", "rejectTouch", details: String(format: "phase=down reason=pencilLock ts=%.3f", timestamp))
+                return
+            }
             guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else {
                 if activeGestureIsStylus && isTrackingFocus {
                     ignoredNonStylusTouchDuringStylusGesture = true
@@ -807,33 +912,50 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard state.activeTool == .focus, state.isOverlayVisible else { return }
-        let isStylus = event.subtype == .tabletPoint
-        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
+        guard state.isOverlayVisible else { return }
         let pt = convert(event.locationInWindow, from: nil)
-        if isStylus {
-            lastStylusPoint = pt
-        }
-        updateFocus(at: pt)
+        handlePointerMoved(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard state.activeTool == .focus, state.isOverlayVisible else { return }
-        let isStylus = event.subtype == .tabletPoint
-        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
+        guard state.isOverlayVisible else { return }
+        let isStylus = Self.isStylusEvent(event)
         let pt = convert(event.locationInWindow, from: nil)
         if isStylus {
+            isStylusInProximity = true
+            lastStylusEventTimestamp = event.timestamp
             lastStylusPoint = pt
         }
+        guard state.activeTool == .focus else { return }
+        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
         DiagnosticLogger.shared.log("focus", "mouseEntered", details: String(format: "local=(%.1f,%.1f) sub=%d", pt.x, pt.y, event.subtype.rawValue))
         updateFocus(at: pt)
     }
 
     override func mouseExited(with event: NSEvent) {
         guard state.activeTool == .focus else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        DiagnosticLogger.shared.log("focus", "mouseExited", details: String(format: "local=(%.1f,%.1f) sub=%d hidingSpotlight=true", pt.x, pt.y, event.subtype.rawValue))
-        focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
+        handlePointerExited(cursorScreenPoint: NSEvent.mouseLocation, timestamp: event.timestamp, screenCount: NSScreen.screens.count)
+    }
+
+    /// Only hides the Focus spotlight when the pointer genuinely moved to another display
+    /// outside the brief Apple Pencil hover lock window. Prevents Sidecar palm/skin touches
+    /// (which synthesize transient `mouseExited` events) from toggling Focus off.
+    func handlePointerExited(cursorScreenPoint: NSPoint, timestamp: TimeInterval = 0, screenCount: Int = NSScreen.screens.count) {
+        guard state.activeTool == .focus else { return }
+        guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: timestamp) else {
+            DiagnosticLogger.shared.log("focus", "mouseExited.ignoredStylusLock", details: String(format: "ts=%.3f", timestamp))
+            return
+        }
+        let localCursor = localPointFromScreen(cursorScreenPoint)
+        let movedToAnotherDisplay = screenCount > 1 && !bounds.contains(localCursor)
+        DiagnosticLogger.shared.log(
+            "focus",
+            "mouseExited",
+            details: String(format: "scr=(%.1f,%.1f) local=(%.1f,%.1f) screens=%d hidingSpotlight=%@", cursorScreenPoint.x, cursorScreenPoint.y, localCursor.x, localCursor.y, screenCount, "\(movedToAnotherDisplay)")
+        )
+        if movedToAnotherDisplay {
+            focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -981,7 +1103,7 @@ final class AnnotationCanvasView: NSView {
         let localPoint = localPointFromScreen(screenPoint)
         if bounds.contains(localPoint) {
             updateFocus(at: localPoint)
-        } else if !focusSpotlightLayer.isHidden {
+        } else if NSScreen.screens.count > 1, !focusSpotlightLayer.isHidden {
             focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
         }
     }
@@ -991,11 +1113,12 @@ final class AnnotationCanvasView: NSView {
             removeTrackingArea(existing)
             cursorTrackingArea = nil
         }
+        window?.acceptsMouseMovedEvents = enabled
 
         guard enabled else { return }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.cursorUpdate, .activeAlways, .inVisibleRect],
+            options: [.cursorUpdate, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -1008,12 +1131,11 @@ final class AnnotationCanvasView: NSView {
             removeTrackingArea(existing)
             focusTrackingArea = nil
         }
-        window?.acceptsMouseMovedEvents = enabled
 
         guard enabled else { return }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )

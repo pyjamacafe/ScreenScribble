@@ -311,7 +311,8 @@ final class StrokeModelTests: XCTestCase {
         canvas.undo()
         XCTAssertFalse(canvas.hasStrokes)
 
-        // 3. After leaving proximity, grace window still blocks non-stylus events, then releases
+        // 3. After leaving proximity, sticky Pencil Lock stays engaged past the grace window
+        //    so resting/shifting palms stay rejected even when the Pencil is lifted outside hover.
         canvas.handleTabletProximity(isEntering: false, at: 11.0)
         XCTAssertTrue(canvas.isPencilLockActive(at: 11.5))
         canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 11.5)
@@ -319,21 +320,27 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: false, timestamp: 11.7)
         XCTAssertFalse(canvas.hasStrokes)
 
-        // Past grace window (10.9 + 1.5 = 12.4), mouse/trackpad works again
-        XCTAssertFalse(canvas.isPencilLockActive(at: 13.0))
-        canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 13.0)
-        canvas.handlePointerDragged(at: CGPoint(x: 80, y: 30), isStylus: false, timestamp: 13.1)
-        canvas.handlePointerUp(isStylus: false, timestamp: 13.2)
+        // Still locked at t=13.0 (past 1.5s grace) until a smooth Mac mouse/trackpad glide unlocks it
+        XCTAssertTrue(canvas.isPencilLockActive(at: 13.0))
+        canvas.handlePointerMoved(at: CGPoint(x: 20, y: 20), isStylus: false, timestamp: 13.00)
+        canvas.handlePointerMoved(at: CGPoint(x: 36, y: 24), isStylus: false, timestamp: 13.02)
+        canvas.handlePointerMoved(at: CGPoint(x: 52, y: 28), isStylus: false, timestamp: 13.04)
+        canvas.handlePointerMoved(at: CGPoint(x: 70, y: 32), isStylus: false, timestamp: 13.06)
+        XCTAssertFalse(canvas.isPencilLockActive(at: 13.1))
+        canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 13.1)
+        canvas.handlePointerDragged(at: CGPoint(x: 80, y: 30), isStylus: false, timestamp: 13.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 13.3)
         XCTAssertTrue(canvas.hasStrokes)
 
-        // 3b. Dropped proximity-exit packet (isEntering: true with no matching false) still auto-expires
+        // 3b. Hiding the overlay (prepareForHide) also clears sticky Pencil Lock for fresh sessions
         canvas.clearAll(recordUndo: false)
         canvas.handleTabletProximity(isEntering: true, at: 20.0)
-        XCTAssertTrue(canvas.isPencilLockActive(at: 20.5))
-        XCTAssertFalse(canvas.isPencilLockActive(at: 22.0))
-        canvas.handlePointerDown(at: CGPoint(x: 40, y: 40), isStylus: false, timestamp: 22.0)
-        canvas.handlePointerDragged(at: CGPoint(x: 90, y: 40), isStylus: false, timestamp: 22.1)
-        canvas.handlePointerUp(isStylus: false, timestamp: 22.2)
+        XCTAssertTrue(canvas.isPencilLockActive(at: 25.0))
+        canvas.prepareForHide(autoClear: false)
+        XCTAssertFalse(canvas.isPencilLockActive(at: 25.1))
+        canvas.handlePointerDown(at: CGPoint(x: 40, y: 40), isStylus: false, timestamp: 25.1)
+        canvas.handlePointerDragged(at: CGPoint(x: 90, y: 40), isStylus: false, timestamp: 25.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 25.3)
         XCTAssertTrue(canvas.hasStrokes)
 
         // 4. Strict Pencil / Stylus Only mode persists and ignores non-stylus input unconditionally
@@ -527,5 +534,132 @@ final class StrokeModelTests: XCTestCase {
             XCTAssertTrue(formatted.contains("mods=M"))
             XCTAssertFalse(formatted.contains("sub="))
         }
+    }
+
+    @MainActor
+    func testStylusHoverInPenModeArmsPencilLockAndRejectsPalmStroke() {
+        let suiteName = "com.screenscribble.tests.hoverlock.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.pen)
+        state.pencilOnlyMode = false
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+
+        // Apple Pencil hovers over iPad (Sidecar delivers mouseMoved with tabletProximity/tabletPoint)
+        canvas.handlePointerMoved(at: CGPoint(x: 300, y: 300), isStylus: true, timestamp: 100.0)
+        XCTAssertTrue(canvas.isPencilLockActive(at: 100.05))
+
+        // Palm/skin lands 50ms later as a non-stylus mouseDown/mouseDragged -> must be rejected
+        canvas.handlePointerDown(at: CGPoint(x: 520, y: 200), isStylus: false, timestamp: 100.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 540, y: 210), isStylus: false, timestamp: 100.08)
+        canvas.handlePointerUp(isStylus: false, timestamp: 100.10)
+        XCTAssertFalse(canvas.hasStrokes, "Palm touch right after Apple Pencil hover should not draw")
+
+        // Apple Pencil tip touches down -> must draw normally
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 300), isStylus: true, timestamp: 100.12)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 320), isStylus: true, timestamp: 100.15)
+        canvas.handlePointerUp(isStylus: true, timestamp: 100.18)
+        XCTAssertTrue(canvas.hasStrokes)
+    }
+
+    @MainActor
+    func testFocusSpotlightSurvivesTransientSidecarMouseExited() {
+        let suiteName = "com.screenscribble.tests.focusexit.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.focus)
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+
+        // Apple Pencil hovers in Focus mode -> spotlight turns on
+        canvas.handlePointerMoved(at: CGPoint(x: 250, y: 250), isStylus: true, timestamp: 200.0)
+        XCTAssertTrue(canvas.isFocusSpotlightVisible)
+
+        // Transient Sidecar skin-touch mouseExited on single display -> must NOT disable Focus
+        canvas.handlePointerExited(cursorScreenPoint: NSPoint(x: 0, y: 500), timestamp: 201.0, screenCount: 1)
+        XCTAssertTrue(canvas.isFocusSpotlightVisible, "Single-display transient mouseExited should never disable Focus")
+
+        // Multi-display Sidecar skin-touch mouseExited right after Pencil hover -> ignored by stylus lock
+        canvas.handlePointerMoved(at: CGPoint(x: 260, y: 250), isStylus: true, timestamp: 202.0)
+        canvas.handlePointerExited(cursorScreenPoint: NSPoint(x: -50, y: 500), timestamp: 202.1, screenCount: 2)
+        XCTAssertTrue(canvas.isFocusSpotlightVisible, "Palm-induced mouseExited during Pencil hover lock should not disable Focus")
+    }
+
+    @MainActor
+    func testPerDisplayPencilOnlyIsolatesSidecarFromMacDisplay() {
+        let suiteName = "com.screenscribble.tests.perdisplaypencil.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.pen)
+        state.setPencilOnly(true, for: "ipad-sidecar-uuid")
+
+        let ipadCanvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state, displayPersistentID: "ipad-sidecar-uuid")
+        let macCanvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state, displayPersistentID: "macbook-uuid")
+
+        // Non-stylus touch on iPad is rejected forever
+        ipadCanvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 10.0)
+        ipadCanvas.handlePointerDragged(at: CGPoint(x: 140, y: 120), isStylus: false, timestamp: 10.05)
+        ipadCanvas.handlePointerUp(isStylus: false, timestamp: 10.10)
+        XCTAssertFalse(ipadCanvas.hasStrokes)
+
+        // MacBook trackpad still draws normally on the Mac display
+        macCanvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 10.0)
+        macCanvas.handlePointerDragged(at: CGPoint(x: 140, y: 120), isStylus: false, timestamp: 10.05)
+        macCanvas.handlePointerUp(isStylus: false, timestamp: 10.10)
+        XCTAssertTrue(macCanvas.hasStrokes)
+
+        // Persistence check
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertTrue(reloaded.isPencilOnly(for: "ipad-sidecar-uuid"))
+        XCTAssertFalse(reloaded.isPencilOnly(for: "macbook-uuid"))
+    }
+
+    @MainActor
+    func testStickyPencilLockSurvivesLongLiftOutsideHoverAndUnlocksOnSmoothMouseGlide() {
+        let suiteName = "com.screenscribble.tests.stickylock.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.pen)
+        state.pencilOnlyMode = false
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state, displayPersistentID: "ipad-sidecar-uuid")
+
+        // User writes/hovers with Apple Pencil at t=100
+        canvas.handlePointerMoved(at: CGPoint(x: 200, y: 200), isStylus: true, timestamp: 100.0)
+        XCTAssertTrue(canvas.isStickyPencilLockEngaged)
+
+        // User lifts Pencil far outside hover for 15 seconds while palm rests & shifts on iPad
+        XCTAssertTrue(canvas.isPencilLockActive(at: 115.0))
+        canvas.handlePointerDown(at: CGPoint(x: 500, y: 180), isStylus: false, timestamp: 115.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 520, y: 185), isStylus: false, timestamp: 115.05)
+        canvas.handlePointerUp(isStylus: false, timestamp: 115.10)
+        XCTAssertFalse(canvas.hasStrokes, "Resting/shifting palm after long Pencil lift must stay rejected")
+
+        // User intentionally glides Mac trackpad/mouse smoothly across the canvas -> unlocks sticky lock
+        canvas.handlePointerMoved(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 116.00)
+        canvas.handlePointerMoved(at: CGPoint(x: 118, y: 105), isStylus: false, timestamp: 116.02)
+        canvas.handlePointerMoved(at: CGPoint(x: 136, y: 110), isStylus: false, timestamp: 116.04)
+        canvas.handlePointerMoved(at: CGPoint(x: 156, y: 115), isStylus: false, timestamp: 116.06)
+        XCTAssertFalse(canvas.isStickyPencilLockEngaged)
+        XCTAssertFalse(canvas.isPencilLockActive(at: 116.10))
+
+        // Now Mac mouse drawing works normally
+        canvas.handlePointerDown(at: CGPoint(x: 156, y: 115), isStylus: false, timestamp: 116.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 190, y: 130), isStylus: false, timestamp: 116.15)
+        canvas.handlePointerUp(isStylus: false, timestamp: 116.20)
+        XCTAssertTrue(canvas.hasStrokes)
     }
 }
