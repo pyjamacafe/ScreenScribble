@@ -42,6 +42,7 @@ final class AnnotationCanvasView: NSView {
 
     // Apple Pencil / stylus lock state (auto-ignores non-stylus input while Pencil is active/nearby)
     static let pencilLockGraceInterval: TimeInterval = 1.5
+    static let focusStylusLockInterval: TimeInterval = 0.35
     static let sidecarDowngradeTimeTolerance: TimeInterval = 0.10
     static let sidecarDowngradeDistanceTolerance: CGFloat = 15.0
 
@@ -62,8 +63,12 @@ final class AnnotationCanvasView: NSView {
         isDrawingActive || isTrackingFocus
     }
 
-    // Tracking area enabled ONLY when Focus tool is active and visible (0 idle events otherwise)
+    // Tracking areas:
+    // - focusTrackingArea enabled ONLY when Focus tool is active and visible (0 idle events otherwise)
+    // - cursorTrackingArea enabled ONLY while overlay is visible and interactive so custom Pen/Sharpie
+    //   cursors apply reliably even on a `.nonactivatingPanel` when ScreenScribble isn't the active app.
     private var focusTrackingArea: NSTrackingArea?
+    private var cursorTrackingArea: NSTrackingArea?
 
     var onHistoryStateChanged: (() -> Void)?
 
@@ -169,11 +174,13 @@ final class AnnotationCanvasView: NSView {
             dimOpacity: state.focusDimOpacity,
             scale: scale
         )
-        window?.invalidateCursorRects(for: self)
+        applyCursorIfPointerInside()
     }
 
     func syncToolAndFocusState(cursorScreenPoint: NSPoint) {
-        let shouldShowFocus = state.isOverlayVisible && !state.effectivePassThrough && state.activeTool == .focus
+        let isInteractive = state.isOverlayVisible && !state.effectivePassThrough
+        let shouldShowFocus = isInteractive && state.activeTool == .focus
+        updateCursorTrackingArea(enabled: isInteractive)
         updateFocusTrackingArea(enabled: shouldShowFocus)
 
         if shouldShowFocus {
@@ -203,7 +210,7 @@ final class AnnotationCanvasView: NSView {
             focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
         }
 
-        window?.invalidateCursorRects(for: self)
+        applyCursorIfPointerInside(cursorScreenPoint: cursorScreenPoint)
     }
 
     func prepareForHide(autoClear: Bool) {
@@ -229,6 +236,7 @@ final class AnnotationCanvasView: NSView {
         removeAllFadingSharpies()
         CATransaction.commit()
 
+        updateCursorTrackingArea(enabled: false)
         updateFocusTrackingArea(enabled: false)
         focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
 
@@ -324,6 +332,14 @@ final class AnnotationCanvasView: NSView {
     override func resetCursorRects() {
         guard !state.effectivePassThrough else { return }
         addCursorRect(bounds, cursor: ToolCursorFactory.cursor(for: state))
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard state.isOverlayVisible, !state.effectivePassThrough else {
+            super.cursorUpdate(with: event)
+            return
+        }
+        ToolCursorFactory.cursor(for: state).set()
     }
 
     /// Commits any in-flight Pen/Sharpie/Eraser gesture cleanly (e.g., on mouseUp, entering pass-through,
@@ -496,13 +512,16 @@ final class AnnotationCanvasView: NSView {
             lastStylusEventTimestamp = timestamp
             return true
         }
-        if state.pencilOnlyMode {
-            return false
+        // Focus is a hover/pointer spotlight: never freeze it on `pencilOnlyMode` or stale `isTrackingFocus`.
+        // Only suppress stray palm/finger events during a brief window while Apple Pencil is actively moving Focus.
+        guard let last = lastStylusEventTimestamp else {
+            return true
         }
-        if activeGestureIsStylus && isGestureActive {
-            return false
+        let elapsed = timestamp - last
+        if elapsed < 0 || elapsed >= Self.focusStylusLockInterval {
+            return true
         }
-        return !isPencilLockActive(at: timestamp)
+        return false
     }
 
     override func tabletProximity(with event: NSEvent) {
@@ -557,7 +576,16 @@ final class AnnotationCanvasView: NSView {
             return
         }
 
-        guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        if state.activeTool == .focus {
+            guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else {
+                if activeGestureIsStylus && isTrackingFocus {
+                    ignoredNonStylusTouchDuringStylusGesture = true
+                }
+                return
+            }
+        } else {
+            guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        }
         if isStylus {
             lastStylusPoint = pt
         }
@@ -582,7 +610,16 @@ final class AnnotationCanvasView: NSView {
             )
         }
 
-        guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        if state.activeTool == .focus {
+            guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else {
+                if activeGestureIsStylus && isTrackingFocus {
+                    ignoredNonStylusTouchDuringStylusGesture = true
+                }
+                return
+            }
+        } else {
+            guard shouldAcceptDrawingPointer(isStylus: isStylus, at: timestamp) else { return }
+        }
         if isStylus {
             lastStylusPoint = pt
         }
@@ -917,6 +954,49 @@ final class AnnotationCanvasView: NSView {
         }
         CATransaction.commit()
         onHistoryStateChanged?()
+    }
+
+    func applyCursorIfPointerInside(cursorScreenPoint: NSPoint = NSEvent.mouseLocation) {
+        if let window {
+            window.invalidateCursorRects(for: self)
+            window.resetCursorRects()
+        }
+        guard state.isOverlayVisible, !state.effectivePassThrough else { return }
+        let localPoint = localPointFromScreen(cursorScreenPoint)
+        if bounds.contains(localPoint) {
+            ToolCursorFactory.cursor(for: state).set()
+        }
+    }
+
+    /// Updates Focus spotlight from the global `.mouseMoved` monitor when ScreenScribble is a
+    /// non-activating overlay (so Focus follows the natural cursor without needing to click).
+    func handleGlobalFocusMouseMoved(screenPoint: NSPoint, timestamp: TimeInterval) {
+        guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
+        guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: timestamp) else { return }
+
+        let localPoint = localPointFromScreen(screenPoint)
+        if bounds.contains(localPoint) {
+            updateFocus(at: localPoint)
+        } else if !focusSpotlightLayer.isHidden {
+            focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
+        }
+    }
+
+    private func updateCursorTrackingArea(enabled: Bool) {
+        if let existing = cursorTrackingArea {
+            removeTrackingArea(existing)
+            cursorTrackingArea = nil
+        }
+
+        guard enabled else { return }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
     }
 
     private func updateFocusTrackingArea(enabled: Bool) {

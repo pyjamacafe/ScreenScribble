@@ -26,54 +26,93 @@ enum ToolCursorFactory {
             return cached
         }
 
-        let hotSpot = NSCursor.arrow.hotSpot
-        let canvasSize = NSSize(width: max(hotSpot.x + 22, 28), height: max(hotSpot.y + 24, 28))
+        let arrow = NSCursor.arrow
+        let arrowImage = arrow.image
+        let hotSpot = arrow.hotSpot
 
-        let image = NSImage(size: canvasSize, flipped: true) { _ in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-
-            // Classic macOS pointer geometry anchored with its tip at `hotSpot`.
-            let ox = hotSpot.x
-            let oy = hotSpot.y
-            let arrow = NSBezierPath()
-            arrow.move(to: NSPoint(x: ox, y: oy))
-            arrow.line(to: NSPoint(x: ox, y: oy + 16.5))
-            arrow.line(to: NSPoint(x: ox + 4.1, y: oy + 12.6))
-            arrow.line(to: NSPoint(x: ox + 6.8, y: oy + 18.2))
-            arrow.line(to: NSPoint(x: ox + 9.1, y: oy + 17.1))
-            arrow.line(to: NSPoint(x: ox + 6.4, y: oy + 11.6))
-            arrow.line(to: NSPoint(x: ox + 11.8, y: oy + 11.6))
-            arrow.close()
-
-            let outlineColor: NSColor = (color == .white)
-                ? NSColor(srgbRed: 0.10, green: 0.10, blue: 0.12, alpha: 0.95)
-                : NSColor.white.withAlphaComponent(0.98)
-
-            // 1. Subtle drop shadow + high-contrast outer border (drawn beneath the fill).
-            ctx.saveGState()
-            let shadow = NSShadow()
-            shadow.shadowOffset = NSSize(width: 0, height: -1.1)
-            shadow.shadowBlurRadius = 1.8
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.32)
-            shadow.set()
-
-            arrow.lineWidth = 2.6
-            arrow.lineJoinStyle = .round
-            arrow.lineCapStyle = .round
-            outlineColor.setStroke()
-            arrow.stroke()
-            ctx.restoreGState()
-
-            // 2. Crisp active pen-color fill on top.
-            color.nsColor.setFill()
-            arrow.fill()
-
-            return true
+        guard let recolored = recolorNativeArrowImage(arrowImage, fillColor: color) else {
+            penCache[color] = arrow
+            return arrow
         }
 
-        let cursor = NSCursor(image: image, hotSpot: hotSpot)
+        let cursor = NSCursor(image: recolored, hotSpot: hotSpot)
         penCache[color] = cursor
         return cursor
+    }
+
+    /// Recolors the dark interior fill of the system's native `NSCursor.arrow.image` to `fillColor`
+    /// while preserving its exact native size, silhouette, hotspot, Retina anti-aliasing, and drop shadow.
+    private static func recolorNativeArrowImage(_ source: NSImage, fillColor: PenColor) -> NSImage? {
+        let size = source.size
+        guard size.width > 0, size.height > 0 else { return nil }
+
+        let scale: CGFloat = 2.0
+        let pixelW = max(1, Int((size.width * scale).rounded()))
+        let pixelH = max(1, Int((size.height * scale).rounded()))
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: pixelW * pixelH * 4)
+
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        ctx.scaleBy(x: scale, y: scale)
+        source.draw(
+            in: NSRect(origin: .zero, size: size),
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        let fillNS = fillColor.nsColor.usingColorSpace(.sRGB) ?? fillColor.nsColor
+        let fr = Double(fillNS.redComponent)
+        let fg = Double(fillNS.greenComponent)
+        let fb = Double(fillNS.blueComponent)
+
+        let (br, bg, bb): (Double, Double, Double) = (fillColor == .white)
+            ? (0.12, 0.12, 0.14)
+            : (1.0, 1.0, 1.0)
+
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let aByte = pixels[i + 3]
+            guard aByte >= 180 else { continue } // Keep transparent background & soft outer drop shadow untouched
+
+            let a = Double(aByte) / 255.0
+            let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
+            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
+            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
+
+            // Native arrow maps interior fill -> lum ≈ 0.0 and white outline -> lum ≈ 1.0.
+            // Linearly blending between `fill` and `border` by luminance preserves exact Retina anti-aliasing.
+            let lum = min(1.0, max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b))
+            let outR = fr * (1.0 - lum) + br * lum
+            let outG = fg * (1.0 - lum) + bg * lum
+            let outB = fb * (1.0 - lum) + bb * lum
+
+            pixels[i] = UInt8(min(255, max(0, (outR * a * 255.0).rounded())))
+            pixels[i + 1] = UInt8(min(255, max(0, (outG * a * 255.0).rounded())))
+            pixels[i + 2] = UInt8(min(255, max(0, (outB * a * 255.0).rounded())))
+        }
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        rep.size = size
+        let result = NSImage(size: size)
+        result.addRepresentation(rep)
+        return result
     }
 
     static func sharpieCursor(color: SharpieColor) -> NSCursor {

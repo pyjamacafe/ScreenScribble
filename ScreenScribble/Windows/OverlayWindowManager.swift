@@ -24,6 +24,7 @@ final class OverlayWindowManager {
     private var hudOrderOutTask: Task<Void, Never>?
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
+    private var focusGlobalMouseMonitor: Any?
 
     init(state: SessionState) {
         self.state = state
@@ -36,6 +37,9 @@ final class OverlayWindowManager {
     isolated deinit {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let focusGlobalMouseMonitor {
+            NSEvent.removeMonitor(focusGlobalMouseMonitor)
         }
     }
 
@@ -131,6 +135,7 @@ final class OverlayWindowManager {
             details: "suppressAutoClear=\(suppressAutoClear) autoClear=\(self.state.autoClearOnHide) tool=\(self.state.activeTool.rawValue)"
         )
         state.isOverlayVisible = false
+        stopFocusGlobalMouseMonitor()
         fnKeyMonitor.stop()
         state.isFnKeyPressed = false
         let shouldClear = !suppressAutoClear && state.autoClearOnHide
@@ -163,7 +168,6 @@ final class OverlayWindowManager {
             entry.panel.ignoresMouseEvents = passThrough
             entry.view.syncBoardMode()
             entry.view.syncVisualConfig()
-            entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
 
             if passThrough {
                 entry.panel.orderFrontRegardless()
@@ -173,6 +177,66 @@ final class OverlayWindowManager {
             } else {
                 entry.panel.orderFrontRegardless()
             }
+
+            // Sync tool/focus/cursor AFTER the panel is ordered front so WindowServer registers
+            // cursor rects on the mapped window immediately.
+            entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
+        }
+
+        syncFocusGlobalMouseMonitor()
+        if !passThrough {
+            applyActiveCursorNowAndNextTick()
+        }
+    }
+
+    /// Global `.mouseMoved` monitor active ONLY while Focus spotlight is visible & interactive.
+    /// Needed because `CanvasPanel` is a `.nonactivatingPanel` (ScreenScribble isn't the active app),
+    /// so macOS delivers hover `mouseMoved` events globally rather than to the background window.
+    private func syncFocusGlobalMouseMonitor() {
+        let shouldMonitor = state.isOverlayVisible && !state.effectivePassThrough && state.activeTool == .focus
+        if shouldMonitor {
+            guard focusGlobalMouseMonitor == nil else { return }
+            focusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                let ts = event.timestamp
+                Task { @MainActor [weak self] in
+                    self?.handleGlobalFocusMouseMoved(at: NSEvent.mouseLocation, timestamp: ts)
+                }
+            }
+        } else {
+            stopFocusGlobalMouseMonitor()
+        }
+    }
+
+    private func stopFocusGlobalMouseMonitor() {
+        if let focusGlobalMouseMonitor {
+            NSEvent.removeMonitor(focusGlobalMouseMonitor)
+            self.focusGlobalMouseMonitor = nil
+        }
+    }
+
+    private func handleGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval) {
+        guard state.isOverlayVisible, !state.effectivePassThrough, state.activeTool == .focus else { return }
+        for entry in canvasPanels.values {
+            entry.view.handleGlobalFocusMouseMoved(screenPoint: screenPoint, timestamp: timestamp)
+        }
+    }
+
+    /// Applies the active tool cursor immediately after panels are ordered front, and again after
+    /// WindowServer finishes mapping the `.nonactivatingPanel` or dismissing a menu bar popup.
+    private func applyActiveCursorNowAndNextTick() {
+        let apply: @MainActor () -> Void = { [weak self] in
+            guard let self, self.state.isOverlayVisible, !self.state.effectivePassThrough else { return }
+            let loc = NSEvent.mouseLocation
+            for entry in self.canvasPanels.values {
+                entry.view.applyCursorIfPointerInside(cursorScreenPoint: loc)
+            }
+        }
+        apply()
+        DispatchQueue.main.async {
+            apply()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            apply()
         }
     }
 
@@ -323,13 +387,17 @@ final class OverlayWindowManager {
                 entry.view.finishActiveGestureIfNeeded()
             }
             entry.panel.ignoresMouseEvents = passThrough
-            entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
             if !passThrough, let preferredScreen, displayID == DisplayInfo.displayID(for: preferredScreen) {
                 entry.panel.makeKeyAndOrderFront(nil)
             }
+            entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
         }
         if state.isToolbarVisible {
             toolbarPanel?.orderFrontRegardless()
+        }
+        syncFocusGlobalMouseMonitor()
+        if !passThrough {
+            applyActiveCursorNowAndNextTick()
         }
     }
 
@@ -341,6 +409,10 @@ final class OverlayWindowManager {
         }
         if state.isOverlayVisible && state.isToolbarVisible {
             toolbarPanel?.orderFrontRegardless()
+        }
+        syncFocusGlobalMouseMonitor()
+        if state.isOverlayVisible && !state.effectivePassThrough {
+            applyActiveCursorNowAndNextTick()
         }
     }
 

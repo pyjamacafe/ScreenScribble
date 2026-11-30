@@ -106,8 +106,12 @@ final class StrokeModelTests: XCTestCase {
     func testCustomToolCursorsAreCachedWithExpectedHotSpots() {
         let pen1 = ToolCursorFactory.penCursor(color: .red, width: .medium)
         let pen2 = ToolCursorFactory.penCursor(color: .red, width: .medium)
+        let penBlue = ToolCursorFactory.penCursor(color: .blue, width: .medium)
         XCTAssertTrue(pen1 === pen2)
+        XCTAssertFalse(pen1 === penBlue)
         XCTAssertEqual(pen1.hotSpot, NSCursor.arrow.hotSpot)
+        XCTAssertNotNil(pen1.image.tiffRepresentation)
+        XCTAssertNotEqual(pen1.image.tiffRepresentation, penBlue.image.tiffRepresentation)
 
         let sharpie1 = ToolCursorFactory.sharpieCursor(color: .cyan)
         let sharpie2 = ToolCursorFactory.sharpieCursor(color: .cyan)
@@ -427,7 +431,7 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
-    func testFocusToolRespectsPencilLockAndPencilOnlyMode() {
+    func testFocusToolRespectsShortStylusLockWithoutFreezingMouseCursor() {
         let suiteName = "com.screenscribble.tests.focus.pencillock.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -438,25 +442,22 @@ final class StrokeModelTests: XCTestCase {
 
         let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 900), state: state)
 
-        // Stylus moves Focus -> Pencil lock activates and blocks stray finger hover/scroll/touches
+        // Normal mouse/trackpad hover works immediately (even when Pencil Only Mode is enabled for drawing)
+        state.pencilOnlyMode = true
+        XCTAssertTrue(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5260.000))
+
+        // Stylus moves Focus -> brief stylus lock (0.35s) blocks stray palm/finger hover/scroll/touches
         canvas.handlePointerDown(at: CGPoint(x: 844.1, y: 520.7), isStylus: true, timestamp: 5263.270)
         canvas.handlePointerDragged(at: CGPoint(x: 990.4, y: 711.3), isStylus: true, timestamp: 5265.495)
         XCTAssertFalse(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5265.511))
-        XCTAssertFalse(canvas.shouldAcceptDrawingPointer(isStylus: false, at: 5265.511))
 
         // Palm mouseUp during active Focus stylus drag is ignored cleanly
         canvas.handlePointerUp(isStylus: false, timestamp: 5265.553)
         XCTAssertFalse(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5265.600))
 
-        // Real stylus lift releases active Focus gesture; after grace window, mouse/trackpad works again
-        canvas.handlePointerUp(isStylus: true, timestamp: 5266.000)
-        XCTAssertFalse(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5266.500))
-        XCTAssertTrue(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5268.000))
-
-        // In strict Pencil Only mode, non-stylus hover/scroll stays blocked unconditionally
-        state.pencilOnlyMode = true
-        XCTAssertFalse(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5270.000))
-        XCTAssertTrue(canvas.shouldAcceptFocusHoverOrScroll(isStylus: true, at: 5270.000))
+        // Once 0.35s elapses without stylus events, mouse/trackpad immediately moves Focus again
+        // (even if Sidecar dropped the stylus mouseUp and even with Pencil Only Mode enabled).
+        XCTAssertTrue(canvas.shouldAcceptFocusHoverOrScroll(isStylus: false, at: 5265.900))
     }
 
     @MainActor
