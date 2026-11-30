@@ -72,6 +72,7 @@ final class KeystrokeHUDPanel: NSPanel {
 struct KeystrokeHUDView: View {
     @Bindable var state: SessionState
     @Bindable var store: KeystrokeHUDStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glassNamespace
 
     private var frameAlignment: Alignment {
@@ -85,16 +86,20 @@ struct KeystrokeHUDView: View {
     }
 
     private var pillTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+
         let isTop = (state.keystrokePosition == .topLeft || state.keystrokePosition == .topRight)
-        let insertY: CGFloat = isTop ? -10 : 10
-        let removeY: CGFloat = isTop ? -6 : 6
+        let insertY: CGFloat = isTop ? -8 : 8
+        let removeY: CGFloat = isTop ? -5 : 5
 
         return .asymmetric(
             insertion: .opacity
-                .combined(with: .scale(scale: 0.88))
+                .combined(with: .scale(scale: 0.95))
                 .combined(with: .offset(y: insertY)),
             removal: .opacity
-                .combined(with: .scale(scale: 0.92))
+                .combined(with: .scale(scale: 0.96))
                 .combined(with: .offset(y: removeY))
         )
     }
@@ -121,7 +126,10 @@ struct KeystrokeHUDView: View {
                 }
                 .padding(10)
             }
-            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.entries)
+            .animation(
+                reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.20, dampingFraction: 1.0),
+                value: store.entries
+            )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: frameAlignment)
     }

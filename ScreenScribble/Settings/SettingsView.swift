@@ -38,6 +38,7 @@ struct SettingsView: View {
     @Bindable var updateManager: UpdateManager
     @Bindable var keystrokeMonitor: KeystrokeMonitor
     @State private var selectedTab: SettingsTab = .general
+    @State private var hoveredTab: SettingsTab? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -46,6 +47,7 @@ struct SettingsView: View {
                 HStack(spacing: 4) {
                     ForEach(SettingsTab.allCases) { tab in
                         let isSelected = (selectedTab == tab)
+                        let isHovered = (hoveredTab == tab)
                         Button {
                             selectedTab = tab
                         } label: {
@@ -62,17 +64,24 @@ struct SettingsView: View {
                                 if isSelected {
                                     Capsule()
                                         .fill(Color.accentColor.opacity(0.16))
+                                } else if isHovered {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.08))
                                 }
                             }
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
+                        .onHover { hovering in
+                            hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                        }
                     }
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .glassEffect(.regular, in: Capsule())
             }
+            .animation(.easeOut(duration: 0.12), value: hoveredTab)
             .padding(.top, 10)
             .padding(.bottom, 8)
 
@@ -108,29 +117,43 @@ struct SettingsView: View {
     }
 }
 
-/// Ensures the Settings window floats cleanly on top while open so it never gets lost behind other apps.
+/// Ensures the Settings window floats cleanly on top while open without stealing focus on re-renders.
 private struct SettingsWindowConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            configure(window: view.window)
+            configure(window: view.window, bringToFront: true)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
-            configure(window: nsView.window)
+            configure(window: nsView.window, bringToFront: false)
         }
     }
 
-    private func configure(window: NSWindow?) {
+    private func configure(window: NSWindow?, bringToFront: Bool) {
         guard let window else { return }
         if window.level != .floating {
             window.level = .floating
         }
         window.collectionBehavior.insert(.moveToActiveSpace)
-        window.makeKeyAndOrderFront(nil)
+        if bringToFront {
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+private struct SettingsPressButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.96
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(!reduceMotion && configuration.isPressed ? pressedScale : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -225,37 +248,6 @@ private struct GeneralSettingsPane: View {
                         Text("Off by default on activation. Toggle anytime with \(state.shortcut(for: .toggleToolbar).displayString) or the menu bar.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Default Board Backdrop")
-                        Text(state.preferredBoardStyle == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    HStack(spacing: 8) {
-                        ForEach([BoardMode.whiteboard, BoardMode.blackboard], id: \.self) { mode in
-                            let isSelected = state.preferredBoardStyle == mode
-                            Button {
-                                state.preferredBoardStyle = mode
-                            } label: {
-                                Circle()
-                                    .fill(mode == .whiteboard ? Color.white : Color(red: 0.10, green: 0.11, blue: 0.13))
-                                    .frame(width: 22, height: 22)
-                                    .overlay {
-                                        Circle()
-                                            .strokeBorder(
-                                                isSelected ? Color.accentColor : Color.primary.opacity(0.28),
-                                                lineWidth: isSelected ? 2.4 : 0.9
-                                            )
-                                    }
-                            }
-                            .buttonStyle(.plain)
-                            .help(mode == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
-                        }
                     }
                 }
             }
@@ -373,6 +365,8 @@ private struct GeneralSettingsPane: View {
 
 private struct ToolsSettingsPane: View {
     @Bindable var state: SessionState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHoveringStrokePreview = false
 
     var body: some View {
         Form {
@@ -396,7 +390,7 @@ private struct ToolsSettingsPane: View {
                                             )
                                     }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                             .help(color.title)
                         }
                     }
@@ -405,29 +399,53 @@ private struct ToolsSettingsPane: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Stroke Width")
-                        Text("\(state.penWidth.title) (\(Int(state.penWidth.points.rounded())) pt) · Click preview to change")
+                        Text("\(state.penWidth.title) (\(Int(state.penWidth.points.rounded())) pt)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button {
-                        withAnimation(.snappy(duration: 0.16)) {
+                        let cycleWidth = {
                             let all = PenWidth.allCases
                             if let idx = all.firstIndex(of: state.penWidth) {
                                 state.penWidth = all[(idx + 1) % all.count]
                             }
                         }
+                        if reduceMotion {
+                            cycleWidth()
+                        } else {
+                            withAnimation(.snappy(duration: 0.16)) {
+                                cycleWidth()
+                            }
+                        }
                     } label: {
-                        Capsule()
-                            .fill(state.penColor.swiftUIColor)
-                            .frame(width: 140, height: state.penWidth.points)
-                            .frame(height: 16)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 6)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                            .contentShape(Capsule())
+                        HStack(spacing: 10) {
+                            Capsule()
+                                .fill(state.penColor.swiftUIColor)
+                                .frame(width: 112, height: state.penWidth.points)
+                                .frame(height: 16)
+
+                            HStack(spacing: 3) {
+                                ForEach(PenWidth.allCases) { width in
+                                    Circle()
+                                        .fill(state.penWidth == width ? Color.primary : Color.primary.opacity(0.25))
+                                        .frame(width: 4.5, height: 4.5)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background {
+                            if isHoveringStrokePreview {
+                                Capsule().fill(Color.primary.opacity(0.08))
+                            }
+                        }
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
+                    .onHover { isHoveringStrokePreview = $0 }
+                    .animation(.easeOut(duration: 0.12), value: isHoveringStrokePreview)
                     .help("Click to cycle thickness: Fine → Medium → Bold")
                 }
             }
@@ -466,7 +484,7 @@ private struct ToolsSettingsPane: View {
                                             )
                                     }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                             .help(color.title)
                         }
                     }
@@ -513,6 +531,39 @@ private struct ToolsSettingsPane: View {
                 Text("Borderless soft spotlight. Scroll or press [ / ] while Focus is active to resize live.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Board") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Default Board Backdrop")
+                        Text(state.preferredBoardStyle == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 8) {
+                        ForEach([BoardMode.whiteboard, BoardMode.blackboard], id: \.self) { mode in
+                            let isSelected = state.preferredBoardStyle == mode
+                            Button {
+                                state.preferredBoardStyle = mode
+                            } label: {
+                                Circle()
+                                    .fill(mode == .whiteboard ? Color.white : Color(red: 0.10, green: 0.11, blue: 0.13))
+                                    .frame(width: 22, height: 22)
+                                    .overlay {
+                                        Circle()
+                                            .strokeBorder(
+                                                isSelected ? Color.accentColor : Color.primary.opacity(0.28),
+                                                lineWidth: isSelected ? 2.4 : 0.9
+                                            )
+                                    }
+                            }
+                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
+                            .help(mode == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -822,7 +873,7 @@ private struct AboutSettingsPane: View {
 
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Current Version: v\(updateManager.currentVersionString) (build \(updateManager.currentBuildString))")
+                        Text("Software Updates")
                         updateStatusLabel
                             .font(.caption)
                             .foregroundStyle(.secondary)

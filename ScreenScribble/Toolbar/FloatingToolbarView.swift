@@ -12,9 +12,17 @@ struct FloatingToolbarView: View {
 
     @Bindable var state: SessionState
     var onSizeChange: ((CGSize) -> Void)? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glassNamespace
     @State private var activeDrawer: ActiveDrawer = .none
     @State private var hoveredID: String? = nil
+
+    private var drawerTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity)
+    }
 
     var body: some View {
         GlassEffectContainer(spacing: 10) {
@@ -23,15 +31,15 @@ struct FloatingToolbarView: View {
                 case .pen where state.activeTool == .pen:
                     penOptionsDrawer
                         .glassEffectID("pen-drawer", in: glassNamespace)
-                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        .transition(drawerTransition)
                 case .sharpie where state.activeTool == .sharpie:
                     sharpieOptionsDrawer
                         .glassEffectID("sharpie-drawer", in: glassNamespace)
-                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        .transition(drawerTransition)
                 case .board:
                     boardOptionsDrawer
                         .glassEffectID("board-drawer", in: glassNamespace)
-                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        .transition(drawerTransition)
                 default:
                     EmptyView()
                 }
@@ -41,10 +49,8 @@ struct FloatingToolbarView: View {
             }
             .padding(10)
         }
-        .animation(.snappy(duration: 0.20), value: activeDrawer)
-        .animation(.snappy(duration: 0.16), value: hoveredID)
-        .animation(.snappy(duration: 0.18), value: state.activeTool)
-        .animation(.snappy(duration: 0.18), value: state.boardMode)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : .snappy(duration: 0.20), value: activeDrawer)
+        .animation(.easeOut(duration: 0.12), value: hoveredID)
         .fixedSize()
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
@@ -159,9 +165,8 @@ struct FloatingToolbarView: View {
                 }
             }
             .contentShape(Capsule())
-            .scaleEffect(isHovered ? 1.07 : 1.0)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ToolbarPressButtonStyle())
         .onHover { hovering in
             updateHover(hoverKey, isHovering: hovering)
         }
@@ -188,9 +193,8 @@ struct FloatingToolbarView: View {
                     }
                 }
                 .contentShape(Capsule())
-                .scaleEffect(isHovered ? 1.07 : 1.0)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ToolbarPressButtonStyle())
         .onHover { hovering in
             updateHover(hoverKey, isHovering: hovering)
         }
@@ -216,9 +220,8 @@ struct FloatingToolbarView: View {
                     }
                 }
                 .contentShape(Circle())
-                .scaleEffect(isHovered ? 1.07 : 1.0)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ToolbarPressButtonStyle())
         .disabled(isDisabled)
         .onHover { hovering in
             updateHover(id, isHovering: hovering)
@@ -254,9 +257,8 @@ struct FloatingToolbarView: View {
                                 }
                             }
                             .contentShape(Circle())
-                            .scaleEffect(state.penColor == color || isHovered ? 1.12 : 1.0)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
                     .onHover { updateHover(hoverKey, isHovering: $0) }
                     .help(color.title)
                 }
@@ -283,9 +285,8 @@ struct FloatingToolbarView: View {
                                 }
                             }
                             .contentShape(Circle())
-                            .scaleEffect(isHovered ? 1.08 : 1.0)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
                     .onHover { updateHover(hoverKey, isHovering: $0) }
                     .help("\(width.title) Pen")
                 }
@@ -322,9 +323,8 @@ struct FloatingToolbarView: View {
                                 }
                             }
                             .contentShape(Circle())
-                            .scaleEffect(state.sharpieColor == color || isHovered ? 1.12 : 1.0)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
                     .onHover { updateHover(hoverKey, isHovering: $0) }
                     .help(color.title)
                 }
@@ -353,9 +353,8 @@ struct FloatingToolbarView: View {
                     )
                 }
                 .contentShape(Capsule())
-                .scaleEffect(isModeHovered ? 1.04 : 1.0)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ToolbarPressButtonStyle())
             .onHover { updateHover(modeKey, isHovering: $0) }
             .help(state.sharpiePersistent ? "Sharpie stays until erased or cleared (click to switch to Auto-Fade)" : "Sharpie fades automatically (click to switch to Persistent)")
         }
@@ -389,9 +388,8 @@ struct FloatingToolbarView: View {
                         }
                     }
                     .contentShape(Capsule())
-                    .scaleEffect(isHovered ? 1.04 : 1.0)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ToolbarPressButtonStyle())
                 .onHover { updateHover(hoverKey, isHovering: $0) }
             }
         }
@@ -431,5 +429,17 @@ struct FloatingToolbarView: View {
         case .focus:
             return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
         }
+    }
+}
+
+private struct ToolbarPressButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.96
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(!reduceMotion && configuration.isPressed ? pressedScale : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
