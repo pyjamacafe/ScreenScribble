@@ -144,7 +144,7 @@ final class DiagnosticLogger {
             writeLine(
                 category: "state",
                 event: "snapshot",
-                details: "overlay=\(state.isOverlayVisible) tool=\(state.activeTool.rawValue) board=\(state.boardMode.rawValue) passThrough=\(state.isPassThrough) fnPressed=\(state.isFnKeyPressed) effectivePassThrough=\(state.effectivePassThrough) fnMode=\(state.fnKeyMode.rawValue) pencilOnly=\(state.pencilOnlyMode) autoClear=\(state.autoClearOnHide) toolbar=\(state.isToolbarVisible) excludedDisplays=\(state.excludedDisplayIDs.count)"
+                details: "overlay=\(state.isOverlayVisible) tool=\(state.activeTool.rawValue) board=\(state.boardMode.rawValue) pencilOnly=\(state.pencilOnlyMode) autoClear=\(state.autoClearOnHide) toolbar=\(state.isToolbarVisible) excludedDisplays=\(state.excludedDisplayIDs.count)"
             )
         }
     }

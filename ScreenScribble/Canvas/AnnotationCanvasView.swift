@@ -43,6 +43,7 @@ final class AnnotationCanvasView: NSView {
     // Apple Pencil / stylus lock state (auto-ignores non-stylus input while Pencil is active/nearby)
     static let pencilLockGraceInterval: TimeInterval = 1.5
     static let focusStylusLockInterval: TimeInterval = 0.35
+    static let staleStylusGestureInterval: TimeInterval = 1.0
     static let sidecarDowngradeTimeTolerance: TimeInterval = 0.10
     static let sidecarDowngradeDistanceTolerance: CGFloat = 15.0
 
@@ -130,7 +131,7 @@ final class AnnotationCanvasView: NSView {
         let scale = window?.backingScaleFactor ?? 2.0
         activePenLayer.contentsScale = scale
         activeSharpieLayer.contentsScale = scale
-        if state.activeTool == .focus && state.isOverlayVisible && !state.effectivePassThrough {
+        if state.activeTool == .focus && state.isOverlayVisible {
             focusSpotlightLayer.updateAppearance(
                 radius: state.focusRadius,
                 dimOpacity: state.focusDimOpacity,
@@ -168,6 +169,9 @@ final class AnnotationCanvasView: NSView {
     }
 
     func syncVisualConfig() {
+        if isDrawingActive {
+            finishActiveGestureIfNeeded()
+        }
         let scale = window?.backingScaleFactor ?? 2.0
         focusSpotlightLayer.updateAppearance(
             radius: state.focusRadius,
@@ -178,7 +182,7 @@ final class AnnotationCanvasView: NSView {
     }
 
     func syncToolAndFocusState(cursorScreenPoint: NSPoint) {
-        let isInteractive = state.isOverlayVisible && !state.effectivePassThrough
+        let isInteractive = state.isOverlayVisible
         let shouldShowFocus = isInteractive && state.activeTool == .focus
         updateCursorTrackingArea(enabled: isInteractive)
         updateFocusTrackingArea(enabled: shouldShowFocus)
@@ -204,7 +208,7 @@ final class AnnotationCanvasView: NSView {
                 DiagnosticLogger.shared.log(
                     "focus",
                     "syncToolAndFocusState.hide",
-                    details: "overlay=\(self.state.isOverlayVisible) passThrough=\(self.state.effectivePassThrough) tool=\(self.state.activeTool.rawValue)"
+                    details: "overlay=\(self.state.isOverlayVisible) tool=\(self.state.activeTool.rawValue)"
                 )
             }
             focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
@@ -330,12 +334,11 @@ final class AnnotationCanvasView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func resetCursorRects() {
-        guard !state.effectivePassThrough else { return }
         addCursorRect(bounds, cursor: ToolCursorFactory.cursor(for: state))
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        guard state.isOverlayVisible, !state.effectivePassThrough else {
+        guard state.isOverlayVisible else {
             super.cursorUpdate(with: event)
             return
         }
@@ -541,7 +544,7 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if let window, !window.isKeyWindow, !state.effectivePassThrough {
+        if let window, !window.isKeyWindow {
             window.makeKey()
         }
         let pt = convert(event.locationInWindow, from: nil)
@@ -675,11 +678,17 @@ final class AnnotationCanvasView: NSView {
         }
 
         // If a stray palm/finger touch was rejected during an active Apple Pencil gesture,
-        // ignore its matching non-stylus mouseUp so the Pencil stroke/focus stays uninterrupted.
+        // ignore its matching non-stylus mouseUp so the Pencil stroke/focus stays uninterrupted —
+        // unless the stylus has been silent for > 1.0s (dropped tabletPoint mouseUp), in which
+        // case commit the stale gesture cleanly.
         if !isStylus && activeGestureIsStylus && isGestureActive && ignoredNonStylusTouchDuringStylusGesture {
-            ignoredNonStylusTouchDuringStylusGesture = false
-            DiagnosticLogger.shared.log("canvas", "ignorePalmMouseUp", details: String(format: "ts=%.3f", timestamp))
-            return
+            let stylusElapsed = lastStylusEventTimestamp.map { timestamp - $0 } ?? 0
+            if stylusElapsed < Self.staleStylusGestureInterval {
+                ignoredNonStylusTouchDuringStylusGesture = false
+                DiagnosticLogger.shared.log("canvas", "ignorePalmMouseUp", details: String(format: "ts=%.3f", timestamp))
+                return
+            }
+            DiagnosticLogger.shared.log("canvas", "commitStaleStylusOnMouseUp", details: String(format: "ts=%.3f elapsed=%.3f", timestamp, stylusElapsed))
         }
 
         if state.activeTool == .focus {
@@ -753,53 +762,52 @@ final class AnnotationCanvasView: NSView {
     // Absorb stray secondary clicks, palm multi-touch gestures, and Apple Pencil mode-change events
     // while actively annotating so Sidecar palm contacts or accidental squeezes don't disrupt strokes.
     override func rightMouseDown(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.rightMouseDown(with: event); return }
-        DiagnosticLogger.shared.log("canvas", "absorb.rightMouseDown", details: "drawing=\(self.isDrawingPen || self.isDrawingSharpie || self.isErasing)")
-        if isDrawingPen || isDrawingSharpie || isErasing {
+        handleSecondaryMouseDown()
+    }
+
+    func handleSecondaryMouseDown() {
+        DiagnosticLogger.shared.log(
+            "canvas",
+            "absorb.rightMouseDown",
+            details: "drawing=\(self.isDrawingActive) activeStylus=\(self.activeGestureIsStylus)"
+        )
+        // Keep active Apple Pencil strokes uninterrupted when a 2-finger/palm contact triggers
+        // a stray Sidecar right-click.
+        if isDrawingActive && !activeGestureIsStylus {
             finishActiveGestureIfNeeded()
         }
     }
 
-    override func rightMouseDragged(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.rightMouseDragged(with: event); return }
-    }
+    override func rightMouseDragged(with event: NSEvent) {}
 
-    override func rightMouseUp(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.rightMouseUp(with: event); return }
-    }
+    override func rightMouseUp(with event: NSEvent) {}
 
     override func otherMouseDown(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.otherMouseDown(with: event); return }
         DiagnosticLogger.shared.log("canvas", "absorb.otherMouseDown", details: "btn=\(event.buttonNumber)")
     }
 
     override func magnify(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.magnify(with: event); return }
         DiagnosticLogger.shared.log("canvas", "absorb.magnify", details: String(format: "mag=%.3f", event.magnification))
     }
 
     override func smartMagnify(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.smartMagnify(with: event); return }
         DiagnosticLogger.shared.log("canvas", "absorb.smartMagnify", details: "")
     }
 
     override func rotate(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.rotate(with: event); return }
         DiagnosticLogger.shared.log("canvas", "absorb.rotate", details: String(format: "rot=%.3f", event.rotation))
     }
 
     override func swipe(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.swipe(with: event); return }
         DiagnosticLogger.shared.log("canvas", "absorb.swipe", details: "")
     }
 
     override func changeMode(with event: NSEvent) {
-        guard !state.effectivePassThrough else { super.changeMode(with: event); return }
         DiagnosticLogger.shared.log("canvas", "absorb.changeMode", details: "")
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
+        guard state.activeTool == .focus, state.isOverlayVisible else { return }
         let isStylus = event.subtype == .tabletPoint
         guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
         let pt = convert(event.locationInWindow, from: nil)
@@ -810,7 +818,7 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
+        guard state.activeTool == .focus, state.isOverlayVisible else { return }
         let isStylus = event.subtype == .tabletPoint
         guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: event.timestamp) else { return }
         let pt = convert(event.locationInWindow, from: nil)
@@ -829,10 +837,6 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard !state.effectivePassThrough else {
-            super.scrollWheel(with: event)
-            return
-        }
         guard state.activeTool == .focus else {
             // Absorb accidental 2-finger / palm scroll events on Sidecar while drawing.
             DiagnosticLogger.shared.log("canvas", "absorb.scrollWheel", details: String(format: "dy=%.2f precise=%@", event.scrollingDeltaY, "\(event.hasPreciseScrollingDeltas)"))
@@ -961,7 +965,7 @@ final class AnnotationCanvasView: NSView {
             window.invalidateCursorRects(for: self)
             window.resetCursorRects()
         }
-        guard state.isOverlayVisible, !state.effectivePassThrough else { return }
+        guard state.isOverlayVisible else { return }
         let localPoint = localPointFromScreen(cursorScreenPoint)
         if bounds.contains(localPoint) {
             ToolCursorFactory.cursor(for: state).set()
@@ -971,7 +975,7 @@ final class AnnotationCanvasView: NSView {
     /// Updates Focus spotlight from the global `.mouseMoved` monitor when ScreenScribble is a
     /// non-activating overlay (so Focus follows the natural cursor without needing to click).
     func handleGlobalFocusMouseMoved(screenPoint: NSPoint, timestamp: TimeInterval) {
-        guard state.activeTool == .focus, state.isOverlayVisible, !state.effectivePassThrough else { return }
+        guard state.activeTool == .focus, state.isOverlayVisible else { return }
         guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: timestamp) else { return }
 
         let localPoint = localPointFromScreen(screenPoint)

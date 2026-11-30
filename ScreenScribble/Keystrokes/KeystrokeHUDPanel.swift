@@ -68,7 +68,7 @@ final class KeystrokeHUDPanel: NSPanel {
     }
 }
 
-/// Graceful macOS 27 Liquid Glass renderer for single-pill and vertical/horizontal stacked keystrokes.
+/// Graceful macOS 27 Liquid Glass renderer for single-pill and horizontal stacked keystrokes.
 struct KeystrokeHUDView: View {
     @Bindable var state: SessionState
     @Bindable var store: KeystrokeHUDStore
@@ -81,14 +81,6 @@ struct KeystrokeHUDView: View {
         case .bottomRight: return .bottomTrailing
         case .topLeft: return .topLeading
         case .topRight: return .topTrailing
-        }
-    }
-
-    private var stackHorizontalAlignment: HorizontalAlignment {
-        switch state.keystrokePosition {
-        case .bottomLeft, .topLeft: return .leading
-        case .bottomRight, .topRight: return .trailing
-        case .bottomCenter: return .center
         }
     }
 
@@ -119,14 +111,8 @@ struct KeystrokeHUDView: View {
                                 keycapPill(entry)
                             }
                         }
-                    } else if state.keystrokeDirection == .horizontal {
-                        HStack(spacing: 8) {
-                            ForEach(store.entries) { entry in
-                                keycapPill(entry)
-                            }
-                        }
                     } else {
-                        VStack(alignment: stackHorizontalAlignment, spacing: 7) {
+                        HStack(spacing: 8) {
                             ForEach(store.entries) { entry in
                                 keycapPill(entry)
                             }

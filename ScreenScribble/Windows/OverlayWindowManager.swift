@@ -16,7 +16,6 @@ final class OverlayWindowManager {
     let keystrokeStore = KeystrokeHUDStore()
 
     private let hotkeyManager = HotkeyManager()
-    private let fnKeyMonitor = FnKeyMonitor()
 
     private var canvasPanels: [CGDirectDisplayID: (panel: CanvasPanel, view: AnnotationCanvasView)] = [:]
     private var toolbarPanel: ToolbarPanel?
@@ -52,7 +51,6 @@ final class OverlayWindowManager {
         state.onClearCanvas = { [weak self] in self?.clearAllCanvases() }
         state.onUndo = { [weak self] in self?.undoActiveCanvas() }
         state.onRedo = { [weak self] in self?.redoActiveCanvas() }
-        state.onPassThroughChanged = { [weak self] in self?.syncPassThrough() }
         state.onToolbarVisibilityChanged = { [weak self] in self?.syncToolbarVisibility() }
         state.onToolOrBoardChanged = { [weak self] in self?.syncAllCanvases() }
         state.onVisualConfigChanged = { [weak self] in self?.syncVisualConfig() }
@@ -117,11 +115,8 @@ final class OverlayWindowManager {
         DiagnosticLogger.shared.log(
             "overlay",
             "show",
-            details: "panels=\(self.canvasPanels.count) tool=\(self.state.activeTool.rawValue) passThrough=\(self.state.effectivePassThrough)"
+            details: "panels=\(self.canvasPanels.count) tool=\(self.state.activeTool.rawValue)"
         )
-        fnKeyMonitor.start(needsGlobalFallback: state.effectivePassThrough) { [weak self] pressed in
-            self?.state.setFnKeyPressed(pressed)
-        }
 
         presentActiveCanvasPanels()
         syncToolbarVisibility()
@@ -136,8 +131,6 @@ final class OverlayWindowManager {
         )
         state.isOverlayVisible = false
         stopFocusGlobalMouseMonitor()
-        fnKeyMonitor.stop()
-        state.isFnKeyPressed = false
         let shouldClear = !suppressAutoClear && state.autoClearOnHide
 
         for entry in canvasPanels.values {
@@ -162,16 +155,13 @@ final class OverlayWindowManager {
     private func presentActiveCanvasPanels() {
         let preferredScreen = preferredEnabledScreen()
         let cursorLocation = NSEvent.mouseLocation
-        let passThrough = state.effectivePassThrough
 
         for (displayID, entry) in canvasPanels {
-            entry.panel.ignoresMouseEvents = passThrough
+            entry.panel.ignoresMouseEvents = false
             entry.view.syncBoardMode()
             entry.view.syncVisualConfig()
 
-            if passThrough {
-                entry.panel.orderFrontRegardless()
-            } else if let preferredScreen, displayID == DisplayInfo.displayID(for: preferredScreen) {
+            if let preferredScreen, displayID == DisplayInfo.displayID(for: preferredScreen) {
                 lastActiveDisplayID = displayID
                 entry.panel.makeKeyAndOrderFront(nil)
             } else {
@@ -184,16 +174,14 @@ final class OverlayWindowManager {
         }
 
         syncFocusGlobalMouseMonitor()
-        if !passThrough {
-            applyActiveCursorNowAndNextTick()
-        }
+        applyActiveCursorNowAndNextTick()
     }
 
     /// Global `.mouseMoved` monitor active ONLY while Focus spotlight is visible & interactive.
     /// Needed because `CanvasPanel` is a `.nonactivatingPanel` (ScreenScribble isn't the active app),
     /// so macOS delivers hover `mouseMoved` events globally rather than to the background window.
     private func syncFocusGlobalMouseMonitor() {
-        let shouldMonitor = state.isOverlayVisible && !state.effectivePassThrough && state.activeTool == .focus
+        let shouldMonitor = state.isOverlayVisible && state.activeTool == .focus
         if shouldMonitor {
             guard focusGlobalMouseMonitor == nil else { return }
             focusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
@@ -215,7 +203,7 @@ final class OverlayWindowManager {
     }
 
     private func handleGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval) {
-        guard state.isOverlayVisible, !state.effectivePassThrough, state.activeTool == .focus else { return }
+        guard state.isOverlayVisible, state.activeTool == .focus else { return }
         for entry in canvasPanels.values {
             entry.view.handleGlobalFocusMouseMoved(screenPoint: screenPoint, timestamp: timestamp)
         }
@@ -225,7 +213,7 @@ final class OverlayWindowManager {
     /// WindowServer finishes mapping the `.nonactivatingPanel` or dismissing a menu bar popup.
     private func applyActiveCursorNowAndNextTick() {
         let apply: @MainActor () -> Void = { [weak self] in
-            guard let self, self.state.isOverlayVisible, !self.state.effectivePassThrough else { return }
+            guard let self, self.state.isOverlayVisible else { return }
             let loc = NSEvent.mouseLocation
             for entry in self.canvasPanels.values {
                 entry.view.applyCursorIfPointerInside(cursorScreenPoint: loc)
@@ -370,37 +358,6 @@ final class OverlayWindowManager {
         toolbarPanel.orderFrontRegardless()
     }
 
-    private func syncPassThrough() {
-        guard state.isOverlayVisible else { return }
-        let passThrough = state.effectivePassThrough
-        DiagnosticLogger.shared.log(
-            "overlay",
-            "syncPassThrough",
-            details: "effective=\(passThrough) manual=\(self.state.isPassThrough) fnPressed=\(self.state.isFnKeyPressed) fnMode=\(self.state.fnKeyMode.rawValue)"
-        )
-        fnKeyMonitor.updateFallbackNeeded(passThrough)
-
-        let cursorLocation = NSEvent.mouseLocation
-        let preferredScreen = preferredEnabledScreen()
-        for (displayID, entry) in canvasPanels {
-            if passThrough {
-                entry.view.finishActiveGestureIfNeeded()
-            }
-            entry.panel.ignoresMouseEvents = passThrough
-            if !passThrough, let preferredScreen, displayID == DisplayInfo.displayID(for: preferredScreen) {
-                entry.panel.makeKeyAndOrderFront(nil)
-            }
-            entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
-        }
-        if state.isToolbarVisible {
-            toolbarPanel?.orderFrontRegardless()
-        }
-        syncFocusGlobalMouseMonitor()
-        if !passThrough {
-            applyActiveCursorNowAndNextTick()
-        }
-    }
-
     private func syncAllCanvases() {
         let cursorLocation = NSEvent.mouseLocation
         for entry in canvasPanels.values {
@@ -411,7 +368,7 @@ final class OverlayWindowManager {
             toolbarPanel?.orderFrontRegardless()
         }
         syncFocusGlobalMouseMonitor()
-        if state.isOverlayVisible && !state.effectivePassThrough {
+        if state.isOverlayVisible {
             applyActiveCursorNowAndNextTick()
         }
     }
@@ -502,10 +459,6 @@ final class OverlayWindowManager {
         }
         if state.shortcut(for: .toggleToolbar).matches(event: event) {
             state.toggleToolbar()
-            return true
-        }
-        if state.shortcut(for: .togglePassThrough).matches(event: event) {
-            state.togglePassThrough()
             return true
         }
         if state.shortcut(for: .clearCanvas).matches(event: event) {

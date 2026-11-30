@@ -76,6 +76,9 @@ struct ScreenScribbleApp: App {
     private func wireSettingsAction() {
         controller.state.onOpenSettings = { [controller, openSettings] in
             controller.windowManager.hideOverlay(suppressAutoClear: true)
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                NSApplication.shared.setActivationPolicy(.regular)
+            }
             NSApplication.shared.activate()
             openSettings()
         }
@@ -213,35 +216,6 @@ struct ScreenScribbleApp: App {
                 Divider()
                 Button("Enable All Displays") {
                     state.enableAllDisplays()
-                }
-            }
-        }
-
-        Toggle("Pass-Through Mode", isOn: Binding(
-            get: { state.effectivePassThrough },
-            set: { newValue in
-                if state.fnKeyMode == .draw {
-                    state.setFnKeyMode(newValue ? .draw : .passThrough)
-                } else if state.isPassThrough != newValue {
-                    state.togglePassThrough()
-                }
-            }
-        ))
-        .disabled(!state.isOverlayVisible)
-        .menuKeyboardShortcut(state.shortcut(for: .togglePassThrough))
-
-        Menu("Fn Key: Hold to \(state.fnKeyMode.shortTitle)") {
-            ForEach(FnKeyMode.allCases) { mode in
-                Button {
-                    state.setFnKeyMode(mode)
-                } label: {
-                    HStack {
-                        Text(mode.title)
-                        if state.fnKeyMode == mode {
-                            Spacer()
-                            Image(systemName: "checkmark")
-                        }
-                    }
                 }
             }
         }

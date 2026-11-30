@@ -114,7 +114,6 @@ final class KeystrokeAndDisplayTests: XCTestCase {
         // Configure keystroke preferences with out-of-range values to verify clamping
         state.showKeystrokes = true
         state.keystrokeStyle = .stack
-        state.keystrokeDirection = .horizontal
         state.keystrokeMaxCount = 99
         state.keystrokeDuration = 20.0
         state.keystrokePosition = .bottomRight
@@ -128,7 +127,6 @@ final class KeystrokeAndDisplayTests: XCTestCase {
         XCTAssertTrue(reloaded.isDisplayEnabled("display-A"))
         XCTAssertFalse(reloaded.isDisplayEnabled("display-B"))
         XCTAssertTrue(reloaded.showKeystrokes)
-        XCTAssertEqual(reloaded.keystrokeDirection, .horizontal)
         XCTAssertEqual(reloaded.keystrokeMaxCount, 10)
         XCTAssertEqual(reloaded.keystrokePosition, .bottomRight)
 

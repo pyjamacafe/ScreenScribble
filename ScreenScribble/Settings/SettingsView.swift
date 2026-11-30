@@ -1,31 +1,136 @@
+import AppKit
 import SwiftUI
 
-/// Native macOS 27 Liquid Glass Settings / Preferences window with tabs on top.
+/// Native macOS 27 Liquid Glass Settings / Preferences window with horizontal icon+text tabs on top.
 /// Unloaded completely when closed so idle memory and CPU remain minimal.
 struct SettingsView: View {
+    private enum SettingsTab: String, CaseIterable, Identifiable {
+        case general
+        case tools
+        case keystrokes
+        case shortcuts
+        case about
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .general: return "General"
+            case .tools: return "Tools & Board"
+            case .keystrokes: return "Keystrokes"
+            case .shortcuts: return "Shortcuts"
+            case .about: return "About"
+            }
+        }
+
+        var symbolName: String {
+            switch self {
+            case .general: return "gearshape"
+            case .tools: return "paintbrush.pointed"
+            case .keystrokes: return "command.square"
+            case .shortcuts: return "keyboard"
+            case .about: return "info.circle"
+            }
+        }
+    }
+
     @Bindable var state: SessionState
     @Bindable var updateManager: UpdateManager
     @Bindable var keystrokeMonitor: KeystrokeMonitor
+    @State private var selectedTab: SettingsTab = .general
 
     var body: some View {
-        TabView {
-            Tab("General", systemImage: "gearshape") {
-                GeneralSettingsPane(state: state, updateManager: updateManager)
+        VStack(spacing: 0) {
+            // Horizontal icon + text-on-right Liquid Glass tab bar
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 4) {
+                    ForEach(SettingsTab.allCases) { tab in
+                        let isSelected = (selectedTab == tab)
+                        Button {
+                            selectedTab = tab
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: tab.symbolName)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                Text(tab.title)
+                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color.accentColor.opacity(0.16))
+                                }
+                            }
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .glassEffect(.regular, in: Capsule())
             }
+            .padding(.top, 10)
+            .padding(.bottom, 8)
 
-            Tab("Tools & Board", systemImage: "paintbrush.pointed") {
-                ToolsSettingsPane(state: state)
-            }
+            Divider()
 
-            Tab("Keystrokes", systemImage: "command.square") {
-                KeystrokesSettingsPane(state: state, keystrokeMonitor: keystrokeMonitor)
+            Group {
+                switch selectedTab {
+                case .general:
+                    GeneralSettingsPane(state: state)
+                case .tools:
+                    ToolsSettingsPane(state: state)
+                case .keystrokes:
+                    KeystrokesSettingsPane(state: state, keystrokeMonitor: keystrokeMonitor)
+                case .shortcuts:
+                    ShortcutsSettingsPane(state: state)
+                case .about:
+                    AboutSettingsPane(updateManager: updateManager)
+                }
             }
-
-            Tab("Shortcuts", systemImage: "keyboard") {
-                ShortcutsSettingsPane(state: state)
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 550, height: 570)
+        .frame(width: 600, height: 590)
+        .background(SettingsWindowConfigurator())
+        .onAppear {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate()
+        }
+        .onDisappear {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
+    }
+}
+
+/// Ensures the Settings window floats cleanly on top while open so it never gets lost behind other apps.
+private struct SettingsWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            configure(window: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            configure(window: nsView.window)
+        }
+    }
+
+    private func configure(window: NSWindow?) {
+        guard let window else { return }
+        if window.level != .floating {
+            window.level = .floating
+        }
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -33,7 +138,6 @@ struct SettingsView: View {
 
 private struct GeneralSettingsPane: View {
     @Bindable var state: SessionState
-    @Bindable var updateManager: UpdateManager
     @State private var launchAtLogin: Bool = false
     @State private var logFileSizeText: String = "Empty"
     @State private var copiedLogPath: Bool = false
@@ -124,25 +228,36 @@ private struct GeneralSettingsPane: View {
                     }
                 }
 
-                Picker("Fn Key Action", selection: Binding(
-                    get: { state.fnKeyMode },
-                    set: { state.setFnKeyMode($0) }
-                )) {
-                    ForEach(FnKeyMode.allCases) { mode in
-                        Text("Hold Fn to \(mode.shortTitle)").tag(mode)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Default Board Backdrop")
+                        Text(state.preferredBoardStyle == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 8) {
+                        ForEach([BoardMode.whiteboard, BoardMode.blackboard], id: \.self) { mode in
+                            let isSelected = state.preferredBoardStyle == mode
+                            Button {
+                                state.preferredBoardStyle = mode
+                            } label: {
+                                Circle()
+                                    .fill(mode == .whiteboard ? Color.white : Color(red: 0.10, green: 0.11, blue: 0.13))
+                                    .frame(width: 22, height: 22)
+                                    .overlay {
+                                        Circle()
+                                            .strokeBorder(
+                                                isSelected ? Color.accentColor : Color.primary.opacity(0.28),
+                                                lineWidth: isSelected ? 2.4 : 0.9
+                                            )
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .help(mode == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-
-                Text(state.fnKeyMode.descriptionText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Picker("Default Board Backdrop", selection: $state.preferredBoardStyle) {
-                    Text("Whiteboard (Light)").tag(BoardMode.whiteboard)
-                    Text("Blackboard (Dark)").tag(BoardMode.blackboard)
-                }
-                .pickerStyle(.segmented)
             }
 
             Section("Diagnostics") {
@@ -196,45 +311,21 @@ private struct GeneralSettingsPane: View {
                     }
                     .buttonStyle(.bordered)
                 }
-            }
 
-            Section("Updates") {
-                Toggle("Check for Updates Automatically", isOn: $updateManager.checkAutomatically)
-
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Current Version: v\(updateManager.currentVersionString) (build \(updateManager.currentBuildString))")
-                        updateStatusLabel
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-
-                    if updateManager.isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-
-                    if let release = updateManager.availableRelease {
-                        Button("View") {
-                            updateManager.openReleasesPage()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Report an Issue")
+                            Text("Tip: Turn on **Collect Diagnostic Logs**, reproduce the problem, then click **Reveal Log** and attach `~/ScreenScribble-diagnostics.log` to your GitHub issue.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .buttonStyle(.bordered)
-
-                        Button("Install \(release.tagName)") {
-                            Task {
-                                await updateManager.installAndRelaunch(release)
-                            }
+                        Spacer()
+                        Button("New GitHub Issue…") {
+                            openNewGitHubIssue()
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(updateManager.isBusy)
-                    } else {
-                        Button(updateManager.isInstalling ? "Installing…" : (updateManager.isChecking ? "Checking…" : "Check Now")) {
-                            Task {
-                                await updateManager.checkForUpdates(userInitiated: true)
-                            }
-                        }
-                        .disabled(updateManager.isBusy)
                     }
                 }
             }
@@ -247,26 +338,33 @@ private struct GeneralSettingsPane: View {
         }
     }
 
-    @ViewBuilder
-    private var updateStatusLabel: some View {
-        switch updateManager.status {
-        case .idle:
-            Text("Checks GitHub Releases on launch (at most once every 24 hours).")
-        case .checking:
-            Text("Checking GitHub Releases…")
-        case .upToDate(let version):
-            Text("You're up to date (v\(version)).")
-        case .justUpdated(let version):
-            Text("Successfully updated to v\(version).")
-                .foregroundStyle(.green)
-        case .updateAvailable(let release):
-            Text("New release \(release.tagName) is ready to install.")
-                .foregroundStyle(.green)
-        case .installing(let step):
-            Text(step)
-        case .failed(let message):
-            Text(message)
-                .foregroundStyle(.orange)
+    private func openNewGitHubIssue() {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = info?["CFBundleVersion"] as? String ?? "unknown"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let body = """
+        **Describe the issue**
+        <!-- What happened and what did you expect? -->
+
+        **Steps to reproduce**
+        1. 
+        2. 
+
+        **Environment**
+        - ScreenScribble: v\(version) (build \(build))
+        - macOS: \(osVersion)
+
+        **Diagnostic Log**
+        <!-- Please attach ~/ScreenScribble-diagnostics.log (enable "Collect Diagnostic Logs" in Settings -> General -> Diagnostics, reproduce the issue, then click Reveal Log). -->
+        """
+
+        var components = URLComponents(string: "https://github.com/pyjamacafe/ScreenScribble/issues/new")
+        components?.queryItems = [
+            URLQueryItem(name: "body", value: body)
+        ]
+        if let url = components?.url {
+            NSWorkspace.shared.open(url)
         }
     }
 }
@@ -304,46 +402,73 @@ private struct ToolsSettingsPane: View {
                     }
                 }
 
-                Picker("Stroke Width", selection: $state.penWidth) {
-                    ForEach(PenWidth.allCases) { width in
-                        Text(width.title).tag(width)
-                    }
-                }
-                .pickerStyle(.segmented)
-
                 HStack {
-                    Text("Preview")
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stroke Width")
+                        Text("\(state.penWidth.title) (\(Int(state.penWidth.points.rounded())) pt) · Click preview to change")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Capsule()
-                        .fill(state.penColor.swiftUIColor)
-                        .frame(width: 140, height: state.penWidth.points)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .glassEffect(.regular, in: Capsule())
+                    Button {
+                        withAnimation(.snappy(duration: 0.16)) {
+                            let all = PenWidth.allCases
+                            if let idx = all.firstIndex(of: state.penWidth) {
+                                state.penWidth = all[(idx + 1) % all.count]
+                            }
+                        }
+                    } label: {
+                        Capsule()
+                            .fill(state.penColor.swiftUIColor)
+                            .frame(width: 140, height: state.penWidth.points)
+                            .frame(height: 16)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to cycle thickness: Fine → Medium → Bold")
                 }
             }
 
             Section("Sharpie") {
-                Picker("Stroke Persistence", selection: $state.sharpiePersistent) {
-                    Text("Persistent").tag(true)
-                    Text("Auto-Fade Timeout").tag(false)
+                Toggle(isOn: $state.sharpiePersistent) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Persistent Strokes")
+                        Text(
+                            state.sharpiePersistent
+                                ? "Sharpie strokes remain on screen and can be selectively removed with the Eraser."
+                                : "Sharpie strokes smoothly fade away after the timeout below."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
-                .pickerStyle(.segmented)
 
-                Text(
-                    state.sharpiePersistent
-                        ? "Sharpie strokes remain on screen and can be selectively removed with the Eraser."
-                        : "Sharpie strokes smoothly fade away after the timeout below."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                Picker("Glow Color", selection: $state.sharpieColor) {
-                    ForEach(SharpieColor.allCases) { color in
-                        Label(color.title, systemImage: "circle.fill")
-                            .tint(color.swiftUIColor)
-                            .tag(color)
+                HStack {
+                    Text("Glow Color")
+                    Spacer()
+                    HStack(spacing: 8) {
+                        ForEach(SharpieColor.allCases) { color in
+                            Button {
+                                state.sharpieColor = color
+                            } label: {
+                                Circle()
+                                    .fill(color.swiftUIColor)
+                                    .frame(width: 20, height: 20)
+                                    .shadow(color: color.swiftUIColor.opacity(0.55), radius: 3)
+                                    .overlay {
+                                        Circle()
+                                            .strokeBorder(
+                                                state.sharpieColor == color ? Color.primary : Color.primary.opacity(0.22),
+                                                lineWidth: state.sharpieColor == color ? 2.2 : 0.75
+                                            )
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .help(color.title)
+                        }
                     }
                 }
 
@@ -487,13 +612,6 @@ private struct KeystrokesSettingsPane: View {
                 .pickerStyle(.segmented)
 
                 if state.keystrokeStyle == .stack {
-                    Picker("Stack Direction", selection: $state.keystrokeDirection) {
-                        ForEach(KeystrokeLayoutDirection.allCases) { dir in
-                            Text(dir.title).tag(dir)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
                     Stepper(value: $state.keystrokeMaxCount, in: 1...10) {
                         HStack {
                             Text("Retained Keystrokes")
@@ -527,14 +645,8 @@ private struct KeystrokesSettingsPane: View {
                     GlassEffectContainer(spacing: 8) {
                         if state.keystrokeStyle == .singlePill {
                             previewPill("⌘⇧P")
-                        } else if state.keystrokeDirection == .horizontal {
-                            HStack(spacing: 6) {
-                                ForEach(previewTokens.prefix(state.keystrokeMaxCount), id: \.self) { token in
-                                    previewPill(token)
-                                }
-                            }
                         } else {
-                            VStack(spacing: 6) {
+                            HStack(spacing: 6) {
                                 ForEach(previewTokens.prefix(state.keystrokeMaxCount), id: \.self) { token in
                                     previewPill(token)
                                 }
@@ -578,7 +690,7 @@ private struct ShortcutsSettingsPane: View {
     private let appActions: [ShortcutAction] = [.toggleOverlay, .toggleKeystrokes, .openSettings, .quit]
     private let toolActions: [ShortcutAction] = [
         .pen, .sharpie, .eraser, .focus,
-        .toggleBoard, .toggleToolbar, .togglePassThrough, .clearCanvas
+        .toggleBoard, .toggleToolbar, .clearCanvas
     ]
 
     private var duplicateShortcuts: Set<KeyShortcut> {
@@ -608,12 +720,11 @@ private struct ShortcutsSettingsPane: View {
             }
 
             Section("Built-In Controls") {
-                readOnlyRow(action: "Select Pen Color (1–7) / Sharpie Color (1–4)", keys: "1 – 7")
+                readOnlyRow(action: "Select Pen Color (1–5) / Sharpie Color (1–4)", keys: "1 – 5")
                 readOnlyRow(action: "Increase / Decrease Pen Width", keys: "+ / -")
                 readOnlyRow(action: "Clear Canvas (Alternate)", keys: "⌫ / ⌦")
                 readOnlyRow(action: "Resize Focus Circle", keys: "Scroll or [ / ]")
                 readOnlyRow(action: "Undo / Redo", keys: "⌘Z / ⌘⇧Z")
-                readOnlyRow(action: state.fnKeyMode.title, keys: "Hold Fn")
                 readOnlyRow(action: "Hide Overlay", keys: "Esc")
             }
 
@@ -667,6 +778,140 @@ private struct ShortcutsSettingsPane: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
                 .glassEffect(.regular, in: Capsule())
+        }
+    }
+}
+
+// MARK: - About Pane
+
+private struct AboutSettingsPane: View {
+    @Bindable var updateManager: UpdateManager
+    private let repositoryURL = URL(string: "https://github.com/pyjamacafe/ScreenScribble")!
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(spacing: 12) {
+                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 72, height: 72)
+
+                    VStack(spacing: 4) {
+                        Text("ScreenScribble")
+                            .font(.title2.weight(.bold))
+
+                        Text("Version v\(updateManager.currentVersionString) (build \(updateManager.currentBuildString))")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+
+                    Text("A lightweight, zero-idle-CPU macOS screen annotation, spotlight focus, and live keystroke overlay built with SwiftUI, AppKit, and Core Animation.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+
+            Section("Updates") {
+                Toggle("Check for Updates Automatically", isOn: $updateManager.checkAutomatically)
+
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Current Version: v\(updateManager.currentVersionString) (build \(updateManager.currentBuildString))")
+                        updateStatusLabel
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    if updateManager.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    if let release = updateManager.availableRelease {
+                        Button("View") {
+                            updateManager.openReleasesPage()
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("Install \(release.tagName)") {
+                            Task {
+                                await updateManager.installAndRelaunch(release)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(updateManager.isBusy)
+                    } else {
+                        Button(updateManager.isInstalling ? "Installing…" : (updateManager.isChecking ? "Checking…" : "Check Now")) {
+                            Task {
+                                await updateManager.checkForUpdates(userInitiated: true)
+                            }
+                        }
+                        .disabled(updateManager.isBusy)
+                    }
+                }
+            }
+
+            Section("Links & License") {
+                HStack {
+                    Text("Source Code")
+                    Spacer()
+                    Link("github.com/pyjamacafe/ScreenScribble", destination: repositoryURL)
+                }
+
+                HStack {
+                    Text("Releases & Changelog")
+                    Spacer()
+                    Button("Open GitHub Releases…") {
+                        updateManager.openReleasesPage()
+                    }
+                    .buttonStyle(.link)
+                }
+
+                HStack {
+                    Text("License")
+                    Spacer()
+                    Text("MIT License")
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Text("Author")
+                    Spacer()
+                    Text("© Piyush Itankar")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var updateStatusLabel: some View {
+        switch updateManager.status {
+        case .idle:
+            Text("Checks GitHub Releases on launch (at most once every 24 hours).")
+        case .checking:
+            Text("Checking GitHub Releases…")
+        case .upToDate(let version):
+            Text("You're up to date (v\(version)).")
+        case .justUpdated(let version):
+            Text("Successfully updated to v\(version).")
+                .foregroundStyle(.green)
+        case .updateAvailable(let release):
+            Text("New release \(release.tagName) is ready to install.")
+                .foregroundStyle(.green)
+        case .installing(let step):
+            Text(step)
+        case .failed(let message):
+            Text(message)
+                .foregroundStyle(.orange)
         }
     }
 }

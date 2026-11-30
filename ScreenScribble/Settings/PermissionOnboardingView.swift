@@ -39,7 +39,7 @@ struct PermissionOnboardingView: View {
 
                 permissionRow(
                     title: "Accessibility",
-                    subtitle: "Enables zero-CPU global Fn-key pass-through/draw detection and backup keystroke capture.",
+                    subtitle: "Enables zero-CPU backup keystroke capture when Input Monitoring is unavailable.",
                     granted: keystrokeMonitor.hasAccessibility,
                     buttonTitle: "Open…"
                 ) {

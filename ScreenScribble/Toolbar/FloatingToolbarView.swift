@@ -45,7 +45,6 @@ struct FloatingToolbarView: View {
         .animation(.snappy(duration: 0.16), value: hoveredID)
         .animation(.snappy(duration: 0.18), value: state.activeTool)
         .animation(.snappy(duration: 0.18), value: state.boardMode)
-        .animation(.snappy(duration: 0.18), value: state.effectivePassThrough)
         .fixedSize()
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
@@ -84,9 +83,6 @@ struct FloatingToolbarView: View {
                 .frame(height: 20)
                 .padding(.horizontal, 4)
 
-            // Pass-Through toggle
-            passThroughButton
-
             // Hide Toolbar (keep overlay active)
             actionButton(
                 id: "action-hide-toolbar",
@@ -107,21 +103,21 @@ struct FloatingToolbarView: View {
 
     private func toolButton(for tool: AnnotationTool) -> some View {
         let hoverKey = "tool-\(tool.id)"
-        let isSelected = !state.effectivePassThrough && state.activeTool == tool
+        let isSelected = state.activeTool == tool
         let isHovered = hoveredID == hoverKey
         let accent = toolAccent(for: tool)
 
         return Button {
             switch tool {
             case .pen:
-                if state.activeTool == .pen && !state.effectivePassThrough {
+                if state.activeTool == .pen {
                     activeDrawer = (activeDrawer == .pen) ? .none : .pen
                 } else {
                     state.selectTool(.pen)
                     activeDrawer = .none
                 }
             case .sharpie:
-                if state.activeTool == .sharpie && !state.effectivePassThrough {
+                if state.activeTool == .sharpie {
                     activeDrawer = (activeDrawer == .sharpie) ? .none : .sharpie
                 } else {
                     state.selectTool(.sharpie)
@@ -199,39 +195,6 @@ struct FloatingToolbarView: View {
             updateHover(hoverKey, isHovering: hovering)
         }
         .help("Board Mode: \(state.boardMode.title) (\(state.shortcut(for: .toggleBoard).displayString))")
-    }
-
-    private var passThroughButton: some View {
-        let hoverKey = "action-passthrough"
-        let isHovered = hoveredID == hoverKey
-        let passThrough = state.effectivePassThrough
-
-        return Button {
-            if state.fnKeyMode == .draw {
-                state.setFnKeyMode(.passThrough)
-            } else {
-                state.togglePassThrough()
-            }
-        } label: {
-            Image(systemName: passThrough ? "cursorarrow.click.badge.clock" : "cursorarrow")
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 32, height: 32)
-                .foregroundStyle(passThrough ? .orange : .primary)
-                .background {
-                    if passThrough {
-                        Circle().fill(.orange.opacity(isHovered ? 0.28 : 0.18))
-                    } else if isHovered {
-                        Circle().fill(Color.primary.opacity(0.12))
-                    }
-                }
-                .contentShape(Circle())
-                .scaleEffect(isHovered ? 1.07 : 1.0)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            updateHover(hoverKey, isHovering: hovering)
-        }
-        .help(passThrough ? "Pass-Through Active (\(state.fnKeyMode.title))" : "Pass-Through Mode (\(state.shortcut(for: .togglePassThrough).displayString) or \(state.fnKeyMode.title))")
     }
 
     private func actionButton(

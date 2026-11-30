@@ -82,9 +82,7 @@ enum ToolCursorFactory {
         let fg = Double(fillNS.greenComponent)
         let fb = Double(fillNS.blueComponent)
 
-        let (br, bg, bb): (Double, Double, Double) = (fillColor == .white)
-            ? (0.12, 0.12, 0.14)
-            : (1.0, 1.0, 1.0)
+        let (br, bg, bb): (Double, Double, Double) = (1.0, 1.0, 1.0)
 
         for i in stride(from: 0, to: pixels.count, by: 4) {
             let aByte = pixels[i + 3]

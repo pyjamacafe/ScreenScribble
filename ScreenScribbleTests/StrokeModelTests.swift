@@ -121,31 +121,6 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
-    func testFnKeyPassThroughAndDrawModes() {
-        let suiteName = "com.screenscribble.tests.fn.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let state = SessionState(defaults: defaults)
-
-        // Default: Hold Fn to Pass-Through (draw by default)
-        XCTAssertEqual(state.fnKeyMode, .passThrough)
-        XCTAssertFalse(state.effectivePassThrough)
-        state.setFnKeyPressed(true)
-        XCTAssertTrue(state.effectivePassThrough)
-        state.setFnKeyPressed(false)
-        XCTAssertFalse(state.effectivePassThrough)
-
-        // Switched: Hold Fn to Draw (pass-through by default)
-        state.setFnKeyMode(.draw)
-        XCTAssertTrue(state.effectivePassThrough)
-        state.setFnKeyPressed(true)
-        XCTAssertFalse(state.effectivePassThrough)
-        state.setFnKeyPressed(false)
-        XCTAssertTrue(state.effectivePassThrough)
-    }
-
-    @MainActor
     func testConfigurableShortcutsPersistAndReset() {
         let suiteName = "com.screenscribble.tests.shortcuts.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -156,7 +131,6 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertEqual(state.shortcut(for: .pen).displayString, "P")
         XCTAssertEqual(state.shortcut(for: .openSettings).displayString, "⌘,")
         XCTAssertEqual(state.shortcut(for: .quit).displayString, "⌘Q")
-        XCTAssertNotNil(state.shortcut(for: .togglePassThrough).keyEquivalent)
 
         // Customize Pen and Clear shortcuts
         let customPen = KeyShortcut(keyCode: 11, carbonModifiers: 0) // kVK_ANSI_B -> "B"
@@ -183,14 +157,15 @@ final class StrokeModelTests: XCTestCase {
         let state = SessionState(defaults: defaults)
         state.activeTool = .pen
 
-        // 1–7 select PenColor cases; 8 is out of bounds
+        // 1–5 select PenColor cases (white & black removed); 6 is out of bounds
+        XCTAssertEqual(PenColor.allCases.count, 5)
         XCTAssertTrue(state.selectColor(numberKey: 1))
         XCTAssertEqual(state.penColor, PenColor.allCases[0])
         XCTAssertTrue(state.selectColor(numberKey: 3))
         XCTAssertEqual(state.penColor, PenColor.allCases[2])
-        XCTAssertTrue(state.selectColor(numberKey: 7))
-        XCTAssertEqual(state.penColor, PenColor.allCases[6])
-        XCTAssertFalse(state.selectColor(numberKey: 8))
+        XCTAssertTrue(state.selectColor(numberKey: 5))
+        XCTAssertEqual(state.penColor, PenColor.allCases[4])
+        XCTAssertFalse(state.selectColor(numberKey: 6))
 
         // Sharpie uses 1–4 for SharpieColor
         state.activeTool = .sharpie
@@ -239,16 +214,6 @@ final class StrokeModelTests: XCTestCase {
         state.selectTool(.eraser)
         state.toggleFocus()
         XCTAssertEqual(state.activeTool, .focus)
-        state.toggleFocus()
-        XCTAssertEqual(state.activeTool, .eraser)
-
-        // When Focus is suppressed by Pass-Through, toggleFocus re-enables Focus first
-        state.toggleFocus()
-        XCTAssertEqual(state.activeTool, .focus)
-        state.isPassThrough = true
-        state.toggleFocus()
-        XCTAssertEqual(state.activeTool, .focus)
-        XCTAssertFalse(state.isPassThrough)
         state.toggleFocus()
         XCTAssertEqual(state.activeTool, .eraser)
 
@@ -427,6 +392,25 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerDown(at: CGPoint(x: 846.0, y: 433.5), isStylus: false, timestamp: 5232.519)
         canvas.handlePointerDragged(at: CGPoint(x: 886.0, y: 566.5), isStylus: false, timestamp: 5232.854)
         canvas.handlePointerUp(isStylus: false, timestamp: 5233.000)
+        XCTAssertTrue(canvas.hasStrokes)
+
+        // Stray rightMouseDown during an active stylus stroke does not cut the stroke.
+        canvas.clearAll(recordUndo: false)
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 300), isStylus: true, timestamp: 6000.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 400, y: 300), isStylus: true, timestamp: 6000.1)
+        canvas.handleSecondaryMouseDown()
+        XCTAssertFalse(canvas.hasStrokes) // Still in-flight, not prematurely committed
+        canvas.handlePointerDragged(at: CGPoint(x: 500, y: 300), isStylus: true, timestamp: 6000.2)
+        canvas.handlePointerUp(isStylus: true, timestamp: 6000.3)
+        XCTAssertTrue(canvas.hasStrokes)
+
+        // Stale stylus stroke (Sidecar dropped tabletPoint mouseUp) auto-commits when non-stylus
+        // mouseUp arrives after > 1.0s of stylus silence.
+        canvas.clearAll(recordUndo: false)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: true, timestamp: 7000.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 260, y: 200), isStylus: true, timestamp: 7000.1)
+        canvas.handlePointerDown(at: CGPoint(x: 800, y: 800), isStylus: false, timestamp: 7000.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 7002.0) // 1.9s after last stylus event
         XCTAssertTrue(canvas.hasStrokes)
     }
 

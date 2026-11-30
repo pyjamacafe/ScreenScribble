@@ -101,8 +101,6 @@ enum PenColor: String, CaseIterable, Identifiable, Sendable {
     case blue
     case green
     case purple
-    case white
-    case black
 
     var id: String { rawValue }
 
@@ -113,8 +111,6 @@ enum PenColor: String, CaseIterable, Identifiable, Sendable {
         case .blue: return "Azure"
         case .green: return "Emerald"
         case .purple: return "Violet"
-        case .white: return "White"
-        case .black: return "Ink"
         }
     }
 
@@ -127,8 +123,6 @@ enum PenColor: String, CaseIterable, Identifiable, Sendable {
         case .blue: return NSColor(srgbRed: 0.14, green: 0.56, blue: 1.0, alpha: 1.0)
         case .green: return NSColor(srgbRed: 0.16, green: 0.80, blue: 0.44, alpha: 1.0)
         case .purple: return NSColor(srgbRed: 0.69, green: 0.36, blue: 1.0, alpha: 1.0)
-        case .white: return NSColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 1.0)
-        case .black: return NSColor(srgbRed: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
         }
     }
 
@@ -209,36 +203,6 @@ enum SharpieColor: String, CaseIterable, Identifiable, Sendable {
     var cgColor: CGColor { nsColor.cgColor }
 }
 
-enum FnKeyMode: String, CaseIterable, Identifiable, Sendable {
-    case passThrough
-    case draw
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .passThrough: return "Hold Fn to Pass-Through"
-        case .draw: return "Hold Fn to Draw"
-        }
-    }
-
-    var shortTitle: String {
-        switch self {
-        case .passThrough: return "Pass-Through"
-        case .draw: return "Draw"
-        }
-    }
-
-    var descriptionText: String {
-        switch self {
-        case .passThrough:
-            return "Draw by default; hold Fn to temporarily click through to apps underneath."
-        case .draw:
-            return "Pass-through by default; hold Fn whenever you want to draw or spotlight."
-        }
-    }
-}
-
 enum KeystrokeVisualStyle: String, CaseIterable, Identifiable, Sendable {
     case singlePill
     case stack
@@ -249,20 +213,6 @@ enum KeystrokeVisualStyle: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .singlePill: return "Single Pill"
         case .stack: return "Keystroke Stack"
-        }
-    }
-}
-
-enum KeystrokeLayoutDirection: String, CaseIterable, Identifiable, Sendable {
-    case vertical
-    case horizontal
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .vertical: return "Vertical"
-        case .horizontal: return "Horizontal"
         }
     }
 }
@@ -298,7 +248,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case focus
     case toggleBoard
     case toggleToolbar
-    case togglePassThrough
     case clearCanvas
     case openSettings
     case quit
@@ -315,7 +264,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .focus: return "Toggle Focus Spotlight"
         case .toggleBoard: return "Toggle Whiteboard / Board"
         case .toggleToolbar: return "Toggle Floating Toolbar"
-        case .togglePassThrough: return "Toggle Pass-Through"
         case .clearCanvas: return "Clear Canvas"
         case .openSettings: return "Settings…"
         case .quit: return "Quit ScreenScribble"
@@ -349,8 +297,6 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_W), carbonModifiers: 0)
         case .toggleToolbar:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: 0)
-        case .togglePassThrough:
-            return KeyShortcut(keyCode: UInt32(kVK_Tab), carbonModifiers: 0)
         case .clearCanvas:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: 0)
         case .openSettings:
@@ -581,13 +527,11 @@ final class SessionState {
         static let pencilOnlyMode = "pencilOnlyMode"
         static let diagnosticLoggingEnabled = "diagnosticLoggingEnabled"
         static let defaultBoardStyle = "defaultBoardStyle"
-        static let fnKeyMode = "fnKeyMode"
         static let globalHotkey = "globalHotkey"
         static let customShortcuts = "customShortcuts"
         static let excludedDisplayIDs = "excludedDisplayIDs"
         static let showKeystrokes = "showKeystrokes"
         static let keystrokeStyle = "keystrokeStyle"
-        static let keystrokeDirection = "keystrokeDirection"
         static let keystrokeMaxCount = "keystrokeMaxCount"
         static let keystrokeDuration = "keystrokeDuration"
         static let keystrokePosition = "keystrokePosition"
@@ -600,8 +544,6 @@ final class SessionState {
     var isOverlayVisible: Bool = false
     /// Floating toolbar stays hidden on activation by default; controlled via its own toggle / shortcut `T`.
     var isToolbarVisible: Bool = false
-    var isPassThrough: Bool = false
-    var isFnKeyPressed: Bool = false
     var activeTool: AnnotationTool = .pen {
         didSet {
             if activeTool != .focus {
@@ -614,16 +556,6 @@ final class SessionState {
     var canUndo: Bool = false
     var canRedo: Bool = false
     var hasStrokes: Bool = false
-
-    /// Effective click-through state combining manual Pass-Through (`Tab`) and the `Fn` key mode.
-    var effectivePassThrough: Bool {
-        switch fnKeyMode {
-        case .passThrough:
-            return isPassThrough || isFnKeyPressed
-        case .draw:
-            return !isFnKeyPressed
-        }
-    }
 
     /// Menu bar icon reflects the active tool while overlay is active, and reverts to `scribble` when hidden.
     var menuBarSymbolName: String {
@@ -716,14 +648,6 @@ final class SessionState {
         }
     }
 
-    /// Controls whether holding the Fn key enables Pass-Through (draw by default) or enables Draw (pass-through by default).
-    var fnKeyMode: FnKeyMode {
-        didSet {
-            defaults.set(fnKeyMode.rawValue, forKey: DefaultsKey.fnKeyMode)
-            onPassThroughChanged?()
-        }
-    }
-
     /// Live list of connected displays (refreshed on screen configuration changes).
     var connectedDisplays: [DisplayInfo] = []
 
@@ -746,13 +670,6 @@ final class SessionState {
     var keystrokeStyle: KeystrokeVisualStyle {
         didSet {
             defaults.set(keystrokeStyle.rawValue, forKey: DefaultsKey.keystrokeStyle)
-            onKeystrokesConfigChanged?()
-        }
-    }
-
-    var keystrokeDirection: KeystrokeLayoutDirection {
-        didSet {
-            defaults.set(keystrokeDirection.rawValue, forKey: DefaultsKey.keystrokeDirection)
             onKeystrokesConfigChanged?()
         }
     }
@@ -832,7 +749,6 @@ final class SessionState {
     @ObservationIgnored var onClearCanvas: (() -> Void)?
     @ObservationIgnored var onUndo: (() -> Void)?
     @ObservationIgnored var onRedo: (() -> Void)?
-    @ObservationIgnored var onPassThroughChanged: (() -> Void)?
     @ObservationIgnored var onToolbarVisibilityChanged: (() -> Void)?
     @ObservationIgnored var onToolOrBoardChanged: (() -> Void)?
     @ObservationIgnored var onVisualConfigChanged: (() -> Void)?
@@ -870,14 +786,12 @@ final class SessionState {
         self.diagnosticLoggingEnabled = defaults.bool(forKey: DefaultsKey.diagnosticLoggingEnabled)
         let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardMode.init(rawValue:))
         self.preferredBoardStyle = (savedBoard == .blackboard) ? .blackboard : .whiteboard
-        self.fnKeyMode = defaults.string(forKey: DefaultsKey.fnKeyMode).flatMap(FnKeyMode.init(rawValue:)) ?? .passThrough
 
         let savedExcluded = defaults.stringArray(forKey: DefaultsKey.excludedDisplayIDs) ?? []
         self.excludedDisplayIDs = Set(savedExcluded)
 
         self.showKeystrokes = defaults.bool(forKey: DefaultsKey.showKeystrokes)
         self.keystrokeStyle = defaults.string(forKey: DefaultsKey.keystrokeStyle).flatMap(KeystrokeVisualStyle.init(rawValue:)) ?? .stack
-        self.keystrokeDirection = defaults.string(forKey: DefaultsKey.keystrokeDirection).flatMap(KeystrokeLayoutDirection.init(rawValue:)) ?? .vertical
         let savedMaxCount = defaults.integer(forKey: DefaultsKey.keystrokeMaxCount)
         self.keystrokeMaxCount = savedMaxCount > 0 ? min(max(savedMaxCount, 1), 10) : 5
         let savedDuration = defaults.double(forKey: DefaultsKey.keystrokeDuration)
@@ -959,12 +873,8 @@ final class SessionState {
         DiagnosticLogger.shared.log(
             "state",
             "selectTool",
-            details: "from=\(previous.rawValue) to=\(tool.rawValue) ensureVisible=\(ensureVisible) overlay=\(self.isOverlayVisible) passThrough=\(self.isPassThrough)"
+            details: "from=\(previous.rawValue) to=\(tool.rawValue) ensureVisible=\(ensureVisible) overlay=\(self.isOverlayVisible)"
         )
-        if isPassThrough {
-            isPassThrough = false
-            onPassThroughChanged?()
-        }
         if ensureVisible && !isOverlayVisible {
             onShowOverlay?()
         } else {
@@ -977,9 +887,9 @@ final class SessionState {
         DiagnosticLogger.shared.log(
             "state",
             "toggleFocus",
-            details: "activeTool=\(self.activeTool.rawValue) lastNonFocus=\(self.lastNonFocusTool.rawValue) passThrough=\(self.isPassThrough) overlay=\(self.isOverlayVisible) ensureVisible=\(ensureVisible)"
+            details: "activeTool=\(self.activeTool.rawValue) lastNonFocus=\(self.lastNonFocusTool.rawValue) overlay=\(self.isOverlayVisible) ensureVisible=\(ensureVisible)"
         )
-        if activeTool == .focus && !isPassThrough && (!ensureVisible || isOverlayVisible) {
+        if activeTool == .focus && (!ensureVisible || isOverlayVisible) {
             selectTool(lastNonFocusTool, ensureVisible: ensureVisible)
         } else {
             selectTool(.focus, ensureVisible: ensureVisible)
@@ -990,11 +900,6 @@ final class SessionState {
         boardMode = mode
         if mode != .transparent {
             preferredBoardStyle = mode
-            if mode == .whiteboard && penColor == .white {
-                penColor = .black
-            } else if mode == .blackboard && penColor == .black {
-                penColor = .white
-            }
         }
         if ensureVisible && !isOverlayVisible {
             onShowOverlay?()
@@ -1009,27 +914,6 @@ final class SessionState {
         } else {
             setBoardMode(.transparent)
         }
-    }
-
-    func togglePassThrough() {
-        isPassThrough.toggle()
-        DiagnosticLogger.shared.log("state", "togglePassThrough", details: "isPassThrough=\(self.isPassThrough) effective=\(self.effectivePassThrough)")
-        onPassThroughChanged?()
-    }
-
-    func setFnKeyMode(_ mode: FnKeyMode) {
-        fnKeyMode = mode
-        if mode == .draw {
-            isPassThrough = false
-        }
-        DiagnosticLogger.shared.log("state", "setFnKeyMode", details: "mode=\(mode.rawValue) effective=\(self.effectivePassThrough)")
-    }
-
-    func setFnKeyPressed(_ pressed: Bool) {
-        guard isFnKeyPressed != pressed else { return }
-        isFnKeyPressed = pressed
-        DiagnosticLogger.shared.log("state", "setFnKeyPressed", details: "pressed=\(pressed) effective=\(self.effectivePassThrough)")
-        onPassThroughChanged?()
     }
 
     func clearCanvas() {
@@ -1048,7 +932,7 @@ final class SessionState {
         focusRadius = min(max(focusRadius + delta, Self.focusRadiusRange.lowerBound), Self.focusRadiusRange.upperBound)
     }
 
-    /// Selects a color by 1-based number key (1–7 for Pen, 1–4 for Sharpie when Sharpie is active).
+    /// Selects a color by 1-based number key (1–5 for Pen, 1–4 for Sharpie when Sharpie is active).
     @discardableResult
     func selectColor(numberKey: Int) -> Bool {
         let index = numberKey - 1
