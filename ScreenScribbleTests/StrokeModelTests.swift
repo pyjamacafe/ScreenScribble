@@ -325,14 +325,20 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: false, timestamp: 10.3)
         XCTAssertFalse(canvas.hasStrokes)
 
-        // 2. Stylus draws cleanly while in proximity; mid-stroke non-stylus events are ignored;
-        //    non-stylus mouseUp still commits the active stylus stroke safely (Sidecar quirk).
+        // 2. Stylus draws cleanly while in proximity; mid-stroke stray palm/finger touch (down+drag+up)
+        //    is completely ignored — including its non-stylus mouseUp — so the active Pencil stroke stays
+        //    uninterrupted until the real stylus mouseUp arrives.
         canvas.handlePointerDown(at: CGPoint(x: 20, y: 20), isStylus: true, timestamp: 10.5)
         canvas.handlePointerDragged(at: CGPoint(x: 60, y: 20), isStylus: true, timestamp: 10.6)
         canvas.handlePointerDown(at: CGPoint(x: 400, y: 400), isStylus: false, timestamp: 10.65)
         canvas.handlePointerDragged(at: CGPoint(x: 450, y: 400), isStylus: false, timestamp: 10.68)
         canvas.handlePointerUp(isStylus: false, timestamp: 10.7)
+        // Stroke should still be in-flight (not prematurely committed on palm mouseUp)
+        XCTAssertFalse(canvas.hasStrokes)
+        canvas.handlePointerDragged(at: CGPoint(x: 110, y: 20), isStylus: true, timestamp: 10.8)
+        canvas.handlePointerUp(isStylus: true, timestamp: 10.9)
         XCTAssertTrue(canvas.hasStrokes)
+        // Single undo removes the entire uninterrupted stroke
         canvas.undo()
         XCTAssertFalse(canvas.hasStrokes)
 
@@ -344,7 +350,7 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: false, timestamp: 11.7)
         XCTAssertFalse(canvas.hasStrokes)
 
-        // Past grace window (10.6 + 1.5 = 12.1), mouse/trackpad works again
+        // Past grace window (10.9 + 1.5 = 12.4), mouse/trackpad works again
         XCTAssertFalse(canvas.isPencilLockActive(at: 13.0))
         canvas.handlePointerDown(at: CGPoint(x: 30, y: 30), isStylus: false, timestamp: 13.0)
         canvas.handlePointerDragged(at: CGPoint(x: 80, y: 30), isStylus: false, timestamp: 13.1)
@@ -376,6 +382,38 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerDragged(at: CGPoint(x: 90, y: 30), isStylus: true, timestamp: 51.1)
         canvas.handlePointerUp(isStylus: true, timestamp: 51.2)
         XCTAssertTrue(canvas.hasStrokes)
+    }
+
+    @MainActor
+    func testSidecarStylusToMouseDowngradeHandsOffActiveStrokeCleanly() {
+        let suiteName = "com.screenscribble.tests.sidecar.downgrade.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.activeTool = .pen
+        state.pencilOnlyMode = true // Even in strict Pencil Only mode, an already-started Pencil stroke should survive downgrade.
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 900), state: state)
+
+        // Reproduce exact Sidecar log sequence (lines 535-543):
+        // Pencil starts stroke -> Sidecar mirrors same timestamp & ~0.2pt position as mouse(0) -> drags as mouse(0).
+        canvas.handlePointerDown(at: CGPoint(x: 249.0, y: 506.8), isStylus: true, timestamp: 4446.677)
+        canvas.handlePointerDragged(at: CGPoint(x: 246.0, y: 509.1), isStylus: true, timestamp: 4446.681)
+        canvas.handlePointerDown(at: CGPoint(x: 249.0, y: 507.0), isStylus: false, timestamp: 4446.677)
+        canvas.handlePointerDragged(at: CGPoint(x: 198.5, y: 546.0), isStylus: false, timestamp: 4446.769)
+        canvas.handlePointerDragged(at: CGPoint(x: 320.0, y: 610.0), isStylus: false, timestamp: 4446.827)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4446.900)
+
+        XCTAssertTrue(canvas.hasStrokes)
+        XCTAssertTrue(canvas.canUndo)
+
+        // After the handed-off stroke finishes, fresh non-stylus touches remain blocked by pencilOnlyMode.
+        canvas.clearAll(recordUndo: false)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 4450.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 100), isStylus: false, timestamp: 4450.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4450.2)
+        XCTAssertFalse(canvas.hasStrokes)
     }
 
     @MainActor
