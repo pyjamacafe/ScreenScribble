@@ -65,6 +65,7 @@ final class AnnotationCanvasView: NSView {
     private var nonStylusGlideStartPoint: CGPoint?
     private var lastNonStylusGlideTimestamp: TimeInterval?
     private var lastNonStylusGlidePoint: CGPoint?
+    private var lastFocusEventTimestamp: TimeInterval = -1
 
     private var isDisplayPencilOnly: Bool {
         state.isPencilOnly(for: displayPersistentID)
@@ -249,6 +250,7 @@ final class AnnotationCanvasView: NSView {
         isStickyPencilLocked = false
         lastStylusEventTimestamp = nil
         lastStylusPoint = nil
+        lastFocusEventTimestamp = -1
         resetNonStylusGlideTracker()
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
@@ -637,6 +639,9 @@ final class AnnotationCanvasView: NSView {
         }
         guard state.activeTool == .focus, state.isOverlayVisible else { return }
         guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else { return }
+        if timestamp > 0 {
+            lastFocusEventTimestamp = timestamp
+        }
         updateFocus(at: pt)
     }
 
@@ -1098,7 +1103,13 @@ final class AnnotationCanvasView: NSView {
     /// non-activating overlay (so Focus follows the natural cursor without needing to click).
     func handleGlobalFocusMouseMoved(screenPoint: NSPoint, timestamp: TimeInterval) {
         guard state.activeTool == .focus, state.isOverlayVisible else { return }
+        if timestamp > 0 && timestamp == lastFocusEventTimestamp {
+            return
+        }
         guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: timestamp) else { return }
+        if timestamp > 0 {
+            lastFocusEventTimestamp = timestamp
+        }
 
         let localPoint = localPointFromScreen(screenPoint)
         if bounds.contains(localPoint) {

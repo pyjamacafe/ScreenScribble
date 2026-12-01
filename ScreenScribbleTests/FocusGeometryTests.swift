@@ -58,6 +58,29 @@ final class FocusGeometryTests: XCTestCase {
         XCTAssertGreaterThan(layout.leftStrip.maxY, layout.topStrip.minY)
     }
 
+    @MainActor
+    func testFocusSpotlightLayerAvoidsOffscreenGroupOpacityAndResizesStationary() {
+        let spotlight = FocusSpotlightLayer()
+        spotlight.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        spotlight.setActive(true, center: CGPoint(x: 960, y: 540), radius: 120, dimOpacity: 0.62, scale: 2.0)
+
+        // Must never trigger full-screen offscreen FBO rendering (OBS ScreenCaptureKit bottleneck)
+        XCTAssertFalse(spotlight.allowsGroupOpacity)
+        XCTAssertEqual(spotlight.opacity, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(spotlight.isHidden)
+
+        // Cutout tile should expand cleanly when radius changes while cursor is stationary
+        let initialTileFrame = spotlight.sublayers?.last?.frame ?? .zero
+        XCTAssertEqual(initialTileFrame.width, (120 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
+
+        spotlight.updateAppearance(radius: 180, dimOpacity: 0.50, scale: 2.0)
+        let resizedTileFrame = spotlight.sublayers?.last?.frame ?? .zero
+        XCTAssertEqual(resizedTileFrame.width, (180 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
+        XCTAssertFalse(spotlight.allowsGroupOpacity)
+        XCTAssertEqual(spotlight.opacity, 1.0, accuracy: 0.0001)
+    }
+
     private func area(_ rect: CGRect) -> CGFloat {
         max(0, rect.width) * max(0, rect.height)
     }

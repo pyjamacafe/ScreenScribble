@@ -24,6 +24,10 @@ final class OverlayWindowManager {
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
     private var focusGlobalMouseMonitor: Any?
+    private var lastGlobalFocusDispatchTime: CFTimeInterval = 0
+    private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval)?
+    private var pendingGlobalFocusFlush: DispatchWorkItem?
+    private static let focusCoalesceInterval: CFTimeInterval = 1.0 / 120.0
 
     init(state: SessionState) {
         self.state = state
@@ -40,6 +44,7 @@ final class OverlayWindowManager {
         if let focusGlobalMouseMonitor {
             NSEvent.removeMonitor(focusGlobalMouseMonitor)
         }
+        pendingGlobalFocusFlush?.cancel()
     }
 
     // MARK: - Wiring
@@ -180,14 +185,23 @@ final class OverlayWindowManager {
     /// Global `.mouseMoved` monitor active ONLY while Focus spotlight is visible & interactive.
     /// Needed because `CanvasPanel` is a `.nonactivatingPanel` (ScreenScribble isn't the active app),
     /// so macOS delivers hover `mouseMoved` events globally rather than to the background window.
+    /// Runs synchronously on MainActor (zero Task allocation per mouse event) and coalesces high-poll-rate
+    /// bursts (>120Hz) so WindowServer & OBS ScreenCaptureKit are never flooded with redundant commits.
     private func syncFocusGlobalMouseMonitor() {
         let shouldMonitor = state.isOverlayVisible && state.activeTool == .focus
         if shouldMonitor {
             guard focusGlobalMouseMonitor == nil else { return }
             focusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
                 let ts = event.timestamp
-                Task { @MainActor [weak self] in
-                    self?.handleGlobalFocusMouseMoved(at: NSEvent.mouseLocation, timestamp: ts)
+                let loc = NSEvent.mouseLocation
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts)
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts)
+                    }
                 }
             }
         } else {
@@ -200,6 +214,36 @@ final class OverlayWindowManager {
             NSEvent.removeMonitor(focusGlobalMouseMonitor)
             self.focusGlobalMouseMonitor = nil
         }
+        pendingGlobalFocusFlush?.cancel()
+        pendingGlobalFocusFlush = nil
+        pendingGlobalFocusPoint = nil
+    }
+
+    private func coalesceGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval) {
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastGlobalFocusDispatchTime
+        if elapsed >= Self.focusCoalesceInterval {
+            pendingGlobalFocusFlush?.cancel()
+            pendingGlobalFocusFlush = nil
+            pendingGlobalFocusPoint = nil
+            lastGlobalFocusDispatchTime = now
+            handleGlobalFocusMouseMoved(at: screenPoint, timestamp: timestamp)
+            return
+        }
+
+        pendingGlobalFocusPoint = (screenPoint, timestamp)
+        guard pendingGlobalFocusFlush == nil else { return }
+        let delay = Self.focusCoalesceInterval - elapsed
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingGlobalFocusFlush = nil
+            guard let pending = self.pendingGlobalFocusPoint else { return }
+            self.pendingGlobalFocusPoint = nil
+            self.lastGlobalFocusDispatchTime = CACurrentMediaTime()
+            self.handleGlobalFocusMouseMoved(at: pending.point, timestamp: pending.timestamp)
+        }
+        pendingGlobalFocusFlush = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func handleGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval) {
