@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import IOKit.hid
 import Observation
 
 /// Passive, listen-only global keystroke monitor (KeyCastr-style) with automatic password exclusion
@@ -10,12 +11,16 @@ import Observation
 @MainActor
 @Observable
 final class KeystrokeMonitor {
-    private(set) var hasInputMonitoring: Bool = CGPreflightListenEventAccess()
+    private(set) var hasInputMonitoring: Bool = KeystrokeMonitor.checkInputMonitoringAccess()
     private(set) var hasAccessibility: Bool = AXIsProcessTrusted()
     private(set) var isRunning: Bool = false
 
     var hasPermission: Bool {
         hasInputMonitoring || hasAccessibility
+    }
+
+    private static func checkInputMonitoringAccess() -> Bool {
+        CGPreflightListenEventAccess() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
 
     @ObservationIgnored private var eventTap: CFMachPort?
@@ -29,7 +34,7 @@ final class KeystrokeMonitor {
     private static weak var activeInstance: KeystrokeMonitor?
 
     func refreshPermissionStatus() {
-        hasInputMonitoring = CGPreflightListenEventAccess()
+        hasInputMonitoring = Self.checkInputMonitoringAccess()
         hasAccessibility = AXIsProcessTrusted()
 
         if isRunning {
@@ -42,24 +47,36 @@ final class KeystrokeMonitor {
         }
     }
 
-    /// Triggers macOS native TCC registration/prompts for Input Monitoring & Accessibility.
-    func requestPermissions() {
+    /// Triggers macOS native TCC registration for Input Monitoring via both IOHID and CoreGraphics
+    /// so macOS reliably adds ScreenScribble to Privacy & Security -> Input Monitoring.
+    func requestInputMonitoringAccess() {
+        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         _ = CGRequestListenEventAccess()
+        refreshPermissionStatus()
+    }
+
+    /// Triggers macOS native TCC registration/prompt for Device Control & Data Access (Accessibility).
+    func requestAccessibilityAccess() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         refreshPermissionStatus()
     }
 
+    /// Prioritizes Input Monitoring (the lighter read-only permission) without firing an overlapping
+    /// Accessibility dialog in the same tick that can cause macOS to suppress Input Monitoring registration.
+    func requestPermissions() {
+        requestInputMonitoringAccess()
+    }
+
     func openInputMonitoringSettings() {
-        _ = CGRequestListenEventAccess()
+        requestInputMonitoringAccess()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
     }
 
     func openAccessibilitySettings() {
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        requestAccessibilityAccess()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
