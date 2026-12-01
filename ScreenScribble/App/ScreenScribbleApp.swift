@@ -32,18 +32,25 @@ final class AppController {
     private func presentOnboardingOnFirstLaunchIfNeeded() {
         // Never pop up onboarding windows during automated XCTest host runs.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        guard !state.hasCompletedOnboarding else { return }
 
         let monitor = windowManager.keystrokeMonitor
         monitor.refreshPermissionStatus()
-        if monitor.hasInputMonitoring && monitor.hasAccessibility {
-            state.hasCompletedOnboarding = true
-            return
+
+        // After an in-app update, stale ad-hoc TCC entries were cleared during swap.
+        // If Show Keystrokes is enabled and permission now needs re-toggling, re-register & prompt cleanly.
+        let needsPostUpdateRegrant = updateManager.didJustUpdate && state.showKeystrokes && !monitor.hasPermission
+        if !needsPostUpdateRegrant {
+            guard !state.hasCompletedOnboarding else { return }
+            if monitor.hasInputMonitoring && monitor.hasAccessibility {
+                state.hasCompletedOnboarding = true
+                return
+            }
         }
 
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
-            guard let self, !self.state.hasCompletedOnboarding else { return }
+            guard let self else { return }
+            if !needsPostUpdateRegrant && self.state.hasCompletedOnboarding { return }
             self.onboardingController.present(state: self.state, keystrokeMonitor: self.windowManager.keystrokeMonitor)
         }
     }

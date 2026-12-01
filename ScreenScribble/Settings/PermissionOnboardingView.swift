@@ -7,6 +7,7 @@ struct PermissionOnboardingView: View {
     @Bindable var state: SessionState
     @Bindable var keystrokeMonitor: KeystrokeMonitor
     var onDismiss: () -> Void
+    @State private var isResetting = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -20,7 +21,7 @@ struct PermissionOnboardingView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Welcome to ScreenScribble")
                         .font(.title2.weight(.semibold))
-                    Text("Grant optional macOS permissions once so global keystrokes and Fn-key switching work across all apps.")
+                    Text("Grant optional macOS permissions so live global keystrokes work across all apps.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -38,7 +39,7 @@ struct PermissionOnboardingView: View {
                 }
 
                 permissionRow(
-                    title: "Accessibility",
+                    title: "Device Control & Data Access (Accessibility)",
                     subtitle: "Enables zero-CPU backup keystroke capture when Input Monitoring is unavailable.",
                     granted: keystrokeMonitor.hasAccessibility,
                     buttonTitle: "Open…"
@@ -51,21 +52,29 @@ struct PermissionOnboardingView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle")
                         .foregroundStyle(.secondary)
-                    Text("Not seeing ScreenScribble in System Settings?")
+                    Text("Not seeing ScreenScribble or toggle not working?")
                         .font(.caption.weight(.semibold))
                 }
-                Text("Ad-hoc signed builds aren't always auto-listed by macOS. Click **+** in **Input Monitoring** (or **Accessibility**) and choose **/Applications/ScreenScribble.app**, or click **Reveal App** and drag it into the list — then toggle it ON and click **Restart App**.")
+                Text("Ad-hoc signed updates invalidate old macOS privacy entries. Click **Reset Stale Entries** below (or remove old entries with **-** and add **/Applications/ScreenScribble.app** via **+**), toggle it ON, then click **Restart App**.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
-                    Text("Stale entry after an update?")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button(isResetting ? "Resetting…" : "Reset Stale Entries") {
+                        isResetting = true
+                        Task {
+                            await keystrokeMonitor.resetStalePermissionsAndRePrompt()
+                            isResetting = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isResetting)
+
                     Button("Copy TCC Reset Command") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("tccutil reset ListenEvent com.screenscribble.app", forType: .string)
+                        NSPasteboard.general.setString(KeystrokeMonitor.tccResetTerminalCommand(), forType: .string)
                     }
                     .buttonStyle(.link)
                     .font(.caption2)

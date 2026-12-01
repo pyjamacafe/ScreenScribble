@@ -70,6 +70,37 @@ final class KeystrokeMonitor {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
+    static let tccResetServices = ["Accessibility", "ListenEvent"]
+
+    static func tccResetTerminalCommand(
+        bundleID: String = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
+    ) -> String {
+        tccResetServices
+            .map { "tccutil reset \($0) \(bundleID)" }
+            .joined(separator: " && ")
+    }
+
+    /// Removes stale ad-hoc TCC entries (Device Control and Data Access / Accessibility and Input Monitoring)
+    /// for ScreenScribble and immediately re-registers the current binary so the user can toggle it ON cleanly.
+    func resetStalePermissionsAndRePrompt() async {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
+        let services = Self.tccResetServices
+        await Task.detached(priority: .userInitiated) {
+            for service in services {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                proc.arguments = ["reset", service, bundleID]
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+                proc.waitUntilExit()
+            }
+        }.value
+
+        requestPermissions()
+    }
+
     func start(promptIfNeeded: Bool, onKeystroke: @escaping @MainActor (String) -> Void) {
         stop()
         self.onKeystroke = onKeystroke

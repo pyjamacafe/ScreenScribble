@@ -152,6 +152,11 @@ final class UpdateManager {
         isChecking || isInstalling
     }
 
+    var didJustUpdate: Bool {
+        if case .justUpdated = status { return true }
+        return false
+    }
+
     /// Title shown directly in the menu bar dropdown.
     var menuItemTitle: String {
         switch status {
@@ -369,7 +374,8 @@ final class UpdateManager {
                 pid: ProcessInfo.processInfo.processIdentifier,
                 sourceAppPath: extractedApp.path,
                 targetAppPath: targetAppURL.path,
-                stagingDirPath: stagingDir.path
+                stagingDirPath: stagingDir.path,
+                bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
             )
 
             NSApplication.shared.terminate(nil)
@@ -419,50 +425,60 @@ final class UpdateManager {
         }
     }
 
+    /// Shell script executed in a detached `nohup` subshell after the current app terminates.
+    /// Swaps the `.app` bundle, clears quarantine xattrs, resets stale ad-hoc TCC entries
+    /// (Accessibility / "Device Control and Data Access" and Input Monitoring / ListenEvent)
+    /// so the new version registers a clean toggleable entry on launch, then relaunches.
+    static let swapScriptContents: String = """
+    #!/bin/sh
+    PID="$1"
+    SRC="$2"
+    DST="$3"
+    STAGE="$4"
+    BUNDLE_ID="$5"
+    BACKUP="${STAGE}/ScreenScribble-backup.app"
+
+    # Wait up to 15s for the current process to exit cleanly
+    i=0
+    while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+
+    if [ -d "$DST" ]; then
+      mv "$DST" "$BACKUP" || exit 1
+    fi
+
+    if mv "$SRC" "$DST"; then
+      /usr/bin/xattr -cr "$DST" 2>/dev/null || true
+      if [ -n "$BUNDLE_ID" ]; then
+        /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
+        /usr/bin/tccutil reset ListenEvent "$BUNDLE_ID" 2>/dev/null || true
+      fi
+      /usr/bin/open -n "$DST"
+      rm -rf "$STAGE"
+    else
+      if [ -d "$BACKUP" ]; then
+        mv "$BACKUP" "$DST"
+      fi
+      exit 1
+    fi
+    """
+
     private func launchSwapScript(
         pid: Int32,
         sourceAppPath: String,
         targetAppPath: String,
-        stagingDirPath: String
+        stagingDirPath: String,
+        bundleIdentifier: String
     ) throws {
-        let script = """
-        #!/bin/sh
-        PID="$1"
-        SRC="$2"
-        DST="$3"
-        STAGE="$4"
-        BACKUP="${STAGE}/ScreenScribble-backup.app"
-
-        # Wait up to 15s for the current process to exit cleanly
-        i=0
-        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
-          sleep 0.1
-          i=$((i + 1))
-        done
-
-        if [ -d "$DST" ]; then
-          mv "$DST" "$BACKUP" || exit 1
-        fi
-
-        if mv "$SRC" "$DST"; then
-          /usr/bin/xattr -cr "$DST" 2>/dev/null || true
-          /usr/bin/open -n "$DST"
-          rm -rf "$STAGE"
-        else
-          if [ -d "$BACKUP" ]; then
-            mv "$BACKUP" "$DST"
-          fi
-          exit 1
-        fi
-        """
-
         let scriptURL = URL(fileURLWithPath: stagingDirPath).appendingPathComponent("apply-update.sh")
-        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try Self.swapScriptContents.write(to: scriptURL, atomically: true, encoding: .utf8)
 
         // Detach via nohup so NSApplication.terminate cannot SIGHUP the swap script.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
-        process.arguments = ["/bin/sh", scriptURL.path, "\(pid)", sourceAppPath, targetAppPath, stagingDirPath]
+        process.arguments = ["/bin/sh", scriptURL.path, "\(pid)", sourceAppPath, targetAppPath, stagingDirPath, bundleIdentifier]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

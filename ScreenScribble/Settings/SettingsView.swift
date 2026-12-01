@@ -612,6 +612,8 @@ private struct ToolsSettingsPane: View {
 private struct KeystrokesSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var keystrokeMonitor: KeystrokeMonitor
+    @State private var isResettingPermissions = false
+    @State private var didCopyResetCommand = false
 
     private let previewTokens = ["⌘⇧P", "g", "↩"]
 
@@ -634,7 +636,7 @@ private struct KeystrokesSettingsPane: View {
                             Text(
                                 keystrokeMonitor.hasPermission
                                     ? "Granted — displaying keystrokes across all apps even when annotations are off. Password fields are automatically excluded."
-                                    : "Enable ScreenScribble in Input Monitoring OR Accessibility to display keystrokes while using other apps. If it isn't listed, click Reveal App and drag ScreenScribble.app into the list (or use +)."
+                                    : "Enable ScreenScribble in Input Monitoring OR Device Control and Data Access (Accessibility) to display keystrokes while using other apps."
                             )
                             .font(.caption)
                             .foregroundStyle(keystrokeMonitor.hasPermission ? Color.green : Color.orange)
@@ -648,7 +650,7 @@ private struct KeystrokesSettingsPane: View {
 
                     if !keystrokeMonitor.hasPermission {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("1. Open **Input Monitoring…** (or **Accessibility…** — either works).\n2. Because releases are ad-hoc signed, macOS may not auto-list the app: click **+** at the bottom-left and pick **/Applications/ScreenScribble.app** (or click **Reveal App** and drag it in).\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
+                            Text("1. Open **Input Monitoring…** or **Device Control & Data Access…** (either works).\n2. After an update, stale entries are cleared automatically — if toggling still does nothing, click **Reset Stale Permissions** below so macOS registers the new version.\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -659,7 +661,7 @@ private struct KeystrokesSettingsPane: View {
                                 }
                                 .buttonStyle(.borderedProminent)
 
-                                Button("Accessibility…") {
+                                Button("Device Control…") {
                                     keystrokeMonitor.openAccessibilitySettings()
                                 }
                                 .buttonStyle(.bordered)
@@ -675,13 +677,27 @@ private struct KeystrokesSettingsPane: View {
                                 .buttonStyle(.bordered)
                             }
 
-                            HStack(spacing: 6) {
-                                Text("Still won't toggle after an update?")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Button("Copy Terminal Reset Command") {
+                            HStack(spacing: 10) {
+                                Button(isResettingPermissions ? "Resetting…" : "Reset Stale Permissions") {
+                                    isResettingPermissions = true
+                                    Task {
+                                        await keystrokeMonitor.resetStalePermissionsAndRePrompt()
+                                        isResettingPermissions = false
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isResettingPermissions)
+                                .help("Removes stale macOS TCC entries from previous versions and registers the current build.")
+
+                                Button(didCopyResetCommand ? "Copied Command" : "Copy Terminal Reset Command") {
                                     NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString("tccutil reset ListenEvent com.screenscribble.app", forType: .string)
+                                    NSPasteboard.general.setString(KeystrokeMonitor.tccResetTerminalCommand(), forType: .string)
+                                    didCopyResetCommand = true
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .seconds(1.8))
+                                        didCopyResetCommand = false
+                                    }
                                 }
                                 .buttonStyle(.link)
                                 .font(.caption2)

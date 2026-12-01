@@ -76,4 +76,29 @@ final class UpdateManagerTests: XCTestCase {
         manager.status = .installing("Downloading v1.4.0…")
         XCTAssertEqual(manager.menuItemTitle, "Downloading v1.4.0…")
     }
+
+    @MainActor
+    func testUpdateSwapScriptResetsAccessibilityAndInputMonitoringBeforeRelaunch() {
+        let script = UpdateManager.swapScriptContents
+        let swapRange = script.range(of: #"mv "$SRC" "$DST""#)
+        let accessibilityResetRange = script.range(of: #"/usr/bin/tccutil reset Accessibility "$BUNDLE_ID""#)
+        let listenEventResetRange = script.range(of: #"/usr/bin/tccutil reset ListenEvent "$BUNDLE_ID""#)
+        let relaunchRange = script.range(of: #"/usr/bin/open -n "$DST""#)
+
+        XCTAssertNotNil(swapRange)
+        XCTAssertNotNil(accessibilityResetRange)
+        XCTAssertNotNil(listenEventResetRange)
+        XCTAssertNotNil(relaunchRange)
+
+        if let swapRange, let accessibilityResetRange, let listenEventResetRange, let relaunchRange {
+            XCTAssertLessThan(swapRange.upperBound, accessibilityResetRange.lowerBound)
+            XCTAssertLessThan(swapRange.upperBound, listenEventResetRange.lowerBound)
+            XCTAssertLessThan(accessibilityResetRange.upperBound, relaunchRange.lowerBound)
+            XCTAssertLessThan(listenEventResetRange.upperBound, relaunchRange.lowerBound)
+        }
+
+        let cmd = KeystrokeMonitor.tccResetTerminalCommand(bundleID: "com.screenscribble.app")
+        XCTAssertTrue(cmd.contains("tccutil reset Accessibility com.screenscribble.app"))
+        XCTAssertTrue(cmd.contains("tccutil reset ListenEvent com.screenscribble.app"))
+    }
 }
