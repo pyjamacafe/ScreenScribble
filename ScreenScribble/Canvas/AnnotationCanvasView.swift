@@ -48,9 +48,13 @@ final class AnnotationCanvasView: NSView {
     static let sidecarDowngradeTimeTolerance: TimeInterval = 0.10
     static let sidecarDowngradeDistanceTolerance: CGFloat = 15.0
     static let mouseGlideUnlockMinMoves: Int = 4
+    static let focusMouseGlideMinMoves: Int = 3
     static let mouseGlideUnlockMinDistance: CGFloat = 40.0
     static let mouseGlideResetGap: TimeInterval = 0.25
     static let mouseGlideMaxSingleStep: CGFloat = 120.0
+    /// One-shot watchdog timeout after a Sidecar palm collision or stylus->mouse downgrade
+    /// to auto-commit a Pen/Sharpie stroke if Sidecar drops `leftMouseUp` while a palm stays resting.
+    var droppedMouseUpWatchdogInterval: TimeInterval = 0.45
 
     private var isStylusInProximity: Bool = false
     private var isStickyPencilLocked: Bool = false
@@ -61,6 +65,7 @@ final class AnnotationCanvasView: NSView {
     private var activeStylusStartPoint: CGPoint?
     private var activeGestureHandedOffFromStylus: Bool = false
     private var ignoredNonStylusTouchDuringStylusGesture: Bool = false
+    private var droppedMouseUpWatchdogWork: DispatchWorkItem?
     private var nonStylusGlideCount: Int = 0
     private var nonStylusGlideStartPoint: CGPoint?
     private var lastNonStylusGlideTimestamp: TimeInterval?
@@ -98,6 +103,7 @@ final class AnnotationCanvasView: NSView {
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     var isFocusSpotlightVisible: Bool { !focusSpotlightLayer.isHidden }
+    var currentFocusTileFrame: CGRect { focusSpotlightLayer.currentTileFrame }
 
     init(frame: NSRect, state: SessionState, displayPersistentID: String = "") {
         self.state = state
@@ -257,6 +263,7 @@ final class AnnotationCanvasView: NSView {
         lastStylusPoint = nil
         lastFocusEventTimestamp = -1
         cancelPendingFocusFlush()
+        cancelDroppedMouseUpWatchdog()
         resetNonStylusGlideTracker()
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
@@ -385,6 +392,7 @@ final class AnnotationCanvasView: NSView {
             )
         }
         defer {
+            cancelDroppedMouseUpWatchdog()
             isTrackingFocus = false
             activeGestureIsStylus = false
             activeStylusStartTimestamp = nil
@@ -495,14 +503,20 @@ final class AnnotationCanvasView: NSView {
         lastNonStylusGlidePoint = nil
     }
 
-    /// Unlocks sticky per-display Pencil Lock when the user intentionally glides a real Mac mouse/trackpad
-    /// smoothly across the screen (4+ continuous `mouseMoved` events covering ≥40 pt after the Pencil
-    /// grace interval). Resting/shifting Sidecar palms do not produce smooth hover glides, so they stay locked out.
-    private func recordNonStylusHoverForStickyUnlock(at pt: CGPoint, timestamp: TimeInterval) {
-        guard isStickyPencilLocked, !isDisplayPencilOnly else { return }
-        if let lastStylus = lastStylusEventTimestamp, timestamp - lastStylus < Self.pencilLockGraceInterval {
-            resetNonStylusGlideTracker()
-            return
+    /// Tracks smooth non-stylus mouse/trackpad hover glides.
+    /// - Returns `true` once 3+ continuous smooth steps (≤120 pt, ≤0.25s apart) confirm a real Mac
+    ///   mouse/trackpad glide rather than a single teleporting Sidecar palm-tap `mouseMoved`.
+    /// - Also unlocks sticky per-display Pencil Lock (when display is not explicitly Pencil Only)
+    ///   after 4+ smooth moves covering ≥40 pt past `pencilLockGraceInterval`.
+    @discardableResult
+    private func recordNonStylusHoverGlide(at pt: CGPoint, timestamp: TimeInterval) -> Bool {
+        guard isStickyPencilLocked || isDisplayPencilOnly else { return true }
+
+        let graceElapsed: Bool
+        if let lastStylus = lastStylusEventTimestamp {
+            graceElapsed = (timestamp - lastStylus) >= Self.pencilLockGraceInterval
+        } else {
+            graceElapsed = true
         }
 
         if let prevTS = lastNonStylusGlideTimestamp,
@@ -523,7 +537,8 @@ final class AnnotationCanvasView: NSView {
         lastNonStylusGlideTimestamp = timestamp
         lastNonStylusGlidePoint = pt
 
-        if nonStylusGlideCount >= Self.mouseGlideUnlockMinMoves,
+        if isStickyPencilLocked, !isDisplayPencilOnly, graceElapsed,
+           nonStylusGlideCount >= Self.mouseGlideUnlockMinMoves,
            let startPt = nonStylusGlideStartPoint,
            hypot(pt.x - startPt.x, pt.y - startPt.y) >= Self.mouseGlideUnlockMinDistance {
             isStickyPencilLocked = false
@@ -534,7 +549,39 @@ final class AnnotationCanvasView: NSView {
                 "stickyPencilLock.unlockedByMouseGlide",
                 details: String(format: "ts=%.3f pt=(%.1f,%.1f)", timestamp, pt.x, pt.y)
             )
+            return true
         }
+
+        return nonStylusGlideCount >= Self.focusMouseGlideMinMoves
+    }
+
+    private func cancelDroppedMouseUpWatchdog() {
+        droppedMouseUpWatchdogWork?.cancel()
+        droppedMouseUpWatchdogWork = nil
+    }
+
+    /// Arms a one-shot watchdog ONLY while an active Pen/Sharpie stroke has hit a Sidecar palm
+    /// collision or `mouse(0)` downgrade. If Sidecar drops `leftMouseUp` while the user's palm stays
+    /// resting on the iPad, this commits the stroke cleanly after `droppedMouseUpWatchdogInterval`
+    /// instead of stalling 3–5 seconds. Zero timers run when idle.
+    private func armDroppedMouseUpWatchdogIfNeeded() {
+        guard isDrawingPen || isDrawingSharpie else { return }
+        guard ignoredNonStylusTouchDuringStylusGesture || activeGestureHandedOffFromStylus else { return }
+
+        droppedMouseUpWatchdogWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.droppedMouseUpWatchdogWork = nil
+            guard self.isDrawingPen || self.isDrawingSharpie else { return }
+            DiagnosticLogger.shared.log(
+                "canvas",
+                "commitDroppedMouseUpWatchdog",
+                details: "pen=\(self.isDrawingPen) sharpie=\(self.isDrawingSharpie) handedOff=\(self.activeGestureHandedOffFromStylus) pts=\(self.strokeBuilder.points.count)"
+            )
+            self.finishActiveGestureIfNeeded()
+        }
+        droppedMouseUpWatchdogWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + droppedMouseUpWatchdogInterval, execute: work)
     }
 
     private func isSidecarStylusDowngrade(at pt: CGPoint, timestamp: TimeInterval) -> Bool {
@@ -573,6 +620,7 @@ final class AnnotationCanvasView: NSView {
         }
         if activeGestureIsStylus && isGestureActive {
             ignoredNonStylusTouchDuringStylusGesture = true
+            armDroppedMouseUpWatchdogIfNeeded()
             DiagnosticLogger.shared.log("canvas", "rejectPointer", details: "reason=activeStylusGesture ts=\(String(format: "%.3f", timestamp))")
             return false
         }
@@ -634,6 +682,7 @@ final class AnnotationCanvasView: NSView {
     /// Updates stylus hover/proximity lock from `.mouseMoved` events (even in Pen/Sharpie/Eraser modes)
     /// because Sidecar delivers Apple Pencil hover as `mouseMoved` with `.tabletProximity`/`.tabletPoint`.
     func handlePointerMoved(at pt: CGPoint, isStylus: Bool, timestamp: TimeInterval) {
+        var allowNonStylusFocusHover = true
         if isStylus {
             isStylusInProximity = true
             isStickyPencilLocked = true
@@ -641,13 +690,16 @@ final class AnnotationCanvasView: NSView {
             lastStylusPoint = pt
             resetNonStylusGlideTracker()
         } else {
-            recordNonStylusHoverForStickyUnlock(at: pt, timestamp: timestamp)
+            allowNonStylusFocusHover = recordNonStylusHoverGlide(at: pt, timestamp: timestamp)
         }
         guard state.activeTool == .focus, state.isOverlayVisible else { return }
         if timestamp > 0 && timestamp == lastFocusEventTimestamp {
             return
         }
         guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else { return }
+        if !isStylus && !allowNonStylusFocusHover {
+            return
+        }
         if timestamp > 0 {
             lastFocusEventTimestamp = timestamp
         }
@@ -679,6 +731,7 @@ final class AnnotationCanvasView: NSView {
             activeGestureIsStylus = false
             activeGestureHandedOffFromStylus = true
             ignoredNonStylusTouchDuringStylusGesture = false
+            armDroppedMouseUpWatchdogIfNeeded()
             DiagnosticLogger.shared.log(
                 "canvas",
                 "stylusDowngradeHandoff",
@@ -721,6 +774,7 @@ final class AnnotationCanvasView: NSView {
             activeGestureIsStylus = false
             activeGestureHandedOffFromStylus = true
             ignoredNonStylusTouchDuringStylusGesture = false
+            armDroppedMouseUpWatchdogIfNeeded()
             DiagnosticLogger.shared.log(
                 "canvas",
                 "stylusDowngradeHandoff",
@@ -760,6 +814,7 @@ final class AnnotationCanvasView: NSView {
                 activePenLayer.path = strokeBuilder.path
                 CATransaction.commit()
             }
+            armDroppedMouseUpWatchdogIfNeeded()
 
         case .sharpie:
             if !isDrawingSharpie {
@@ -772,6 +827,7 @@ final class AnnotationCanvasView: NSView {
                 activeSharpieLayer.setPath(strokeBuilder.path)
                 CATransaction.commit()
             }
+            armDroppedMouseUpWatchdogIfNeeded()
 
         case .eraser:
             if !isErasing {
@@ -1164,6 +1220,8 @@ final class AnnotationCanvasView: NSView {
 
         let localPoint = localPointFromScreen(screenPoint)
         if bounds.contains(localPoint) {
+            let allowHover = recordNonStylusHoverGlide(at: localPoint, timestamp: timestamp)
+            guard allowHover else { return }
             updateFocus(at: localPoint)
         } else if NSScreen.screens.count > 1, !focusSpotlightLayer.isHidden {
             focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)

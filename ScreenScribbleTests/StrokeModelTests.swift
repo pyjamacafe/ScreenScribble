@@ -662,4 +662,68 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: false, timestamp: 116.20)
         XCTAssertTrue(canvas.hasStrokes)
     }
+
+    @MainActor
+    func testFocusIgnoresSidecarPalmTapMouseMovedTeleports() async throws {
+        let suiteName = "com.screenscribble.tests.focus.palmteleport.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.focus)
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720), state: state, displayPersistentID: "ipad-sidecar")
+        canvas.layoutSubtreeIfNeeded()
+
+        // Apple Pencil places Focus at (620, 290)
+        canvas.handlePointerMoved(at: CGPoint(x: 620, y: 290), isStylus: true, timestamp: 100.0)
+        let originalFrame = canvas.currentFocusTileFrame
+        XCTAssertEqual(originalFrame.midX, 620, accuracy: 1.0)
+        XCTAssertEqual(originalFrame.midY, 290, accuracy: 1.0)
+
+        // 10s later, Sidecar palm tap sends mouseMoved(527, 191) -> leftMouseDown -> leftMouseUp -> mouseMoved(562, 406)
+        canvas.handlePointerMoved(at: CGPoint(x: 527.5, y: 191.5), isStylus: false, timestamp: 110.0)
+        canvas.handlePointerDown(at: CGPoint(x: 527.5, y: 191.5), isStylus: false, timestamp: 110.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 110.0)
+        canvas.handlePointerMoved(at: CGPoint(x: 562.0, y: 406.0), isStylus: false, timestamp: 110.001)
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Focus must NOT jump/flicker to the palm touch
+        XCTAssertEqual(canvas.currentFocusTileFrame.midX, 620, accuracy: 1.0)
+        XCTAssertEqual(canvas.currentFocusTileFrame.midY, 290, accuracy: 1.0)
+
+        // Genuine smooth Mac mouse glide (3+ continuous small steps) DOES move Focus
+        canvas.handlePointerMoved(at: CGPoint(x: 300, y: 300), isStylus: false, timestamp: 112.00)
+        canvas.handlePointerMoved(at: CGPoint(x: 315, y: 305), isStylus: false, timestamp: 112.02)
+        canvas.handlePointerMoved(at: CGPoint(x: 330, y: 310), isStylus: false, timestamp: 112.04)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(canvas.currentFocusTileFrame.midX, 330, accuracy: 1.0)
+        XCTAssertEqual(canvas.currentFocusTileFrame.midY, 310, accuracy: 1.0)
+    }
+
+    @MainActor
+    func testDroppedMouseUpWatchdogAutoCommitsStalledSharpieStroke() async throws {
+        let suiteName = "com.screenscribble.tests.droppedmouseup.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.sharpie)
+        state.sharpiePersistent = true
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720), state: state)
+        canvas.droppedMouseUpWatchdogInterval = 0.05
+
+        // Active Apple Pencil Sharpie stroke hit by Sidecar palm collision, then mouseUp is dropped
+        canvas.handlePointerDown(at: CGPoint(x: 564, y: 259), isStylus: true, timestamp: 200.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 590, y: 300), isStylus: true, timestamp: 200.05)
+        canvas.handlePointerDown(at: CGPoint(x: 595, y: 290), isStylus: false, timestamp: 200.06)
+        XCTAssertFalse(canvas.hasStrokes, "Stroke should still be in-flight immediately after palm collision")
+
+        // Watchdog commits automatically after 0.05s without waiting 3-5s for palm lift
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(canvas.hasStrokes, "Watchdog should auto-commit stalled Sharpie stroke when Sidecar drops mouseUp")
+    }
 }
