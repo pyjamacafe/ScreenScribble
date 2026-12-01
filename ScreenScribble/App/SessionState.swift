@@ -242,6 +242,8 @@ enum KeystrokePosition: String, CaseIterable, Identifiable, Sendable {
 enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case toggleOverlay
     case toggleKeystrokes
+    case toggleCamera
+    case cycleCameraPosition
     case pen
     case sharpie
     case eraser
@@ -258,6 +260,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .toggleOverlay: return "Toggle Overlay (Global)"
         case .toggleKeystrokes: return "Show Keystrokes (Global)"
+        case .toggleCamera: return "Show Camera Overlay (Global)"
+        case .cycleCameraPosition: return "Cycle Camera Corner (Global)"
         case .pen: return "Pen Tool"
         case .sharpie: return "Sharpie Tool"
         case .eraser: return "Eraser Tool"
@@ -272,7 +276,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var requiresModifier: Bool {
         switch self {
-        case .toggleOverlay, .toggleKeystrokes, .openSettings, .quit:
+        case .toggleOverlay, .toggleKeystrokes, .toggleCamera, .cycleCameraPosition, .openSettings, .quit:
             return true
         default:
             return false
@@ -285,6 +289,10 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(cmdKey | shiftKey))
         case .toggleKeystrokes:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_K), carbonModifiers: UInt32(cmdKey | shiftKey))
+        case .toggleCamera:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(cmdKey | shiftKey))
+        case .cycleCameraPosition:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: UInt32(cmdKey | optionKey))
         case .pen:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: 0)
         case .sharpie:
@@ -536,6 +544,10 @@ final class SessionState {
         static let keystrokeMaxCount = "keystrokeMaxCount"
         static let keystrokeDuration = "keystrokeDuration"
         static let keystrokePosition = "keystrokePosition"
+        static let showCameraOverlay = "showCameraOverlay"
+        static let enabledCameraIDs = "enabledCameraIDs"
+        static let selectedCameraID = "selectedCameraID"
+        static let cameraProfiles = "cameraProfiles"
         static let hasCompletedOnboarding = "hasCompletedOnboarding"
     }
 
@@ -708,6 +720,42 @@ final class SessionState {
         }
     }
 
+    // MARK: - Camera Overlay Preferences
+
+    /// Master toggle for floating camera overlays (draws above annotations).
+    var showCameraOverlay: Bool {
+        didSet {
+            defaults.set(showCameraOverlay, forKey: DefaultsKey.showCameraOverlay)
+            onCameraConfigChanged?()
+        }
+    }
+
+    /// Ordered list of enabled camera `AVCaptureDevice.uniqueID`s (supports multiple simultaneous cameras).
+    /// When empty and `showCameraOverlay` is turned on, falls back to the system default camera.
+    var enabledCameraIDs: [String] {
+        didSet {
+            defaults.set(enabledCameraIDs, forKey: DefaultsKey.enabledCameraIDs)
+            onCameraConfigChanged?()
+        }
+    }
+
+    /// Camera ID currently selected for configuration in Settings → Camera.
+    var editingCameraID: String {
+        didSet {
+            defaults.set(editingCameraID, forKey: DefaultsKey.selectedCameraID)
+        }
+    }
+
+    /// Per-camera profiles (aspect ratio, shape, edge style, size, mirror, zoom, position, hover) keyed by camera `uniqueID`.
+    var cameraProfiles: [String: CameraDeviceProfile] {
+        didSet {
+            if let data = try? JSONEncoder().encode(cameraProfiles) {
+                defaults.set(data, forKey: DefaultsKey.cameraProfiles)
+            }
+            onCameraConfigChanged?()
+        }
+    }
+
     /// Persisted flag tracking whether first-install permission onboarding has completed.
     var hasCompletedOnboarding: Bool {
         didSet {
@@ -727,6 +775,12 @@ final class SessionState {
             }
             if let ksToggle = shortcuts[.toggleKeystrokes], ksToggle != oldValue[.toggleKeystrokes] {
                 onKeystrokesHotkeyChanged?(ksToggle)
+            }
+            if let camToggle = shortcuts[.toggleCamera], camToggle != oldValue[.toggleCamera] {
+                onCameraHotkeyChanged?(camToggle)
+            }
+            if let camCycle = shortcuts[.cycleCameraPosition], camCycle != oldValue[.cycleCameraPosition] {
+                onCameraCyclePositionHotkeyChanged?(camCycle)
             }
         }
     }
@@ -763,8 +817,12 @@ final class SessionState {
     @ObservationIgnored var onVisualConfigChanged: (() -> Void)?
     @ObservationIgnored var onHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onKeystrokesHotkeyChanged: ((HotkeyShortcut) -> Void)?
+    @ObservationIgnored var onCameraHotkeyChanged: ((HotkeyShortcut) -> Void)?
+    @ObservationIgnored var onCameraCyclePositionHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onDisplaySelectionChanged: (() -> Void)?
     @ObservationIgnored var onKeystrokesConfigChanged: (() -> Void)?
+    @ObservationIgnored var onCameraConfigChanged: (() -> Void)?
+    @ObservationIgnored var onCameraPositionChanged: ((String?, Bool) -> Void)?
     @ObservationIgnored var onDiagnosticLoggingChanged: ((Bool) -> Void)?
     @ObservationIgnored var onOpenSettings: (() -> Void)?
 
@@ -809,6 +867,24 @@ final class SessionState {
         let savedDuration = defaults.double(forKey: DefaultsKey.keystrokeDuration)
         self.keystrokeDuration = savedDuration > 0 ? min(max(savedDuration, 0.5), 5.0) : 1.8
         self.keystrokePosition = defaults.string(forKey: DefaultsKey.keystrokePosition).flatMap(KeystrokePosition.init(rawValue:)) ?? .bottomCenter
+
+        self.showCameraOverlay = defaults.bool(forKey: DefaultsKey.showCameraOverlay)
+        let legacySelectedID = defaults.string(forKey: DefaultsKey.selectedCameraID) ?? ""
+        if let savedEnabled = defaults.stringArray(forKey: DefaultsKey.enabledCameraIDs) {
+            self.enabledCameraIDs = savedEnabled
+        } else if !legacySelectedID.isEmpty {
+            self.enabledCameraIDs = [legacySelectedID]
+        } else {
+            self.enabledCameraIDs = []
+        }
+        self.editingCameraID = legacySelectedID
+        if let profileData = defaults.data(forKey: DefaultsKey.cameraProfiles),
+           let decodedProfiles = try? JSONDecoder().decode([String: CameraDeviceProfile].self, from: profileData) {
+            self.cameraProfiles = decodedProfiles.mapValues { $0.clamped() }
+        } else {
+            self.cameraProfiles = [:]
+        }
+
         self.hasCompletedOnboarding = defaults.bool(forKey: DefaultsKey.hasCompletedOnboarding)
         self.connectedDisplays = DisplayInfo.connectedDisplays()
 
@@ -1015,5 +1091,97 @@ final class SessionState {
 
     func toggleKeystrokes() {
         showKeystrokes.toggle()
+    }
+
+    // MARK: - Camera Overlay Helpers
+
+    static let defaultCameraProfileKey = "default"
+
+    func isCameraEnabled(_ cameraID: String) -> Bool {
+        enabledCameraIDs.contains(cameraID)
+    }
+
+    func setCameraEnabled(_ enabled: Bool, for cameraID: String) {
+        guard !cameraID.isEmpty else { return }
+        if enabled {
+            if !enabledCameraIDs.contains(cameraID) {
+                // Assign an unoccupied default corner if this camera has no saved profile yet
+                if cameraProfiles[cameraID] == nil {
+                    let usedPositions = Set(enabledCameraIDs.map { profile(for: $0).position })
+                    let preferredCorner = CameraSmartPosition.cornerCycleOrder.first { !usedPositions.contains($0) }
+                        ?? CameraSmartPosition.allCases.first { !usedPositions.contains($0) }
+                        ?? .bottomRight
+                    var newProfile = CameraDeviceProfile.default
+                    newProfile.position = preferredCorner
+                    cameraProfiles[cameraID] = newProfile
+                }
+                enabledCameraIDs.append(cameraID)
+            }
+            if editingCameraID.isEmpty {
+                editingCameraID = cameraID
+            }
+        } else {
+            enabledCameraIDs.removeAll { $0 == cameraID }
+        }
+    }
+
+    func toggleCameraEnabled(_ cameraID: String) {
+        setCameraEnabled(!isCameraEnabled(cameraID), for: cameraID)
+    }
+
+    func profile(for cameraID: String) -> CameraDeviceProfile {
+        let key = cameraID.isEmpty ? Self.defaultCameraProfileKey : cameraID
+        return (cameraProfiles[key] ?? .default).clamped()
+    }
+
+    func setProfile(_ profile: CameraDeviceProfile, for cameraID: String) {
+        let key = cameraID.isEmpty ? Self.defaultCameraProfileKey : cameraID
+        cameraProfiles[key] = profile.clamped()
+    }
+
+    func resetProfile(for cameraID: String) {
+        let key = cameraID.isEmpty ? Self.defaultCameraProfileKey : cameraID
+        cameraProfiles.removeValue(forKey: key)
+    }
+
+    func toggleCameraOverlay() {
+        showCameraOverlay.toggle()
+    }
+
+    func snapCamera(_ cameraID: String, to position: CameraSmartPosition) {
+        var updated = profile(for: cameraID)
+        updated.position = position
+        updated.customOrigin = nil
+        setProfile(updated, for: cameraID)
+        onCameraPositionChanged?(cameraID, true)
+    }
+
+    func cycleCameraPosition(for cameraID: String) {
+        let current = profile(for: cameraID)
+        let next = current.customOrigin != nil ? current.position : current.position.nextCorner
+        snapCamera(cameraID, to: next)
+    }
+
+    func cycleAllCameraPositions() {
+        let targets = enabledCameraIDs.isEmpty ? [Self.defaultCameraProfileKey] : enabledCameraIDs
+        for id in targets {
+            let current = profile(for: id)
+            var updated = current
+            updated.position = current.customOrigin != nil ? current.position : current.position.nextCorner
+            updated.customOrigin = nil
+            cameraProfiles[id] = updated.clamped()
+        }
+        onCameraPositionChanged?(nil, true)
+    }
+
+    func commitCameraDrag(for cameraID: String, origin: CGPoint, snappedPosition: CameraSmartPosition?) {
+        var updated = profile(for: cameraID)
+        if let snappedPosition {
+            updated.position = snappedPosition
+            updated.customOrigin = nil
+        } else {
+            updated.customOrigin = origin
+        }
+        setProfile(updated, for: cameraID)
     }
 }

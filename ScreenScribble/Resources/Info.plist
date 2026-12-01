@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 ScreenScribble. All rights reserved.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>ScreenScribble uses the camera only when Camera Overlay is enabled to display a floating presenter video feed on screen.</string>
 	<key>NSInputMonitoringUsageDescription</key>
 	<string>ScreenScribble uses Input Monitoring only when Show Keystrokes is enabled to display keystrokes on screen. Password fields are automatically excluded.</string>
 </dict>

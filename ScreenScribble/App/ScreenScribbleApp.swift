@@ -84,7 +84,8 @@ struct ScreenScribbleApp: App {
             SettingsView(
                 state: controller.state,
                 updateManager: controller.updateManager,
-                keystrokeMonitor: controller.windowManager.keystrokeMonitor
+                keystrokeMonitor: controller.windowManager.keystrokeMonitor,
+                cameraCaptureManager: controller.windowManager.cameraCaptureManager
             )
         }
     }
@@ -98,6 +99,13 @@ struct ScreenScribbleApp: App {
             NSApplication.shared.activate()
             openSettings()
         }
+    }
+
+    private func cameraMenuTitle(state: SessionState, cameraManager: CameraCaptureManager) -> String {
+        let total = cameraManager.availableDevices.count
+        guard total > 0 else { return "Cameras" }
+        let enabledCount = cameraManager.availableDevices.filter { state.isCameraEnabled($0.id) }.count
+        return "Cameras (\(enabledCount)/\(total))"
     }
 
     @ViewBuilder
@@ -114,6 +122,110 @@ struct ScreenScribbleApp: App {
             set: { state.showKeystrokes = $0 }
         ))
         .menuKeyboardShortcut(state.shortcut(for: .toggleKeystrokes))
+
+        Toggle("Show Camera Overlay", isOn: Binding(
+            get: { state.showCameraOverlay },
+            set: { state.showCameraOverlay = $0 }
+        ))
+        .menuKeyboardShortcut(state.shortcut(for: .toggleCamera))
+
+        Menu(cameraMenuTitle(state: state, cameraManager: controller.windowManager.cameraCaptureManager)) {
+            let cameraManager = controller.windowManager.cameraCaptureManager
+            if cameraManager.availableDevices.isEmpty {
+                Text("No Cameras Connected")
+            } else {
+                ForEach(cameraManager.availableDevices) { device in
+                    Toggle(device.name, isOn: Binding(
+                        get: { state.isCameraEnabled(device.id) },
+                        set: { enabled in
+                            state.setCameraEnabled(enabled, for: device.id)
+                            if enabled && !state.showCameraOverlay {
+                                state.showCameraOverlay = true
+                            }
+                        }
+                    ))
+                }
+
+                Divider()
+
+                ForEach(cameraManager.availableDevices) { device in
+                    let deviceProfile = state.profile(for: device.id)
+                    Menu(device.name) {
+                        Button("Cycle Corner") {
+                            state.cycleCameraPosition(for: device.id)
+                        }
+
+                        Menu("Smart Position: \(deviceProfile.customOrigin == nil ? deviceProfile.position.title : "Custom")") {
+                            ForEach(CameraSmartPosition.allCases) { pos in
+                                Button {
+                                    state.snapCamera(device.id, to: pos)
+                                } label: {
+                                    HStack {
+                                        Text(pos.title)
+                                        if deviceProfile.customOrigin == nil && deviceProfile.position == pos {
+                                            Spacer()
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Menu("Edge Style: \(deviceProfile.edgeStyle.title)") {
+                            ForEach(CameraEdgeStyle.allCases) { style in
+                                Button {
+                                    var updated = state.profile(for: device.id)
+                                    updated.edgeStyle = style
+                                    state.setProfile(updated, for: device.id)
+                                } label: {
+                                    HStack {
+                                        Text(style.title)
+                                        if deviceProfile.edgeStyle == style {
+                                            Spacer()
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Menu("Aspect Ratio: \(deviceProfile.aspectRatio.title)") {
+                            ForEach(CameraAspectRatio.allCases) { ratio in
+                                Button {
+                                    var updated = state.profile(for: device.id)
+                                    updated.aspectRatio = ratio
+                                    state.setProfile(updated, for: device.id)
+                                } label: {
+                                    HStack {
+                                        Text(ratio.title)
+                                        if deviceProfile.aspectRatio == ratio {
+                                            Spacer()
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Toggle("Mirror Horizontally", isOn: Binding(
+                            get: { state.profile(for: device.id).isMirrored },
+                            set: { newValue in
+                                var updated = state.profile(for: device.id)
+                                updated.isMirrored = newValue
+                                state.setProfile(updated, for: device.id)
+                            }
+                        ))
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Cycle All Camera Corners") {
+                state.cycleAllCameraPositions()
+            }
+            .menuKeyboardShortcut(state.shortcut(for: .cycleCameraPosition))
+        }
 
         Divider()
 

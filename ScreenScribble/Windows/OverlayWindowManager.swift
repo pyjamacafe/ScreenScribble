@@ -9,17 +9,23 @@ final class OverlayWindowManager {
     private enum HotkeyID {
         static let toggleOverlay: UInt32 = 1
         static let toggleKeystrokes: UInt32 = 2
+        static let toggleCamera: UInt32 = 3
+        static let cycleCameraPosition: UInt32 = 4
     }
 
     let state: SessionState
     let keystrokeMonitor = KeystrokeMonitor()
     let keystrokeStore = KeystrokeHUDStore()
+    let cameraCaptureManager = CameraCaptureManager()
 
     private let hotkeyManager = HotkeyManager()
 
     private var canvasPanels: [CGDirectDisplayID: (panel: CanvasPanel, view: AnnotationCanvasView)] = [:]
     private var toolbarPanel: ToolbarPanel?
     private var keystrokeHUDPanel: KeystrokeHUDPanel?
+    private var cameraOverlayPanels: [String: CameraOverlayPanel] = [:]
+    private var cameraHoverMouseMonitor: Any?
+    private var cameraHoverFlagsMonitor: Any?
     private var hudOrderOutTask: Task<Void, Never>?
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
@@ -35,6 +41,7 @@ final class OverlayWindowManager {
         observeScreenChanges()
         registerGlobalHotkeys()
         syncKeystrokes(promptIfNeeded: false)
+        syncCameraOverlay(promptIfNeeded: false)
     }
 
     isolated deinit {
@@ -43,6 +50,12 @@ final class OverlayWindowManager {
         }
         if let focusGlobalMouseMonitor {
             NSEvent.removeMonitor(focusGlobalMouseMonitor)
+        }
+        if let cameraHoverMouseMonitor {
+            NSEvent.removeMonitor(cameraHoverMouseMonitor)
+        }
+        if let cameraHoverFlagsMonitor {
+            NSEvent.removeMonitor(cameraHoverFlagsMonitor)
         }
         pendingGlobalFocusFlush?.cancel()
     }
@@ -61,6 +74,10 @@ final class OverlayWindowManager {
         state.onVisualConfigChanged = { [weak self] in self?.syncVisualConfig() }
         state.onDisplaySelectionChanged = { [weak self] in self?.handleDisplaySelectionChanged() }
         state.onKeystrokesConfigChanged = { [weak self] in self?.syncKeystrokes(promptIfNeeded: true) }
+        state.onCameraConfigChanged = { [weak self] in self?.syncCameraOverlay(promptIfNeeded: true) }
+        state.onCameraPositionChanged = { [weak self] cameraID, animated in
+            self?.updateCameraPanelPlacement(for: cameraID, animated: animated)
+        }
         state.onHotkeyChanged = { [weak self] shortcut in
             self?.hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: shortcut) { [weak self] in
                 DiagnosticLogger.shared.log("hotkey", "toggleOverlay", details: "shortcut=\(shortcut.displayString)")
@@ -73,8 +90,24 @@ final class OverlayWindowManager {
                 self?.state.toggleKeystrokes()
             }
         }
+        state.onCameraHotkeyChanged = { [weak self] shortcut in
+            self?.hotkeyManager.register(id: HotkeyID.toggleCamera, shortcut: shortcut) { [weak self] in
+                DiagnosticLogger.shared.log("hotkey", "toggleCamera", details: "shortcut=\(shortcut.displayString)")
+                self?.state.toggleCameraOverlay()
+            }
+        }
+        state.onCameraCyclePositionHotkeyChanged = { [weak self] shortcut in
+            self?.hotkeyManager.register(id: HotkeyID.cycleCameraPosition, shortcut: shortcut) { [weak self] in
+                DiagnosticLogger.shared.log("hotkey", "cycleCameraPosition", details: "shortcut=\(shortcut.displayString)")
+                self?.state.cycleAllCameraPositions()
+            }
+        }
         keystrokeStore.onEntriesChanged = { [weak self] in
             self?.syncKeystrokeHUDPanel()
+        }
+        cameraCaptureManager.onDevicesChanged = { [weak self] in
+            guard let self, self.state.showCameraOverlay else { return }
+            self.syncCameraOverlay(promptIfNeeded: false)
         }
     }
 
@@ -88,6 +121,16 @@ final class OverlayWindowManager {
         hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: ksShortcut) { [weak self] in
             DiagnosticLogger.shared.log("hotkey", "toggleKeystrokes", details: "shortcut=\(ksShortcut.displayString)")
             self?.state.toggleKeystrokes()
+        }
+        let camShortcut = state.shortcut(for: .toggleCamera)
+        hotkeyManager.register(id: HotkeyID.toggleCamera, shortcut: camShortcut) { [weak self] in
+            DiagnosticLogger.shared.log("hotkey", "toggleCamera", details: "shortcut=\(camShortcut.displayString)")
+            self?.state.toggleCameraOverlay()
+        }
+        let camCycleShortcut = state.shortcut(for: .cycleCameraPosition)
+        hotkeyManager.register(id: HotkeyID.cycleCameraPosition, shortcut: camCycleShortcut) { [weak self] in
+            DiagnosticLogger.shared.log("hotkey", "cycleCameraPosition", details: "shortcut=\(camCycleShortcut.displayString)")
+            self?.state.cycleAllCameraPositions()
         }
     }
 
@@ -155,6 +198,9 @@ final class OverlayWindowManager {
             syncToolbarVisibility()
         }
         syncKeystrokeHUDPanel()
+        if state.showCameraOverlay {
+            updateCameraPanelPlacement(for: nil, animated: false)
+        }
     }
 
     private func presentActiveCanvasPanels() {
@@ -180,6 +226,12 @@ final class OverlayWindowManager {
 
         syncFocusGlobalMouseMonitor()
         applyActiveCursorNowAndNextTick()
+        // Keep Camera Overlays ordered above CanvasPanel so annotations draw underneath the camera feeds.
+        if state.showCameraOverlay {
+            for panel in cameraOverlayPanels.values {
+                panel.orderFrontRegardless()
+            }
+        }
     }
 
     /// Global `.mouseMoved` monitor active ONLY while Focus spotlight is visible & interactive.
@@ -386,6 +438,245 @@ final class OverlayWindowManager {
         panel.orderFrontRegardless()
     }
 
+    // MARK: - Camera Overlay Lifecycle (Multi-Camera, Independent & Above Canvas)
+
+    private func resolvedActiveCameraIDs() -> [String] {
+        let connectedIDs = Set(cameraCaptureManager.availableDevices.map(\.id))
+        let enabledConnected = state.enabledCameraIDs.filter { connectedIDs.contains($0) }
+        if !enabledConnected.isEmpty {
+            return enabledConnected
+        }
+        if let defaultID = cameraCaptureManager.defaultDeviceID {
+            return [defaultID]
+        }
+        return []
+    }
+
+    private func syncCameraOverlay(promptIfNeeded: Bool) {
+        guard state.showCameraOverlay else {
+            stopCameraHoverMonitors()
+            cameraCaptureManager.stopAll()
+            for panel in cameraOverlayPanels.values {
+                panel.resetHoverState()
+                panel.orderOut(nil)
+            }
+            return
+        }
+
+        cameraCaptureManager.refreshDevices()
+        let activeIDs = resolvedActiveCameraIDs()
+        let activeSet = Set(activeIDs)
+
+        // If user enabled Camera Overlay with no explicit camera checked yet, auto-check the default camera
+        // so Settings and Menu Bar immediately reflect it.
+        if state.enabledCameraIDs.isEmpty, let firstID = activeIDs.first {
+            state.setCameraEnabled(true, for: firstID)
+            return
+        }
+
+        cameraCaptureManager.syncActiveCameras(desiredDeviceIDs: activeIDs, promptIfNeeded: promptIfNeeded)
+
+        // Retire panels for cameras no longer active
+        for (id, panel) in cameraOverlayPanels where !activeSet.contains(id) {
+            panel.resetHoverState()
+            panel.orderOut(nil)
+            panel.close()
+            cameraOverlayPanels.removeValue(forKey: id)
+        }
+
+        // Create or update one floating panel per active camera
+        for cameraID in activeIDs {
+            let profile = state.profile(for: cameraID)
+            if let existing = cameraOverlayPanels[cameraID] {
+                existing.apply(profile: profile)
+                existing.orderFrontRegardless()
+            } else {
+                let deviceName = cameraCaptureManager.availableDevices.first(where: { $0.id == cameraID })?.name ?? "Camera"
+                let panel = CameraOverlayPanel(
+                    cameraID: cameraID,
+                    cameraName: deviceName,
+                    session: cameraCaptureManager.session(for: cameraID),
+                    profile: profile
+                )
+                panel.onPositionCommitted = { [weak self] origin, snapped in
+                    self?.state.commitCameraDrag(for: cameraID, origin: origin, snappedPosition: snapped)
+                }
+                panel.onContextMenuAction = { [weak self] action in
+                    self?.handleCameraContextMenuAction(action, for: cameraID)
+                }
+                cameraOverlayPanels[cameraID] = panel
+                panel.orderFrontRegardless()
+            }
+        }
+
+        updateCameraPanelPlacement(for: nil, animated: false)
+        syncCameraHoverMonitors()
+        evaluateCameraHoverState()
+    }
+
+    private func updateCameraPanelPlacement(for targetCameraID: String?, animated: Bool) {
+        guard state.showCameraOverlay else { return }
+
+        let panelsToUpdate: [(String, CameraOverlayPanel)]
+        if let targetCameraID, let panel = cameraOverlayPanels[targetCameraID] {
+            panelsToUpdate = [(targetCameraID, panel)]
+        } else {
+            panelsToUpdate = Array(cameraOverlayPanels)
+        }
+
+        for (cameraID, panel) in panelsToUpdate {
+            let profile = state.profile(for: cameraID)
+            let size = profile.overlaySize
+
+            let targetScreen: NSScreen?
+            if let customOrigin = profile.customOrigin {
+                let customCenter = NSPoint(x: customOrigin.x + size.width * 0.5, y: customOrigin.y + size.height * 0.5)
+                targetScreen = NSScreen.screens.first { NSMouseInRect(customCenter, $0.frame, false) }
+                    ?? preferredEnabledScreen()
+                    ?? NSScreen.main
+                    ?? NSScreen.screens.first
+            } else {
+                targetScreen = preferredEnabledScreen()
+                    ?? screenContainingCursor()
+                    ?? NSScreen.main
+                    ?? NSScreen.screens.first
+            }
+
+            guard let screen = targetScreen else { continue }
+
+            let targetFrame: NSRect
+            if let customOrigin = profile.customOrigin {
+                let visible = screen.visibleFrame
+                let minX = visible.minX + 8
+                let maxX = max(minX, visible.maxX - size.width - 8)
+                let minY = visible.minY + 8
+                let maxY = max(minY, visible.maxY - size.height - 8)
+                targetFrame = NSRect(
+                    x: round(min(max(customOrigin.x, minX), maxX)),
+                    y: round(min(max(customOrigin.y, minY), maxY)),
+                    width: round(size.width),
+                    height: round(size.height)
+                )
+            } else {
+                targetFrame = profile.position.frame(for: size, in: screen.visibleFrame)
+            }
+
+            panel.updateFrame(targetFrame, animated: animated)
+        }
+    }
+
+    private func syncCameraHoverMonitors() {
+        let anyHoverActive = state.showCameraOverlay && cameraOverlayPanels.keys.contains {
+            state.profile(for: $0).hoverBehavior != .off
+        }
+
+        if anyHoverActive {
+            if cameraHoverMouseMonitor == nil {
+                cameraHoverMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated {
+                            self?.evaluateCameraHoverState()
+                        }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.evaluateCameraHoverState()
+                        }
+                    }
+                }
+            }
+            if cameraHoverFlagsMonitor == nil {
+                cameraHoverFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] _ in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated {
+                            self?.evaluateCameraHoverState()
+                        }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.evaluateCameraHoverState()
+                        }
+                    }
+                }
+            }
+        } else {
+            stopCameraHoverMonitors()
+            for panel in cameraOverlayPanels.values {
+                panel.resetHoverState()
+            }
+        }
+    }
+
+    private func stopCameraHoverMonitors() {
+        if let cameraHoverMouseMonitor {
+            NSEvent.removeMonitor(cameraHoverMouseMonitor)
+            self.cameraHoverMouseMonitor = nil
+        }
+        if let cameraHoverFlagsMonitor {
+            NSEvent.removeMonitor(cameraHoverFlagsMonitor)
+            self.cameraHoverFlagsMonitor = nil
+        }
+    }
+
+    private func evaluateCameraHoverState() {
+        guard state.showCameraOverlay else { return }
+        let cursor = NSEvent.mouseLocation
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
+
+        for (cameraID, panel) in cameraOverlayPanels {
+            let profile = state.profile(for: cameraID)
+            guard profile.hoverBehavior != .off else {
+                panel.resetHoverState()
+                continue
+            }
+
+            let proximityFrame = panel.frame.insetBy(dx: -14, dy: -14)
+            let isHovered = NSMouseInRect(cursor, proximityFrame, false)
+
+            panel.updateHoverState(
+                hovered: isHovered,
+                behavior: profile.hoverBehavior,
+                hoverOpacity: profile.hoverOpacity,
+                optionKeyHeld: optionHeld
+            )
+        }
+    }
+
+    private func handleCameraContextMenuAction(_ action: CameraContextMenuAction, for cameraID: String) {
+        switch action {
+        case .cycleCorner:
+            state.cycleCameraPosition(for: cameraID)
+        case .snapTo(let position):
+            state.snapCamera(cameraID, to: position)
+        case .setEdgeStyle(let style):
+            var profile = state.profile(for: cameraID)
+            profile.edgeStyle = style
+            state.setProfile(profile, for: cameraID)
+        case .setShape(let shape):
+            var profile = state.profile(for: cameraID)
+            profile.shape = shape
+            state.setProfile(profile, for: cameraID)
+        case .setAspectRatio(let ratio):
+            var profile = state.profile(for: cameraID)
+            profile.aspectRatio = ratio
+            state.setProfile(profile, for: cameraID)
+        case .setHoverBehavior(let behavior):
+            var profile = state.profile(for: cameraID)
+            profile.hoverBehavior = behavior
+            state.setProfile(profile, for: cameraID)
+        case .toggleMirror:
+            var profile = state.profile(for: cameraID)
+            profile.isMirrored.toggle()
+            state.setProfile(profile, for: cameraID)
+        case .hideThisCamera:
+            if state.enabledCameraIDs.count > 1 {
+                state.setCameraEnabled(false, for: cameraID)
+            } else {
+                state.showCameraOverlay = false
+            }
+        case .hideAllCameras:
+            state.showCameraOverlay = false
+        }
+    }
+
     // MARK: - Synchronization
 
     private func syncToolbarVisibility() {
@@ -411,6 +702,11 @@ final class OverlayWindowManager {
         }
         if state.isOverlayVisible && state.isToolbarVisible {
             toolbarPanel?.orderFrontRegardless()
+        }
+        if state.showCameraOverlay {
+            for panel in cameraOverlayPanels.values {
+                panel.orderFrontRegardless()
+            }
         }
         syncFocusGlobalMouseMonitor()
         if state.isOverlayVisible {

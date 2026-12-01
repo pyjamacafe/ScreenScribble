@@ -1,0 +1,346 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+// MARK: - Camera Appearance & Behavior Enums
+
+enum CameraShape: String, CaseIterable, Identifiable, Codable, Sendable {
+    case roundedRect
+    case circle
+    case squircle
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .roundedRect: return "Rounded"
+        case .circle: return "Circle"
+        case .squircle: return "Squircle"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .roundedRect: return "rectangle.roundedtop"
+        case .circle: return "circle"
+        case .squircle: return "app"
+        }
+    }
+}
+
+enum CameraAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
+    case ratio16x9
+    case ratio4x3
+    case ratio1x1
+    case ratio3x4
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .ratio16x9: return "16:9"
+        case .ratio4x3: return "4:3"
+        case .ratio1x1: return "1:1"
+        case .ratio3x4: return "3:4"
+        }
+    }
+
+    /// Width / height ratio.
+    var ratio: CGFloat {
+        switch self {
+        case .ratio16x9: return 16.0 / 9.0
+        case .ratio4x3: return 4.0 / 3.0
+        case .ratio1x1: return 1.0
+        case .ratio3x4: return 3.0 / 4.0
+        }
+    }
+
+    /// Computes overlay window dimensions for a given base width and shape.
+    /// Circle shape always enforces a 1:1 bounding box so the cutout stays circular.
+    func size(forBaseWidth width: CGFloat, shape: CameraShape) -> CGSize {
+        let clampedWidth = min(max(width, CameraDeviceProfile.widthRange.lowerBound), CameraDeviceProfile.widthRange.upperBound)
+        if shape == .circle {
+            let side = round(clampedWidth)
+            return CGSize(width: side, height: side)
+        }
+        let height = round(clampedWidth / ratio)
+        return CGSize(width: round(clampedWidth), height: max(100, height))
+    }
+}
+
+enum CameraEdgeStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case feathered
+    case blurredEdge
+    case liquidGlass
+    case clean
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .feathered: return "Feathered"
+        case .blurredEdge: return "Blurred Edge"
+        case .liquidGlass: return "Liquid Glass"
+        case .clean: return "Clean"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .feathered: return "Softly fades edges into the desktop like Presenter Overlay."
+        case .blurredEdge: return "Sharp center with a progressively blurred, soft outer rim."
+        case .liquidGlass: return "Crisp feed framed inside a frosted macOS Liquid Glass rim."
+        case .clean: return "Sharp cutout with a subtle border and drop shadow."
+        }
+    }
+}
+
+enum CameraHoverBehavior: String, CaseIterable, Identifiable, Codable, Sendable {
+    case fade
+    case fadeAndBlur
+    case fadeClickThrough
+    case off
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fade: return "Fade"
+        case .fadeAndBlur: return "Fade & Blur"
+        case .fadeClickThrough: return "Click-Through"
+        case .off: return "Off"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .fade: return "Fades out when your cursor approaches. Drag freely anytime."
+        case .fadeAndBlur: return "Fades and blurs on hover. Drag freely anytime."
+        case .fadeClickThrough: return "Fades and passes clicks through to windows underneath. Hold ⌥ Option to drag."
+        case .off: return "Always stays fully opaque and draggable."
+        }
+    }
+}
+
+enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable {
+    case bottomRight
+    case bottomLeft
+    case topLeft
+    case topRight
+    case bottomCenter
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .bottomRight: return "Bottom Right"
+        case .bottomLeft: return "Bottom Left"
+        case .topLeft: return "Top Left"
+        case .topRight: return "Top Right"
+        case .bottomCenter: return "Bottom Center"
+        }
+    }
+
+    /// Corner presets cycled by the Cycle Camera Corner shortcut.
+    static let cornerCycleOrder: [CameraSmartPosition] = [.bottomRight, .bottomLeft, .topLeft, .topRight]
+
+    var nextCorner: CameraSmartPosition {
+        guard let idx = Self.cornerCycleOrder.firstIndex(of: self) else {
+            return .bottomRight
+        }
+        return Self.cornerCycleOrder[(idx + 1) % Self.cornerCycleOrder.count]
+    }
+
+    /// Returns the anchored frame inside `visibleFrame` with the given inset margin.
+    func frame(for size: CGSize, in visibleFrame: NSRect, margin: CGFloat = 24) -> NSRect {
+        let clampedW = min(size.width, max(80, visibleFrame.width - margin * 2))
+        let clampedH = min(size.height, max(80, visibleFrame.height - margin * 2))
+
+        let x: CGFloat
+        let y: CGFloat
+        switch self {
+        case .bottomRight:
+            x = visibleFrame.maxX - clampedW - margin
+            y = visibleFrame.minY + margin
+        case .bottomLeft:
+            x = visibleFrame.minX + margin
+            y = visibleFrame.minY + margin
+        case .topLeft:
+            x = visibleFrame.minX + margin
+            y = visibleFrame.maxY - clampedH - margin
+        case .topRight:
+            x = visibleFrame.maxX - clampedW - margin
+            y = visibleFrame.maxY - clampedH - margin
+        case .bottomCenter:
+            x = visibleFrame.midX - clampedW * 0.5
+            y = visibleFrame.minY + margin
+        }
+        return NSRect(x: round(x), y: round(y), width: round(clampedW), height: round(clampedH))
+    }
+
+    /// Clamps a free-dragged origin within `visibleFrame` and magnetically snaps to a corner/edge preset
+    /// if released within `snapThreshold` points of any preset anchor.
+    static func snappedFrame(
+        from proposedOrigin: NSPoint,
+        size: CGSize,
+        in visibleFrame: NSRect,
+        snapThreshold: CGFloat = 44,
+        margin: CGFloat = 24
+    ) -> (frame: NSRect, snappedPosition: CameraSmartPosition?) {
+        let minX = visibleFrame.minX + 8
+        let maxX = max(minX, visibleFrame.maxX - size.width - 8)
+        let minY = visibleFrame.minY + 8
+        let maxY = max(minY, visibleFrame.maxY - size.height - 8)
+
+        let clampedOrigin = NSPoint(
+            x: round(min(max(proposedOrigin.x, minX), maxX)),
+            y: round(min(max(proposedOrigin.y, minY), maxY))
+        )
+
+        var bestPosition: CameraSmartPosition?
+        var bestFrame: NSRect?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for preset in Self.allCases {
+            let candidate = preset.frame(for: size, in: visibleFrame, margin: margin)
+            let distance = hypot(clampedOrigin.x - candidate.origin.x, clampedOrigin.y - candidate.origin.y)
+            if distance <= snapThreshold && distance < bestDistance {
+                bestDistance = distance
+                bestPosition = preset
+                bestFrame = candidate
+            }
+        }
+
+        if let bestPosition, let bestFrame {
+            return (bestFrame, bestPosition)
+        }
+
+        return (
+            NSRect(origin: clampedOrigin, size: CGSize(width: round(size.width), height: round(size.height))),
+            nil
+        )
+    }
+}
+
+// MARK: - Per-Camera Configuration Profile
+
+struct CameraDeviceProfile: Codable, Equatable, Sendable {
+    static let widthRange: ClosedRange<CGFloat> = 140...560
+    static let cornerRadiusRange: ClosedRange<CGFloat> = 0...120
+    static let edgeFeatherRange: ClosedRange<Double> = 0.04...0.35
+    static let borderWidthRange: ClosedRange<CGFloat> = 0...8
+    static let zoomRange: ClosedRange<Double> = 1.0...3.0
+    static let hoverOpacityRange: ClosedRange<Double> = 0.05...0.60
+
+    var aspectRatio: CameraAspectRatio
+    var shape: CameraShape
+    var edgeStyle: CameraEdgeStyle
+    var width: CGFloat
+    var cornerRadius: CGFloat
+    var edgeFeatherAmount: Double
+    var borderWidth: CGFloat
+    var isMirrored: Bool
+    var zoom: Double
+    var position: CameraSmartPosition
+    var customOrigin: CGPoint?
+    var hoverBehavior: CameraHoverBehavior
+    var hoverOpacity: Double
+
+    static let `default` = CameraDeviceProfile(
+        aspectRatio: .ratio4x3,
+        shape: .roundedRect,
+        edgeStyle: .feathered,
+        width: 280,
+        cornerRadius: 28,
+        edgeFeatherAmount: 0.16,
+        borderWidth: 2.0,
+        isMirrored: true,
+        zoom: 1.0,
+        position: .bottomRight,
+        customOrigin: nil,
+        hoverBehavior: .fade,
+        hoverOpacity: 0.18
+    )
+
+    init(
+        aspectRatio: CameraAspectRatio = .ratio4x3,
+        shape: CameraShape = .roundedRect,
+        edgeStyle: CameraEdgeStyle = .feathered,
+        width: CGFloat = 280,
+        cornerRadius: CGFloat = 28,
+        edgeFeatherAmount: Double = 0.16,
+        borderWidth: CGFloat = 2.0,
+        isMirrored: Bool = true,
+        zoom: Double = 1.0,
+        position: CameraSmartPosition = .bottomRight,
+        customOrigin: CGPoint? = nil,
+        hoverBehavior: CameraHoverBehavior = .fade,
+        hoverOpacity: Double = 0.18
+    ) {
+        self.aspectRatio = aspectRatio
+        self.shape = shape
+        self.edgeStyle = edgeStyle
+        self.width = width
+        self.cornerRadius = cornerRadius
+        self.edgeFeatherAmount = edgeFeatherAmount
+        self.borderWidth = borderWidth
+        self.isMirrored = isMirrored
+        self.zoom = zoom
+        self.position = position
+        self.customOrigin = customOrigin
+        self.hoverBehavior = hoverBehavior
+        self.hoverOpacity = hoverOpacity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case aspectRatio, shape, edgeStyle, width, cornerRadius, edgeFeatherAmount
+        case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.aspectRatio = try c.decodeIfPresent(CameraAspectRatio.self, forKey: .aspectRatio) ?? .ratio4x3
+        self.shape = try c.decodeIfPresent(CameraShape.self, forKey: .shape) ?? .roundedRect
+        self.edgeStyle = try c.decodeIfPresent(CameraEdgeStyle.self, forKey: .edgeStyle) ?? .feathered
+        self.width = try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? 280
+        self.cornerRadius = try c.decodeIfPresent(CGFloat.self, forKey: .cornerRadius) ?? 28
+        self.edgeFeatherAmount = try c.decodeIfPresent(Double.self, forKey: .edgeFeatherAmount) ?? 0.16
+        self.borderWidth = try c.decodeIfPresent(CGFloat.self, forKey: .borderWidth) ?? 2.0
+        self.isMirrored = try c.decodeIfPresent(Bool.self, forKey: .isMirrored) ?? true
+        self.zoom = try c.decodeIfPresent(Double.self, forKey: .zoom) ?? 1.0
+        self.position = try c.decodeIfPresent(CameraSmartPosition.self, forKey: .position) ?? .bottomRight
+        self.customOrigin = try c.decodeIfPresent(CGPoint.self, forKey: .customOrigin)
+        self.hoverBehavior = try c.decodeIfPresent(CameraHoverBehavior.self, forKey: .hoverBehavior) ?? .fade
+        self.hoverOpacity = try c.decodeIfPresent(Double.self, forKey: .hoverOpacity) ?? 0.18
+    }
+
+    func clamped() -> CameraDeviceProfile {
+        CameraDeviceProfile(
+            aspectRatio: aspectRatio,
+            shape: shape,
+            edgeStyle: edgeStyle,
+            width: min(max(width, Self.widthRange.lowerBound), Self.widthRange.upperBound),
+            cornerRadius: min(max(cornerRadius, Self.cornerRadiusRange.lowerBound), Self.cornerRadiusRange.upperBound),
+            edgeFeatherAmount: min(max(edgeFeatherAmount, Self.edgeFeatherRange.lowerBound), Self.edgeFeatherRange.upperBound),
+            borderWidth: min(max(borderWidth, Self.borderWidthRange.lowerBound), Self.borderWidthRange.upperBound),
+            isMirrored: isMirrored,
+            zoom: min(max(zoom, Self.zoomRange.lowerBound), Self.zoomRange.upperBound),
+            position: position,
+            customOrigin: customOrigin,
+            hoverBehavior: hoverBehavior,
+            hoverOpacity: min(max(hoverOpacity, Self.hoverOpacityRange.lowerBound), Self.hoverOpacityRange.upperBound)
+        )
+    }
+
+    var overlaySize: CGSize {
+        aspectRatio.size(forBaseWidth: width, shape: shape)
+    }
+}
+
+// MARK: - Discovered Camera Metadata
+
+struct CameraDeviceInfo: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let isExternal: Bool
+}
