@@ -59,26 +59,45 @@ final class FocusGeometryTests: XCTestCase {
     }
 
     @MainActor
-    func testFocusSpotlightLayerAvoidsOffscreenGroupOpacityAndResizesStationary() {
+    func testFocusSpotlightLayerUsesPartialDirtyRectsAndAvoidsOffscreenGroupOpacity() {
         let spotlight = FocusSpotlightLayer()
-        spotlight.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        spotlight.frame = bounds
 
-        spotlight.setActive(true, center: CGPoint(x: 960, y: 540), radius: 120, dimOpacity: 0.62, scale: 2.0)
+        spotlight.setActive(true, center: CGPoint(x: 400, y: 360), radius: 120, dimOpacity: 0.62, scale: 2.0)
+        spotlight.displayIfNeeded()
 
         // Must never trigger full-screen offscreen FBO rendering (OBS ScreenCaptureKit bottleneck)
         XCTAssertFalse(spotlight.allowsGroupOpacity)
         XCTAssertEqual(spotlight.opacity, 1.0, accuracy: 0.0001)
         XCTAssertFalse(spotlight.isHidden)
+        XCTAssertEqual(spotlight.currentTileFrame.width, (120 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
 
-        // Cutout tile should expand cleanly when radius changes while cursor is stationary
-        let initialTileFrame = spotlight.sublayers?.last?.frame ?? .zero
-        XCTAssertEqual(initialTileFrame.width, (120 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
+        // Small cursor move must invalidate ONLY the localized old ∪ new spotlight region (< 15% of display),
+        // never the full 100% display (prevents Sidecar & OBS ScreenCaptureKit frame drops).
+        spotlight.updateCursor(to: CGPoint(x: 420, y: 365), radius: 120, dimOpacity: 0.62, scale: 2.0)
+        XCTAssertEqual(spotlight.lastInvalidatedRects.count, 1)
+        let smallMoveDirtyArea = spotlight.lastInvalidatedRects.reduce(0) { $0 + area($1) }
+        XCTAssertLessThan(smallMoveDirtyArea, area(bounds) * 0.15)
+        spotlight.displayIfNeeded()
 
+        // Large jump invalidates two disjoint small rects instead of the full display
+        spotlight.updateCursor(to: CGPoint(x: 1000, y: 365), radius: 120, dimOpacity: 0.62, scale: 2.0)
+        XCTAssertEqual(spotlight.lastInvalidatedRects.count, 2)
+        let jumpDirtyArea = spotlight.lastInvalidatedRects.reduce(0) { $0 + area($1) }
+        XCTAssertLessThan(jumpDirtyArea, area(bounds) * 0.20)
+        spotlight.displayIfNeeded()
+
+        // Resizing while stationary expands cutout cleanly
         spotlight.updateAppearance(radius: 180, dimOpacity: 0.50, scale: 2.0)
-        let resizedTileFrame = spotlight.sublayers?.last?.frame ?? .zero
-        XCTAssertEqual(resizedTileFrame.width, (180 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
+        XCTAssertEqual(spotlight.currentTileFrame.width, (180 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
         XCTAssertFalse(spotlight.allowsGroupOpacity)
         XCTAssertEqual(spotlight.opacity, 1.0, accuracy: 0.0001)
+
+        // Deactivating releases backing-store VRAM cleanly
+        spotlight.setActive(false, center: .zero, radius: 180, dimOpacity: 0.50, scale: 2.0)
+        XCTAssertTrue(spotlight.isHidden)
+        XCTAssertNil(spotlight.contents)
     }
 
     private func area(_ rect: CGRect) -> CGFloat {

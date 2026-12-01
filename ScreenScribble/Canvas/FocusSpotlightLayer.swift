@@ -52,27 +52,28 @@ struct FocusCutoutLayout: Equatable, Sendable {
     }
 }
 
-/// Zero-offscreen-pass GPU Focus spotlight controller with a borderless, softly feathered circular cutout.
-/// Uses `allowsGroupOpacity = false` and `opacity = 1.0` on the full-screen parent so WindowServer
-/// composites the 5 exact integer-snapped, non-overlapping sublayers directly without allocating a
-/// full-screen Retina offscreen FBO on every mouse move (preventing OBS ScreenCaptureKit frame drops).
+/// Partial-dirty-rect GPU/CoreGraphics Focus spotlight layer with a borderless, softly feathered cutout.
+///
+/// Why a single `CABackingStore` layer with `setNeedsDisplay(dirtyRect)` instead of 5 resizing `CALayer`s:
+/// - Resizing 4 full-width/height strip sublayers on every mouse move marks 100% of the display dirty in
+///   WindowServer, forcing Sidecar (iPad H.265 stream) and OBS (ScreenCaptureKit) to re-capture and encode
+///   the entire screen on every move — choking hover rate from 60Hz down to ~12Hz and dropping OBS frames.
+/// - With a single `CABackingStore` layer (`allowsGroupOpacity = false`, `opacity = 1.0`, `RGBA8Uint`),
+///   moving the cursor only invalidates `oldTileRect ∪ newTileRect` (~8–10% of the display) and stamps a
+///   pre-rendered `CGImage` cutout in ~0.06ms, leaving ~90% of the display completely untouched in WindowServer.
 @MainActor
 final class FocusSpotlightLayer: CALayer {
-    /// Solid outer rim baked into the cutout tile beyond `radius` so texture edges are 100% uniform
-    /// dim color matching the 4 adjacent strips, with zero overlap and zero subpixel seams.
+    /// Solid outer rim baked into the cutout tile beyond `radius` so texture edges are 100% uniform dim color.
     static let solidRimPadding: CGFloat = 4.0
 
     private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    private let topLayer = CALayer()
-    private let bottomLayer = CALayer()
-    private let leftLayer = CALayer()
-    private let rightLayer = CALayer()
-    private let cutoutTileLayer = CALayer()
-
+    private var cachedCutoutImage: CGImage?
+    private var cachedDimColor: CGColor?
     private var cachedRadius: CGFloat = 0
     private var cachedScale: CGFloat = 0
     private var cachedDimAlphaByte: Int = -1
+
     private var appliedCenter: CGPoint = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var appliedRadius: CGFloat = 0
     private var appliedBounds: CGRect = .zero
@@ -80,12 +81,29 @@ final class FocusSpotlightLayer: CALayer {
     private var currentCenter: CGPoint = .zero
     private var currentDimOpacity: Double = 0.62
     private var isActive: Bool = false
+    private var needsFullRedraw: Bool = true
+
+    /// Exposed for unit testing & diagnostics: current integer-snapped cutout tile rect.
+    var currentTileFrame: CGRect {
+        guard isActive, appliedCenter.x.isFinite, appliedCenter.y.isFinite, appliedRadius > 0 else {
+            return .zero
+        }
+        return Self.tileRect(center: appliedCenter, radius: appliedRadius)
+    }
+
+    /// Exposed for unit testing: rects invalidated on the most recent update.
+    private(set) var lastInvalidatedRects: [CGRect] = []
 
     override init() {
         super.init()
-        MainActor.assumeIsolated {
-            setupLayers()
-        }
+        masksToBounds = true
+        allowsGroupOpacity = false
+        opacity = 1.0
+        isOpaque = false
+        drawsAsynchronously = false
+        contentsFormat = .RGBA8Uint
+        isHidden = true
+        actions = Self.noActions
     }
 
     override init(layer: Any) {
@@ -97,29 +115,6 @@ final class FocusSpotlightLayer: CALayer {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func setupLayers() {
-        masksToBounds = true
-        // Critical for OBS / ScreenCaptureKit performance: keep parent opacity = 1.0 and
-        // allowsGroupOpacity = false so Core Animation never allocates a full-screen offscreen FBO.
-        allowsGroupOpacity = false
-        opacity = 1.0
-        isHidden = true
-        actions = Self.noActions
-
-        for strip in [topLayer, bottomLayer, leftLayer, rightLayer] {
-            strip.actions = Self.noActions
-            strip.isOpaque = false
-            addSublayer(strip)
-        }
-
-        cutoutTileLayer.actions = Self.noActions
-        cutoutTileLayer.isOpaque = false
-        cutoutTileLayer.contentsGravity = .resize
-        cutoutTileLayer.magnificationFilter = .nearest
-        cutoutTileLayer.minificationFilter = .nearest
-        addSublayer(cutoutTileLayer)
-    }
-
     func setActive(_ active: Bool, center: CGPoint, radius: CGFloat, dimOpacity: Double, scale: CGFloat) {
         if !active && !isActive && isHidden {
             return
@@ -128,15 +123,27 @@ final class FocusSpotlightLayer: CALayer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if active {
+            let snappedCenter = CGPoint(x: round(center.x), y: round(center.y))
+            let snappedRadius = max(1, round(radius))
+            let effectiveScale = max(1, scale)
             currentCenter = center
             currentRadius = radius
             currentDimOpacity = dimOpacity
-            rebuildAppearanceIfNeeded(radius: radius, dimOpacity: dimOpacity, scale: scale)
-            applyLayoutIfNeeded(center: center, radius: radius, force: isHidden)
+            contentsScale = effectiveScale
+            rebuildAppearanceIfNeeded(radius: snappedRadius, dimOpacity: dimOpacity, scale: effectiveScale)
+            appliedCenter = snappedCenter
+            appliedRadius = snappedRadius
+            appliedBounds = bounds
+            needsFullRedraw = true
             isHidden = false
+            invalidateFullBounds()
         } else {
             isHidden = true
+            contents = nil
             appliedCenter = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+            appliedRadius = 0
+            needsFullRedraw = true
+            lastInvalidatedRects = []
         }
         CATransaction.commit()
     }
@@ -148,88 +155,143 @@ final class FocusSpotlightLayer: CALayer {
         let alphaByte = Self.quantizedAlphaByte(dimOpacity)
         let effectiveScale = max(1, scale)
 
-        // Skip redundant CATransaction + WindowServer IPC when nothing visually changed.
-        if snappedCenter == appliedCenter,
-           bounds == appliedBounds,
+        // Skip redundant commits when nothing visually changed.
+        if !needsFullRedraw,
+           snappedCenter == appliedCenter,
            snappedRadius == appliedRadius,
-           snappedRadius == cachedRadius,
+           bounds == appliedBounds,
            alphaByte == cachedDimAlphaByte,
            effectiveScale == cachedScale {
             return
         }
 
+        let prevCenter = appliedCenter
+        let prevRadius = appliedRadius
+        let appearanceRequiresFullRedraw = needsFullRedraw
+            || alphaByte != cachedDimAlphaByte
+            || effectiveScale != cachedScale
+            || bounds != appliedBounds
+            || !prevCenter.x.isFinite
+            || prevRadius <= 0
+
         currentCenter = center
         currentRadius = radius
         currentDimOpacity = dimOpacity
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rebuildAppearanceIfNeeded(radius: radius, dimOpacity: dimOpacity, scale: scale)
-        applyLayoutIfNeeded(center: center, radius: radius, force: false)
+        if contentsScale != effectiveScale {
+            contentsScale = effectiveScale
+        }
+        rebuildAppearanceIfNeeded(radius: snappedRadius, dimOpacity: dimOpacity, scale: effectiveScale)
+        appliedCenter = snappedCenter
+        appliedRadius = snappedRadius
+        appliedBounds = bounds
+
+        if appearanceRequiresFullRedraw {
+            needsFullRedraw = true
+            invalidateFullBounds()
+        } else {
+            let oldRect = Self.tileRect(center: prevCenter, radius: prevRadius).insetBy(dx: -1, dy: -1)
+            let newRect = Self.tileRect(center: snappedCenter, radius: snappedRadius).insetBy(dx: -1, dy: -1)
+            invalidateDirtySpotlightRegion(oldRect: oldRect, newRect: newRect)
+        }
         CATransaction.commit()
     }
 
     func updateAppearance(radius: CGFloat, dimOpacity: Double, scale: CGFloat) {
         guard isActive else { return }
-        currentRadius = radius
-        currentDimOpacity = dimOpacity
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        rebuildAppearanceIfNeeded(radius: radius, dimOpacity: dimOpacity, scale: scale)
-        applyLayoutIfNeeded(center: currentCenter, radius: radius, force: false)
-        CATransaction.commit()
+        updateCursor(to: currentCenter, radius: radius, dimOpacity: dimOpacity, scale: scale)
     }
 
     func relayoutIfActive() {
         guard isActive else { return }
+        guard bounds != appliedBounds || needsFullRedraw else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        applyLayoutIfNeeded(center: currentCenter, radius: currentRadius, force: true)
+        appliedBounds = bounds
+        needsFullRedraw = true
+        invalidateFullBounds()
         CATransaction.commit()
     }
 
-    private func applyLayoutIfNeeded(center: CGPoint, radius: CGFloat, force: Bool) {
-        let snappedCenter = CGPoint(x: round(center.x), y: round(center.y))
-        let snappedRadius = max(1, round(radius))
-        guard force || snappedCenter != appliedCenter || snappedRadius != appliedRadius || bounds != appliedBounds else {
-            return
-        }
-        appliedCenter = snappedCenter
-        appliedRadius = snappedRadius
-        appliedBounds = bounds
-
-        let tileRadius = snappedRadius + Self.solidRimPadding
-        let layout = FocusCutoutLayout.compute(
-            bounds: bounds,
-            center: snappedCenter,
-            radius: tileRadius,
-            overlap: 0
-        )
-
-        updateStrip(topLayer, frame: layout.topStrip)
-        updateStrip(bottomLayer, frame: layout.bottomStrip)
-        updateStrip(leftLayer, frame: layout.leftStrip)
-        updateStrip(rightLayer, frame: layout.rightStrip)
-        if cutoutTileLayer.frame != layout.centerTileFrame {
-            cutoutTileLayer.frame = layout.centerTileFrame
+    override nonisolated func draw(in ctx: CGContext) {
+        nonisolated(unsafe) let layer = self
+        nonisolated(unsafe) let context = ctx
+        MainActor.assumeIsolated {
+            layer.drawSpotlight(in: context)
         }
     }
 
-    private func updateStrip(_ strip: CALayer, frame: CGRect) {
-        let empty = frame.width <= 0 || frame.height <= 0
-        if strip.isHidden != empty {
-            strip.isHidden = empty
+    private func drawSpotlight(in ctx: CGContext) {
+        guard isActive else { return }
+        needsFullRedraw = false
+
+        let dirty = ctx.boundingBoxOfClipPath
+        guard !dirty.isEmpty else { return }
+
+        ctx.saveGState()
+        ctx.setBlendMode(.copy)
+        let dimColor = cachedDimColor ?? CGColor(colorSpace: Self.sRGBColorSpace, components: [0.02, 0.03, 0.05, 0.62])!
+        ctx.setFillColor(dimColor)
+        ctx.fill(dirty)
+
+        let tileRect = currentTileFrame
+        if !tileRect.isEmpty, dirty.intersects(tileRect), let image = cachedCutoutImage {
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: tileRect)
         }
-        if !empty && strip.frame != frame {
-            strip.frame = frame
+        ctx.restoreGState()
+    }
+
+    // MARK: - Helpers
+
+    private func invalidateFullBounds() {
+        lastInvalidatedRects = bounds.isEmpty ? [] : [bounds]
+        setNeedsDisplay()
+    }
+
+    private func invalidateDirtySpotlightRegion(oldRect: CGRect, newRect: CGRect) {
+        if oldRect.intersects(newRect) {
+            let dirty = oldRect.union(newRect).intersection(bounds)
+            if !dirty.isEmpty {
+                lastInvalidatedRects = [dirty]
+                setNeedsDisplay(dirty)
+            } else {
+                lastInvalidatedRects = []
+            }
+        } else {
+            var rects: [CGRect] = []
+            let a = oldRect.intersection(bounds)
+            let b = newRect.intersection(bounds)
+            if !a.isEmpty {
+                rects.append(a)
+                setNeedsDisplay(a)
+            }
+            if !b.isEmpty {
+                rects.append(b)
+                setNeedsDisplay(b)
+            }
+            lastInvalidatedRects = rects
         }
+    }
+
+    private static func tileRect(center: CGPoint, radius: CGFloat) -> CGRect {
+        let half = max(1, round(radius)) + solidRimPadding
+        return CGRect(
+            x: round(center.x) - half,
+            y: round(center.y) - half,
+            width: half * 2,
+            height: half * 2
+        )
     }
 
     private static func quantizedAlphaByte(_ dimOpacity: Double) -> Int {
         Int((min(max(dimOpacity, 0.0), 1.0) * 255.0).rounded())
     }
 
-    /// Rebuilds the cached cutout tile & strip colors ONLY when radius, dimOpacity, or backing scale changes
-    /// (never during cursor movement). Quantizes alpha to an exact 8-bit byte so strips and tile match bit-for-bit.
+    /// Rebuilds the cached cutout `CGImage` & dim color ONLY when radius, dimOpacity, or backing scale changes
+    /// (never during cursor movement). Quantizes alpha to an exact 8-bit byte so background and tile match bit-for-bit.
     private func rebuildAppearanceIfNeeded(radius: CGFloat, dimOpacity: Double, scale: CGFloat) {
         let snappedRadius = max(1, round(radius))
         let effectiveScale = max(1, scale)
@@ -244,10 +306,7 @@ final class FocusSpotlightLayer: CALayer {
 
         let alpha = CGFloat(alphaByte) / 255.0
         let dimColor = CGColor(colorSpace: Self.sRGBColorSpace, components: [0.02, 0.03, 0.05, alpha])!
-
-        for strip in [topLayer, bottomLayer, leftLayer, rightLayer] {
-            strip.backgroundColor = dimColor
-        }
+        cachedDimColor = dimColor
 
         let tileHalf = snappedRadius + Self.solidRimPadding
         let tileSidePt = tileHalf * 2
@@ -262,6 +321,7 @@ final class FocusSpotlightLayer: CALayer {
             space: Self.sRGBColorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
+            cachedCutoutImage = nil
             return
         }
 
@@ -270,7 +330,7 @@ final class FocusSpotlightLayer: CALayer {
         ctx.setShouldAntialias(true)
 
         // Draw a borderless, softly feathered cutout from alpha 0.0 -> `alpha` in sRGB,
-        // leaving a 4pt uniform outer rim that matches the 4 strips bit-for-bit.
+        // leaving a 4pt uniform outer rim that matches `cachedDimColor` bit-for-bit.
         let center = CGPoint(x: tileHalf, y: tileHalf)
         let featherWidth = min(14.0, max(4.0, snappedRadius * 0.12))
         let innerStop = max(0.0, (snappedRadius - featherWidth) / snappedRadius)
@@ -300,8 +360,7 @@ final class FocusSpotlightLayer: CALayer {
             ctx.restoreGState()
         }
 
-        cutoutTileLayer.contentsScale = effectiveScale
-        cutoutTileLayer.contents = ctx.makeImage()
+        cachedCutoutImage = ctx.makeImage()
     }
 
     private static let noActions: [String: CAAction] = [

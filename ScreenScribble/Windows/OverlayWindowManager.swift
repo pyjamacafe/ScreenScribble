@@ -27,7 +27,7 @@ final class OverlayWindowManager {
     private var lastGlobalFocusDispatchTime: CFTimeInterval = 0
     private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval)?
     private var pendingGlobalFocusFlush: DispatchWorkItem?
-    private static let focusCoalesceInterval: CFTimeInterval = 1.0 / 120.0
+    private static let focusCoalesceInterval: CFTimeInterval = 1.0 / 60.0
 
     init(state: SessionState) {
         self.state = state

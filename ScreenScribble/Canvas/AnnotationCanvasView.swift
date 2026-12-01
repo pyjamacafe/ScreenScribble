@@ -66,6 +66,10 @@ final class AnnotationCanvasView: NSView {
     private var lastNonStylusGlideTimestamp: TimeInterval?
     private var lastNonStylusGlidePoint: CGPoint?
     private var lastFocusEventTimestamp: TimeInterval = -1
+    private var lastFocusRenderTime: CFTimeInterval = 0
+    private var pendingFocusPoint: CGPoint?
+    private var pendingFocusFlushWork: DispatchWorkItem?
+    private static let focusMinUpdateInterval: CFTimeInterval = 1.0 / 60.0
 
     private var isDisplayPencilOnly: Bool {
         state.isPencilOnly(for: displayPersistentID)
@@ -223,6 +227,7 @@ final class AnnotationCanvasView: NSView {
                 scale: scale
             )
         } else {
+            cancelPendingFocusFlush()
             if !focusSpotlightLayer.isHidden {
                 DiagnosticLogger.shared.log(
                     "focus",
@@ -251,6 +256,7 @@ final class AnnotationCanvasView: NSView {
         lastStylusEventTimestamp = nil
         lastStylusPoint = nil
         lastFocusEventTimestamp = -1
+        cancelPendingFocusFlush()
         resetNonStylusGlideTracker()
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
@@ -638,6 +644,9 @@ final class AnnotationCanvasView: NSView {
             recordNonStylusHoverForStickyUnlock(at: pt, timestamp: timestamp)
         }
         guard state.activeTool == .focus, state.isOverlayVisible else { return }
+        if timestamp > 0 && timestamp == lastFocusEventTimestamp {
+            return
+        }
         guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else { return }
         if timestamp > 0 {
             lastFocusEventTimestamp = timestamp
@@ -1012,9 +1021,18 @@ final class AnnotationCanvasView: NSView {
         fadingSharpies.removeAll(keepingCapacity: true)
     }
 
+    private func cancelPendingFocusFlush() {
+        pendingFocusFlushWork?.cancel()
+        pendingFocusFlushWork = nil
+        pendingFocusPoint = nil
+        lastFocusRenderTime = 0
+    }
+
     private func updateFocus(at localPoint: CGPoint) {
         let scale = window?.backingScaleFactor ?? 2.0
         if focusSpotlightLayer.isHidden {
+            cancelPendingFocusFlush()
+            lastFocusRenderTime = CACurrentMediaTime()
             DiagnosticLogger.shared.log("focus", "updateFocus.show", details: String(format: "local=(%.1f,%.1f) radius=%.0f", localPoint.x, localPoint.y, state.focusRadius))
             focusSpotlightLayer.setActive(
                 true,
@@ -1023,14 +1041,47 @@ final class AnnotationCanvasView: NSView {
                 dimOpacity: state.focusDimOpacity,
                 scale: scale
             )
-        } else {
+            return
+        }
+
+        // Coalesce high-frequency pointer streams to 60Hz (matching Sidecar & OBS) with zero leading lag
+        // and a trailing snap so stopping always lands on the exact final pixel.
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastFocusRenderTime
+        if elapsed >= Self.focusMinUpdateInterval {
+            pendingFocusFlushWork?.cancel()
+            pendingFocusFlushWork = nil
+            pendingFocusPoint = nil
+            lastFocusRenderTime = now
             focusSpotlightLayer.updateCursor(
                 to: localPoint,
                 radius: state.focusRadius,
                 dimOpacity: state.focusDimOpacity,
                 scale: scale
             )
+            return
         }
+
+        pendingFocusPoint = localPoint
+        guard pendingFocusFlushWork == nil else { return }
+        let delay = Self.focusMinUpdateInterval - elapsed
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFocusFlushWork = nil
+            guard self.state.activeTool == .focus, self.state.isOverlayVisible,
+                  let target = self.pendingFocusPoint else { return }
+            self.pendingFocusPoint = nil
+            self.lastFocusRenderTime = CACurrentMediaTime()
+            let currentScale = self.window?.backingScaleFactor ?? 2.0
+            self.focusSpotlightLayer.updateCursor(
+                to: target,
+                radius: self.state.focusRadius,
+                dimOpacity: self.state.focusDimOpacity,
+                scale: currentScale
+            )
+        }
+        pendingFocusFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Eraser selectively removes only Pen and Sharpie strokes (never Board or Focus overlays).
