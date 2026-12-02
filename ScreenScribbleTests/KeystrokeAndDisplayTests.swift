@@ -143,4 +143,144 @@ final class KeystrokeAndDisplayTests: XCTestCase {
         XCTAssertTrue(reloaded.isOverlayVisible)
         XCTAssertFalse(reloaded.showKeystrokes)
     }
+
+    @MainActor
+    func testIgnoredKeystrokeAppsPersistDeduplicateAndFilter() {
+        let suiteName = "com.screenscribble.tests.ignoredApps.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        XCTAssertTrue(state.keystrokeIgnoredApps.isEmpty)
+
+        let onePassword = IgnoredKeystrokeApp(
+            bundleIdentifier: "com.1password.1password",
+            name: "1Password",
+            bundlePath: "/Applications/1Password.app"
+        )
+        let slack = IgnoredKeystrokeApp(
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            name: "Slack",
+            bundlePath: "/Applications/Slack.app"
+        )
+
+        state.addIgnoredKeystrokeApp(slack)
+        state.addIgnoredKeystrokeApp(onePassword)
+        // Duplicate bundle ID is ignored cleanly
+        state.addIgnoredKeystrokeApp(onePassword)
+
+        XCTAssertEqual(state.keystrokeIgnoredApps.map(\.name), ["1Password", "Slack"])
+        XCTAssertEqual(state.ignoredKeystrokeBundleIDs, ["com.1password.1password", "com.tinyspeck.slackmacgap"])
+
+        // Verify filter logic
+        XCTAssertTrue(
+            KeystrokeMonitor.shouldIgnoreKeystroke(
+                frontmostBundleID: "com.1password.1password",
+                ignoredBundleIDs: state.ignoredKeystrokeBundleIDs
+            )
+        )
+        XCTAssertFalse(
+            KeystrokeMonitor.shouldIgnoreKeystroke(
+                frontmostBundleID: "com.apple.Terminal",
+                ignoredBundleIDs: state.ignoredKeystrokeBundleIDs
+            )
+        )
+        XCTAssertFalse(
+            KeystrokeMonitor.shouldIgnoreKeystroke(
+                frontmostBundleID: nil,
+                ignoredBundleIDs: state.ignoredKeystrokeBundleIDs
+            )
+        )
+
+        // Reload from UserDefaults
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.keystrokeIgnoredApps, [onePassword, slack])
+
+        reloaded.removeIgnoredKeystrokeApp(bundleIdentifier: "com.1password.1password")
+        XCTAssertEqual(reloaded.keystrokeIgnoredApps, [slack])
+
+        reloaded.clearIgnoredKeystrokeApps()
+        XCTAssertTrue(reloaded.keystrokeIgnoredApps.isEmpty)
+    }
+
+    @MainActor
+    func testScreenScribbleShortcutsAreIgnoredByKeystrokes() {
+        let suiteName = "com.screenscribble.tests.ignoredShortcuts.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+
+        // Global shortcuts are ALWAYS ignored even when overlay is hidden
+        XCTAssertTrue(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_A),
+                modifiers: [.command, .shift],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts
+            )
+        )
+        XCTAssertTrue(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_V),
+                modifiers: [.command, .shift],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts
+            )
+        )
+        XCTAssertTrue(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_K),
+                modifiers: [.command, .shift],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts
+            )
+        )
+
+        // Single-key tool shortcuts (like 'P' for Pen) are NOT ignored in other apps while overlay is hidden
+        XCTAssertFalse(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_P),
+                modifiers: [],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts
+            )
+        )
+
+        // While overlay is visible, tool & canvas shortcuts ARE ignored
+        XCTAssertTrue(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_P),
+                modifiers: [],
+                isOverlayVisible: true,
+                shortcuts: state.shortcuts
+            )
+        )
+        XCTAssertTrue(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_W),
+                modifiers: [],
+                isOverlayVisible: true,
+                shortcuts: state.shortcuts
+            )
+        )
+        XCTAssertTrue(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_Escape),
+                modifiers: [],
+                isOverlayVisible: true,
+                shortcuts: state.shortcuts
+            )
+        )
+
+        // Unrelated shortcuts in other apps still pass through
+        XCTAssertFalse(
+            KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: UInt16(kVK_ANSI_S),
+                modifiers: [.command],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts
+            )
+        )
+    }
 }

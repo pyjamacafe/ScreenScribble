@@ -11,6 +11,7 @@ final class CanvasPanel: NSPanel {
     static let floatingOverlayLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
 
     var onKeyDown: ((NSEvent) -> Bool)?
+    var onKeyUp: ((NSEvent) -> Bool)?
 
     init(screenFrame: NSRect) {
         super.init(
@@ -50,6 +51,13 @@ final class CanvasPanel: NSPanel {
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if let onKeyUp, onKeyUp(event) {
+            return
+        }
+        super.keyUp(with: event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Native macOS 27 Liquid Glass Settings / Preferences window with horizontal icon+text tabs on top.
 /// Unloaded completely when closed so idle memory and CPU remain minimal.
@@ -607,6 +608,73 @@ private struct ToolsSettingsPane: View {
                         }
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Whiteboard Pen Palette")
+                            Text("Separate customizable colors used on Whiteboard and Blackboard (keys 1–\(state.boardPalette.count)).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Reset") {
+                            state.resetBoardPalette()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, entry in
+                            VStack(spacing: 3) {
+                                ColorPicker(
+                                    "",
+                                    selection: Binding(
+                                        get: { entry.swiftUIColor },
+                                        set: { state.updateBoardPaletteColor(at: index, color: $0) }
+                                    ),
+                                    supportsOpacity: false
+                                )
+                                .labelsHidden()
+                                .frame(width: 28, height: 24)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .strokeBorder(
+                                            state.selectedBoardPaletteIndex == index ? Color.accentColor : Color.clear,
+                                            lineWidth: 2
+                                        )
+                                }
+                                .onTapGesture {
+                                    state.selectedBoardPaletteIndex = index
+                                }
+
+                                if state.boardPalette.count > 1 {
+                                    Button {
+                                        state.removeBoardPaletteColor(at: index)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Remove color")
+                                }
+                            }
+                        }
+
+                        if state.boardPalette.count < 9 {
+                            Button {
+                                state.addBoardPaletteColor()
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Add custom color to Whiteboard palette")
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -735,6 +803,74 @@ private struct KeystrokesSettingsPane: View {
                 }
             }
 
+            Section("Ignored Applications") {
+                if state.keystrokeIgnoredApps.isEmpty {
+                    Text("No ignored applications. Password fields are always excluded automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(state.keystrokeIgnoredApps) { app in
+                        HStack(spacing: 10) {
+                            Image(nsImage: iconForIgnoredApp(app))
+                                .resizable()
+                                .frame(width: 20, height: 20)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.name)
+                                Text(app.bundleIdentifier)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                state.removeIgnoredKeystrokeApp(bundleIdentifier: app.bundleIdentifier)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Stop ignoring \(app.name)")
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button("Add Application…") {
+                        presentAddApplicationPanel()
+                    }
+                    .buttonStyle(.bordered)
+
+                    let runningApps = availableRunningAppsToIgnore()
+                    Menu("Add Running App") {
+                        if runningApps.isEmpty {
+                            Text("All running apps are already ignored")
+                        } else {
+                            ForEach(runningApps) { app in
+                                Button(app.name) {
+                                    state.addIgnoredKeystrokeApp(app)
+                                }
+                            }
+                        }
+                    }
+                    .fixedSize()
+
+                    Spacer()
+
+                    if !state.keystrokeIgnoredApps.isEmpty {
+                        Button("Clear All") {
+                            state.clearIgnoredKeystrokeApps()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Text("Keystrokes typed while any listed app is active will not be displayed on screen.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Live Preview") {
                 HStack {
                     Spacer()
@@ -771,6 +907,66 @@ private struct KeystrokesSettingsPane: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .glassEffect(.regular, in: Capsule())
+    }
+
+    private func iconForIgnoredApp(_ app: IgnoredKeystrokeApp) -> NSImage {
+        if let path = app.bundlePath, FileManager.default.fileExists(atPath: path) {
+            return NSWorkspace.shared.icon(forFile: path)
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return NSWorkspace.shared.icon(for: .applicationBundle)
+    }
+
+    private func availableRunningAppsToIgnore() -> [IgnoredKeystrokeApp] {
+        let ignored = state.ignoredKeystrokeBundleIDs
+        let ownBundleID = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> IgnoredKeystrokeApp? in
+                guard let bundleID = app.bundleIdentifier,
+                      bundleID != ownBundleID,
+                      !ignored.contains(bundleID),
+                      seen.insert(bundleID).inserted else {
+                    return nil
+                }
+                let name = app.localizedName ?? bundleID
+                return IgnoredKeystrokeApp(
+                    bundleIdentifier: bundleID,
+                    name: name,
+                    bundlePath: app.bundleURL?.path
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func presentAddApplicationPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Applications to Ignore"
+        panel.prompt = "Ignore"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            guard let bundle = Bundle(url: url),
+                  let bundleID = bundle.bundleIdentifier else { continue }
+            let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? url.deletingPathExtension().lastPathComponent
+            state.addIgnoredKeystrokeApp(
+                IgnoredKeystrokeApp(
+                    bundleIdentifier: bundleID,
+                    name: displayName,
+                    bundlePath: url.path
+                )
+            )
+        }
     }
 }
 

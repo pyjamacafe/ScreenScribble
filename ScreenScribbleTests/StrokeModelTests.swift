@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import SwiftUI
 import XCTest
 @testable import ScreenScribble
 
@@ -725,5 +726,157 @@ final class StrokeModelTests: XCTestCase {
         // Watchdog commits automatically after 0.05s without waiting 3-5s for palm lift
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertTrue(canvas.hasStrokes, "Watchdog should auto-commit stalled Sharpie stroke when Sidecar drops mouseUp")
+    }
+
+    @MainActor
+    func testScreenAndWhiteboardSurfacesAreIsolatedAndWhiteboardPansInfinitely() {
+        let suiteName = "com.screenscribble.tests.boardpan.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.pen)
+        state.boardMode = .transparent
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // 1. Draw a stroke on Transparent screen overlay
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 100), isStylus: false, timestamp: 1.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertTrue(canvas.hasStrokes)
+
+        // Panning in transparent screen mode is a no-op
+        canvas.panBoard(by: CGPoint(x: 250, y: -150))
+        XCTAssertEqual(canvas.boardPanOffset, .zero)
+
+        // 2. Switch to Whiteboard — starts with its own clean canvas
+        state.boardMode = .whiteboard
+        canvas.syncBoardMode()
+        XCTAssertFalse(canvas.hasStrokes)
+        XCTAssertFalse(canvas.canUndo)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+
+        // 3. Pan the infinite whiteboard far away and draw a stroke in panned world space
+        canvas.panBoard(by: CGPoint(x: -1500, y: 900))
+        XCTAssertEqual(canvas.boardPanOffset, CGPoint(x: -1500, y: 900))
+
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 300), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 420, y: 300), isStylus: false, timestamp: 2.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.2)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+
+        // 4. Erase that stroke at the same view coordinates while panned (verifies world-space hit-test)
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 360, y: 300), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.1)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+
+        // Undo restores the whiteboard stroke without affecting the screen surface
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+
+        // Clearing the whiteboard does NOT clear screen annotations
+        canvas.clearAll(recordUndo: true)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+
+        // Reset pan returns to origin
+        canvas.resetBoardPan()
+        XCTAssertEqual(canvas.boardPanOffset, .zero)
+
+        // 5. Returning to Transparent screen mode restores screen strokes intact
+        state.boardMode = .transparent
+        canvas.syncBoardMode()
+        XCTAssertTrue(canvas.hasStrokes)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+    }
+
+    @MainActor
+    func testWhiteboardSurvivesAutoClearOnHideAndExportsValidVectorPDF() {
+        let suiteName = "com.screenscribble.tests.boardpdf.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.autoClearOnHide = true
+        state.selectTool(.pen)
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Draw on Screen surface
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 180, y: 120), isStylus: false, timestamp: 1.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+        XCTAssertEqual(canvas.screenStrokeCount, 1)
+
+        // Draw on Whiteboard surface (after panning)
+        state.boardMode = .whiteboard
+        canvas.syncBoardMode()
+        canvas.panBoard(by: CGPoint(x: -400, y: 250))
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 260), isStylus: false, timestamp: 2.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.2)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+
+        // Hiding overlay with autoClear=true clears screen strokes ONLY; whiteboard strokes & pan survive
+        canvas.prepareForHide(autoClear: true)
+        XCTAssertEqual(canvas.screenStrokeCount, 0)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+        XCTAssertEqual(canvas.boardPanOffset, CGPoint(x: -400, y: 250))
+
+        // Export whiteboard strokes to vector PDF
+        let pdfData = WhiteboardPDFExporter.exportPDFData(strokes: canvas.boardStrokes, boardMode: .whiteboard)
+        XCTAssertNotNil(pdfData)
+        if let pdfData {
+            let header = String(decoding: pdfData.prefix(5), as: UTF8.self)
+            XCTAssertEqual(header, "%PDF-")
+            XCTAssertGreaterThan(pdfData.count, 400)
+        }
+
+        // Explicit clearBoard clears whiteboard and resets pan
+        canvas.clearBoard(recordUndo: false)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.boardPanOffset, .zero)
+    }
+
+    @MainActor
+    func testCustomizableBoardPenPalettePersistsIndependentlyFromScreenPenColor() {
+        let suiteName = "com.screenscribble.tests.boardpalette.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        let initialCount = state.boardPalette.count
+        XCTAssertEqual(initialCount, BoardPaletteColor.defaultPalette.count)
+
+        // Customize board palette and select number keys independently per mode
+        state.penColor = .red
+        state.boardMode = .whiteboard
+        XCTAssertTrue(state.selectColor(numberKey: 2))
+        XCTAssertEqual(state.selectedBoardPaletteIndex, 1)
+        XCTAssertEqual(state.penColor, .red, "Selecting a whiteboard palette color must not mutate screen penColor")
+
+        state.addBoardPaletteColor(Color(red: 0.2, green: 0.7, blue: 0.8), name: "Teal")
+        XCTAssertEqual(state.boardPalette.count, initialCount + 1)
+        XCTAssertEqual(state.activeBoardPenColor.name, "Teal")
+
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.boardPalette.count, initialCount + 1)
+        XCTAssertEqual(reloaded.activeBoardPenColor.name, "Teal")
+
+        reloaded.removeBoardPaletteColor(at: reloaded.boardPalette.count - 1)
+        XCTAssertEqual(reloaded.boardPalette.count, initialCount)
+
+        reloaded.resetBoardPalette()
+        XCTAssertEqual(reloaded.selectedBoardPaletteIndex, 0)
     }
 }

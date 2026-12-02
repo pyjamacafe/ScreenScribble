@@ -74,6 +74,8 @@ final class OverlayWindowManager {
         state.onShowOverlay = { [weak self] in self?.showOverlay() }
         state.onHideOverlay = { [weak self] in self?.hideOverlay(suppressAutoClear: false) }
         state.onClearCanvas = { [weak self] in self?.clearAllCanvases() }
+        state.onClearWhiteboard = { [weak self] in self?.clearWhiteboard(recordUndo: false) }
+        state.onSaveWhiteboardPDF = { [weak self] in _ = self?.saveWhiteboardAsPDF() }
         state.onUndo = { [weak self] in self?.undoActiveCanvas() }
         state.onRedo = { [weak self] in self?.redoActiveCanvas() }
         state.onToolbarVisibilityChanged = { [weak self] in self?.syncToolbarVisibility() }
@@ -373,6 +375,9 @@ final class OverlayWindowManager {
                 panel.onKeyDown = { [weak self] event in
                     self?.handleCanvasKeyEvent(event, on: id) ?? false
                 }
+                panel.onKeyUp = { [weak self] event in
+                    self?.handleCanvasKeyUpEvent(event, on: id) ?? false
+                }
                 canvasPanels[id] = (panel, canvasView)
             }
         }
@@ -397,6 +402,16 @@ final class OverlayWindowManager {
 
     private func syncKeystrokes(promptIfNeeded: Bool) {
         keystrokeStore.applyLimit(maxCount: state.keystrokeMaxCount)
+        keystrokeMonitor.ignoredBundleIdentifiers = state.ignoredKeystrokeBundleIDs
+        keystrokeMonitor.shouldIgnoreEvent = { [weak self] event in
+            guard let self else { return false }
+            return KeystrokeMonitor.isScreenScribbleShortcut(
+                keyCode: event.keyCode,
+                modifiers: event.modifierFlags,
+                isOverlayVisible: self.state.isOverlayVisible,
+                shortcuts: self.state.shortcuts
+            )
+        }
 
         if state.showKeystrokes {
             if !keystrokeMonitor.isRunning {
@@ -826,6 +841,43 @@ final class OverlayWindowManager {
         refreshHistoryState()
     }
 
+    var hasBoardStrokes: Bool {
+        canvasPanels.values.contains { $0.view.hasBoardStrokes }
+    }
+
+    func collectBoardStrokes() -> [CommittedStroke] {
+        if let active = activeCanvasView(), active.hasBoardStrokes {
+            return active.boardStrokes
+        }
+        return canvasPanels.values.flatMap { $0.view.boardStrokes }
+    }
+
+    func clearWhiteboard(recordUndo: Bool = false) {
+        for entry in canvasPanels.values {
+            entry.view.clearBoard(recordUndo: recordUndo)
+        }
+        refreshHistoryState()
+    }
+
+    @discardableResult
+    func saveWhiteboardAsPDF() -> Bool {
+        let strokes = collectBoardStrokes()
+        guard !strokes.isEmpty else { return false }
+
+        let wasOverlayVisible = state.isOverlayVisible
+        if wasOverlayVisible {
+            hideOverlay(suppressAutoClear: true)
+        }
+
+        let exportMode: BoardMode = (state.boardMode == .transparent) ? state.preferredBoardStyle : state.boardMode
+        let saved = WhiteboardPDFExporter.presentSavePanel(strokes: strokes, boardMode: exportMode)
+
+        if wasOverlayVisible {
+            showOverlay()
+        }
+        return saved
+    }
+
     private func undoActiveCanvas() {
         if let target = activeCanvasView(), target.canUndo {
             target.undo()
@@ -856,6 +908,7 @@ final class OverlayWindowManager {
 
     private func refreshHistoryState() {
         state.hasStrokes = canvasPanels.values.contains { $0.view.hasStrokes }
+        state.hasBoardStrokes = canvasPanels.values.contains { $0.view.hasBoardStrokes }
         state.canUndo = canvasPanels.values.contains { $0.view.canUndo }
         state.canRedo = canvasPanels.values.contains { $0.view.canRedo }
     }
@@ -925,6 +978,13 @@ final class OverlayWindowManager {
             return false
         }
 
+        if event.keyCode == UInt16(kVK_Space), flags.isEmpty, state.boardMode != .transparent {
+            for entry in canvasPanels.values {
+                entry.view.setSpacePanHeld(true)
+            }
+            return true
+        }
+
         if event.keyCode == UInt16(kVK_Escape) {
             DiagnosticLogger.shared.log("overlay", "keyShortcut", details: "action=escapeHide display=\(displayID)")
             hideOverlay(suppressAutoClear: false)
@@ -955,6 +1015,14 @@ final class OverlayWindowManager {
         }
 
         switch key {
+        case "0":
+            if state.boardMode != .transparent {
+                for entry in canvasPanels.values {
+                    entry.view.resetBoardPan()
+                }
+                return true
+            }
+            return false
         case "+", "=":
             state.increasePenWidth()
             return true
@@ -976,6 +1044,16 @@ final class OverlayWindowManager {
         default:
             return false
         }
+    }
+
+    private func handleCanvasKeyUpEvent(_ event: NSEvent, on displayID: CGDirectDisplayID) -> Bool {
+        if event.keyCode == UInt16(kVK_Space) {
+            for entry in canvasPanels.values {
+                entry.view.setSpacePanHeld(false)
+            }
+            return true
+        }
+        return false
     }
 
     // MARK: - Screen Utilities

@@ -5,13 +5,13 @@ import CoreGraphics
 /// and Sharpie (glowing dot matching the stroke diameter). Zero runtime allocation after first use.
 @MainActor
 enum ToolCursorFactory {
-    private static var penCache: [PenColor: NSCursor] = [:]
+    private static var penCache: [String: NSCursor] = [:]
     private static var sharpieCache: [String: NSCursor] = [:]
 
     static func cursor(for state: SessionState) -> NSCursor {
         switch state.activeTool {
         case .pen:
-            return penCursor(color: state.penColor, width: state.penWidth)
+            return penCursor(nsColor: state.activePenNSColor)
         case .sharpie:
             return sharpieCursor(color: state.sharpieColor)
         case .eraser:
@@ -22,7 +22,13 @@ enum ToolCursorFactory {
     }
 
     static func penCursor(color: PenColor, width: PenWidth) -> NSCursor {
-        if let cached = penCache[color] {
+        penCursor(nsColor: color.nsColor)
+    }
+
+    static func penCursor(nsColor: NSColor) -> NSCursor {
+        let srgb = nsColor.usingColorSpace(.sRGB) ?? nsColor
+        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent)
+        if let cached = penCache[key] {
             return cached
         }
 
@@ -30,19 +36,19 @@ enum ToolCursorFactory {
         let arrowImage = arrow.image
         let hotSpot = arrow.hotSpot
 
-        guard let recolored = recolorNativeArrowImage(arrowImage, fillColor: color) else {
-            penCache[color] = arrow
+        guard let recolored = recolorNativeArrowImage(arrowImage, fillNS: srgb) else {
+            penCache[key] = arrow
             return arrow
         }
 
         let cursor = NSCursor(image: recolored, hotSpot: hotSpot)
-        penCache[color] = cursor
+        penCache[key] = cursor
         return cursor
     }
 
-    /// Recolors the dark interior fill of the system's native `NSCursor.arrow.image` to `fillColor`
+    /// Recolors the dark interior fill of the system's native `NSCursor.arrow.image` to `fillNS`
     /// while preserving its exact native size, silhouette, hotspot, Retina anti-aliasing, and drop shadow.
-    private static func recolorNativeArrowImage(_ source: NSImage, fillColor: PenColor) -> NSImage? {
+    private static func recolorNativeArrowImage(_ source: NSImage, fillNS: NSColor) -> NSImage? {
         let size = source.size
         guard size.width > 0, size.height > 0 else { return nil }
 
@@ -77,7 +83,6 @@ enum ToolCursorFactory {
         )
         NSGraphicsContext.restoreGraphicsState()
 
-        let fillNS = fillColor.nsColor.usingColorSpace(.sRGB) ?? fillColor.nsColor
         let fr = Double(fillNS.redComponent)
         let fg = Double(fillNS.greenComponent)
         let fb = Double(fillNS.blueComponent)

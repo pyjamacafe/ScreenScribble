@@ -129,6 +129,61 @@ enum PenColor: String, CaseIterable, Identifiable, Sendable {
     var cgColor: CGColor { nsColor.cgColor }
 }
 
+struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var id: UUID
+    var name: String
+    var red: Double
+    var green: Double
+    var blue: Double
+    var alpha: Double
+
+    init(id: UUID = UUID(), name: String, red: Double, green: Double, blue: Double, alpha: Double = 1.0) {
+        self.id = id
+        self.name = name
+        self.red = min(max(red, 0), 1)
+        self.green = min(max(green, 0), 1)
+        self.blue = min(max(blue, 0), 1)
+        self.alpha = min(max(alpha, 0), 1)
+    }
+
+    var nsColor: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    var cgColor: CGColor {
+        nsColor.cgColor
+    }
+
+    var swiftUIColor: Color {
+        Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
+    }
+
+    var cacheKey: String {
+        String(format: "%.3f_%.3f_%.3f_%.3f", red, green, blue, alpha)
+    }
+
+    static let defaultPalette: [BoardPaletteColor] = [
+        BoardPaletteColor(name: "Ink Black", red: 0.11, green: 0.13, blue: 0.16),
+        BoardPaletteColor(name: "Crimson", red: 0.90, green: 0.22, blue: 0.27),
+        BoardPaletteColor(name: "Cobalt", red: 0.11, green: 0.44, blue: 0.91),
+        BoardPaletteColor(name: "Emerald", red: 0.12, green: 0.62, blue: 0.35),
+        BoardPaletteColor(name: "Amber", red: 0.91, green: 0.57, blue: 0.05),
+        BoardPaletteColor(name: "Violet", red: 0.48, green: 0.25, blue: 0.89)
+    ]
+
+    static func fromSwiftUIColor(_ color: Color, id: UUID = UUID(), name: String = "Custom") -> BoardPaletteColor {
+        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.black
+        return BoardPaletteColor(
+            id: id,
+            name: name,
+            red: Double(ns.redComponent),
+            green: Double(ns.greenComponent),
+            blue: Double(ns.blueComponent),
+            alpha: Double(ns.alphaComponent)
+        )
+    }
+}
+
 enum PenWidth: String, CaseIterable, Identifiable, Sendable {
     case thin
     case medium
@@ -509,6 +564,13 @@ struct SavedSubControlState: Codable, Equatable, Sendable {
     var virtualDisplay: Bool = false
 }
 
+struct IgnoredKeystrokeApp: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var id: String { bundleIdentifier }
+    let bundleIdentifier: String
+    let name: String
+    let bundlePath: String?
+}
+
 // MARK: - SessionState
 
 @MainActor
@@ -518,6 +580,8 @@ final class SessionState {
 
     private enum DefaultsKey {
         static let penColor = "penColor"
+        static let boardPalette = "boardPalette"
+        static let selectedBoardPaletteIndex = "selectedBoardPaletteIndex"
         static let penWidth = "penWidth"
         static let sharpieColor = "sharpieColor"
         static let sharpiePersistent = "sharpiePersistent"
@@ -536,6 +600,7 @@ final class SessionState {
         static let keystrokeMaxCount = "keystrokeMaxCount"
         static let keystrokeDuration = "keystrokeDuration"
         static let keystrokePosition = "keystrokePosition"
+        static let keystrokeIgnoredApps = "keystrokeIgnoredApps"
         static let showCameraOverlay = "showCameraOverlay"
         static let enabledCameraIDs = "enabledCameraIDs"
         static let selectedCameraID = "selectedCameraID"
@@ -565,6 +630,7 @@ final class SessionState {
     var canUndo: Bool = false
     var canRedo: Bool = false
     var hasStrokes: Bool = false
+    var hasBoardStrokes: Bool = false
 
     /// Menu bar icon reflects the active tool while overlay is active, and reverts to `scribble` when hidden.
     var menuBarSymbolName: String {
@@ -577,6 +643,49 @@ final class SessionState {
             defaults.set(penColor.rawValue, forKey: DefaultsKey.penColor)
             onVisualConfigChanged?()
         }
+    }
+
+    /// Separate customizable pen color palette used on Whiteboard / Blackboard surfaces.
+    var boardPalette: [BoardPaletteColor] {
+        didSet {
+            if boardPalette.isEmpty {
+                boardPalette = BoardPaletteColor.defaultPalette
+                return
+            }
+            if selectedBoardPaletteIndex >= boardPalette.count {
+                selectedBoardPaletteIndex = max(0, boardPalette.count - 1)
+            }
+            if let data = try? JSONEncoder().encode(boardPalette) {
+                defaults.set(data, forKey: DefaultsKey.boardPalette)
+            }
+            onVisualConfigChanged?()
+        }
+    }
+
+    var selectedBoardPaletteIndex: Int {
+        didSet {
+            let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, boardPalette.count - 1))
+            if clamped != selectedBoardPaletteIndex { selectedBoardPaletteIndex = clamped; return }
+            defaults.set(selectedBoardPaletteIndex, forKey: DefaultsKey.selectedBoardPaletteIndex)
+            onVisualConfigChanged?()
+        }
+    }
+
+    var activeBoardPenColor: BoardPaletteColor {
+        let idx = min(max(selectedBoardPaletteIndex, 0), max(0, boardPalette.count - 1))
+        return boardPalette.indices.contains(idx) ? boardPalette[idx] : BoardPaletteColor.defaultPalette[0]
+    }
+
+    var activePenNSColor: NSColor {
+        boardMode == .transparent ? penColor.nsColor : activeBoardPenColor.nsColor
+    }
+
+    var activePenCGColor: CGColor {
+        activePenNSColor.cgColor
+    }
+
+    var activePenSwiftUIColor: Color {
+        boardMode == .transparent ? penColor.swiftUIColor : activeBoardPenColor.swiftUIColor
     }
 
     var penWidth: PenWidth {
@@ -717,6 +826,20 @@ final class SessionState {
         }
     }
 
+    /// Applications whose keystrokes are never displayed by the Keystroke HUD.
+    var keystrokeIgnoredApps: [IgnoredKeystrokeApp] {
+        didSet {
+            if let data = try? JSONEncoder().encode(keystrokeIgnoredApps) {
+                defaults.set(data, forKey: DefaultsKey.keystrokeIgnoredApps)
+            }
+            onKeystrokesConfigChanged?()
+        }
+    }
+
+    var ignoredKeystrokeBundleIDs: Set<String> {
+        Set(keystrokeIgnoredApps.map(\.bundleIdentifier))
+    }
+
     // MARK: - Camera Overlay Preferences
 
     /// Master toggle for floating camera overlays (draws above annotations).
@@ -826,6 +949,8 @@ final class SessionState {
     @ObservationIgnored var onShowOverlay: (() -> Void)?
     @ObservationIgnored var onHideOverlay: (() -> Void)?
     @ObservationIgnored var onClearCanvas: (() -> Void)?
+    @ObservationIgnored var onClearWhiteboard: (() -> Void)?
+    @ObservationIgnored var onSaveWhiteboardPDF: (() -> Void)?
     @ObservationIgnored var onUndo: (() -> Void)?
     @ObservationIgnored var onRedo: (() -> Void)?
     @ObservationIgnored var onToolbarVisibilityChanged: (() -> Void)?
@@ -846,6 +971,17 @@ final class SessionState {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.penColor = defaults.string(forKey: DefaultsKey.penColor).flatMap(PenColor.init(rawValue:)) ?? .red
+        let loadedPalette: [BoardPaletteColor]
+        if let paletteData = defaults.data(forKey: DefaultsKey.boardPalette),
+           let decodedPalette = try? JSONDecoder().decode([BoardPaletteColor].self, from: paletteData),
+           !decodedPalette.isEmpty {
+            loadedPalette = decodedPalette
+        } else {
+            loadedPalette = BoardPaletteColor.defaultPalette
+        }
+        self.boardPalette = loadedPalette
+        let savedPaletteIdx = defaults.integer(forKey: DefaultsKey.selectedBoardPaletteIndex)
+        self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, loadedPalette.count - 1))
         self.penWidth = defaults.string(forKey: DefaultsKey.penWidth).flatMap(PenWidth.init(rawValue:)) ?? .medium
         self.sharpieColor = defaults.string(forKey: DefaultsKey.sharpieColor).flatMap(SharpieColor.init(rawValue:)) ?? .red
 
@@ -883,6 +1019,12 @@ final class SessionState {
         let savedDuration = defaults.double(forKey: DefaultsKey.keystrokeDuration)
         self.keystrokeDuration = savedDuration > 0 ? min(max(savedDuration, 0.5), 5.0) : 1.8
         self.keystrokePosition = defaults.string(forKey: DefaultsKey.keystrokePosition).flatMap(KeystrokePosition.init(rawValue:)) ?? .bottomCenter
+        if let ignoredData = defaults.data(forKey: DefaultsKey.keystrokeIgnoredApps),
+           let decodedIgnored = try? JSONDecoder().decode([IgnoredKeystrokeApp].self, from: ignoredData) {
+            self.keystrokeIgnoredApps = decodedIgnored
+        } else {
+            self.keystrokeIgnoredApps = []
+        }
 
         self.showCameraOverlay = defaults.bool(forKey: DefaultsKey.showCameraOverlay)
         let legacySelectedID = defaults.string(forKey: DefaultsKey.selectedCameraID) ?? ""
@@ -1043,6 +1185,41 @@ final class SessionState {
         onClearCanvas?()
     }
 
+    func clearWhiteboard() {
+        onClearWhiteboard?()
+    }
+
+    func saveWhiteboardAsPDF() {
+        onSaveWhiteboardPDF?()
+    }
+
+    func updateBoardPaletteColor(at index: Int, color: Color) {
+        guard boardPalette.indices.contains(index) else { return }
+        let existing = boardPalette[index]
+        boardPalette[index] = BoardPaletteColor.fromSwiftUIColor(color, id: existing.id, name: existing.name)
+    }
+
+    func addBoardPaletteColor(_ color: Color = Color(red: 0.08, green: 0.65, blue: 0.72), name: String? = nil) {
+        guard boardPalette.count < 9 else { return }
+        let label = name ?? "Color \(boardPalette.count + 1)"
+        let entry = BoardPaletteColor.fromSwiftUIColor(color, name: label)
+        boardPalette.append(entry)
+        selectedBoardPaletteIndex = boardPalette.count - 1
+    }
+
+    func removeBoardPaletteColor(at index: Int) {
+        guard boardPalette.count > 1, boardPalette.indices.contains(index) else { return }
+        boardPalette.remove(at: index)
+        if selectedBoardPaletteIndex >= boardPalette.count {
+            selectedBoardPaletteIndex = boardPalette.count - 1
+        }
+    }
+
+    func resetBoardPalette() {
+        boardPalette = BoardPaletteColor.defaultPalette
+        selectedBoardPaletteIndex = 0
+    }
+
     func undo() {
         onUndo?()
     }
@@ -1065,6 +1242,12 @@ final class SessionState {
             let sharpieColors = SharpieColor.allCases
             guard index < sharpieColors.count else { return false }
             sharpieColor = sharpieColors[index]
+            return true
+        }
+
+        if boardMode != .transparent {
+            guard index < boardPalette.count else { return false }
+            selectedBoardPaletteIndex = index
             return true
         }
 
@@ -1126,6 +1309,27 @@ final class SessionState {
 
     func toggleKeystrokes() {
         showKeystrokes.toggle()
+    }
+
+    func addIgnoredKeystrokeApp(_ app: IgnoredKeystrokeApp) {
+        let trimmedID = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return }
+        guard !keystrokeIgnoredApps.contains(where: { $0.bundleIdentifier == trimmedID }) else { return }
+        let normalized = IgnoredKeystrokeApp(
+            bundleIdentifier: trimmedID,
+            name: app.name.isEmpty ? trimmedID : app.name,
+            bundlePath: app.bundlePath
+        )
+        keystrokeIgnoredApps = (keystrokeIgnoredApps + [normalized])
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func removeIgnoredKeystrokeApp(bundleIdentifier: String) {
+        keystrokeIgnoredApps.removeAll { $0.bundleIdentifier == bundleIdentifier }
+    }
+
+    func clearIgnoredKeystrokeApps() {
+        keystrokeIgnoredApps.removeAll()
     }
 
     // MARK: - Camera Overlay Helpers

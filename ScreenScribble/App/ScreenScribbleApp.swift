@@ -32,13 +32,16 @@ final class AppController {
     }
 
     /// Master power switch for ScreenScribble.
-    /// - Disabling snapshots the active state of Annotations, Keystrokes, Camera Overlay, and Virtual Display,
-    ///   then deactivates them all and suspends global hotkeys.
+    /// - Disabling offers to save the whiteboard as a PDF if it has drawings, snapshots the active state
+    ///   of Annotations, Keystrokes, Camera Overlay, and Virtual Display, then deactivates them all and suspends hotkeys.
     /// - Re-enabling restores each tool to its exact last saved state and re-arms global hotkeys.
     func setAppEnabled(_ enabled: Bool) {
         guard enabled != state.isAppEnabled else { return }
 
         if !enabled {
+            guard confirmWhiteboardSaveBeforeEnding(reason: "disabling ScreenScribble") else {
+                return
+            }
             state.savedSubControlState = SavedSubControlState(
                 annotations: state.isOverlayVisible,
                 keystrokes: state.showKeystrokes,
@@ -47,6 +50,7 @@ final class AppController {
             )
             state.isAppEnabled = false
             windowManager.hideOverlay(suppressAutoClear: true)
+            windowManager.clearWhiteboard(recordUndo: false)
             state.showKeystrokes = false
             state.showCameraOverlay = false
             if virtualDisplayManager.isActive {
@@ -70,6 +74,53 @@ final class AppController {
             if saved.annotations && !state.isOverlayVisible {
                 windowManager.showOverlay()
             }
+        }
+    }
+
+    /// Offers to save the whiteboard as a PDF if drawings exist before terminating ScreenScribble.
+    func quitApplication() {
+        guard confirmWhiteboardSaveBeforeEnding(reason: "quitting ScreenScribble") else {
+            return
+        }
+        virtualDisplayManager.disable()
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func confirmWhiteboardSaveBeforeEnding(reason: String) -> Bool {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+            return true
+        }
+        guard windowManager.hasBoardStrokes else {
+            return true
+        }
+
+        windowManager.hideOverlay(suppressAutoClear: true)
+
+        let previousPolicy = NSApplication.shared.activationPolicy()
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.activate()
+        defer {
+            if previousPolicy == .accessory {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Save Whiteboard as PDF?"
+        alert.informativeText = "Your whiteboard has unsaved drawings. Would you like to save them as a PDF before \(reason)?"
+        alert.addButton(withTitle: "Save as PDF…")
+        alert.addButton(withTitle: "Don't Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            return windowManager.saveWhiteboardAsPDF()
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
         }
     }
 
@@ -369,20 +420,39 @@ struct ScreenScribbleApp: App {
             }
         }
 
-        Menu("Pen Color: \(state.penColor.title)") {
-            ForEach(Array(PenColor.allCases.enumerated()), id: \.element.id) { index, color in
-                Button {
-                    state.penColor = color
-                } label: {
-                    HStack {
-                        Text(color.title)
-                        if state.penColor == color {
-                            Spacer()
-                            Image(systemName: "checkmark")
+        Menu(state.boardMode == .transparent
+             ? "Pen Color: \(state.penColor.title)"
+             : "Board Pen Color: \(state.activeBoardPenColor.name)") {
+            if state.boardMode == .transparent {
+                ForEach(Array(PenColor.allCases.enumerated()), id: \.element.id) { index, color in
+                    Button {
+                        state.penColor = color
+                    } label: {
+                        HStack {
+                            Text(color.title)
+                            if state.penColor == color {
+                                Spacer()
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [])
                 }
-                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [])
+            } else {
+                ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
+                    Button {
+                        state.selectedBoardPaletteIndex = index
+                    } label: {
+                        HStack {
+                            Text(color.name)
+                            if state.selectedBoardPaletteIndex == index {
+                                Spacer()
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [])
+                }
             }
         }
 
@@ -442,6 +512,18 @@ struct ScreenScribbleApp: App {
                     }
                 }
             }
+
+            Divider()
+
+            Button("Save Whiteboard as PDF…") {
+                state.saveWhiteboardAsPDF()
+            }
+            .disabled(!state.hasBoardStrokes)
+
+            Button("Clear Whiteboard") {
+                state.clearWhiteboard()
+            }
+            .disabled(!state.hasBoardStrokes)
         }
 
         Toggle("Show Floating Toolbar", isOn: Binding(
@@ -528,8 +610,7 @@ struct ScreenScribbleApp: App {
         }
 
         Button("Quit ScreenScribble") {
-            controller.virtualDisplayManager.disable()
-            NSApplication.shared.terminate(nil)
+            controller.quitApplication()
         }
         .menuKeyboardShortcut(state.shortcut(for: .quit))
     }

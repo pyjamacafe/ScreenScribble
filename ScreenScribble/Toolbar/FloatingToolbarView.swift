@@ -234,33 +234,65 @@ struct FloatingToolbarView: View {
     private var penOptionsDrawer: some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
-                ForEach(PenColor.allCases) { color in
-                    let hoverKey = "pen-color-\(color.id)"
-                    let isHovered = hoveredID == hoverKey
-                    Button {
-                        state.penColor = color
-                    } label: {
-                        Circle()
-                            .fill(color.swiftUIColor)
-                            .frame(width: 18, height: 18)
-                            .overlay {
-                                Circle()
-                                    .strokeBorder(
-                                        state.penColor == color ? Color.primary : Color.primary.opacity(0.22),
-                                        lineWidth: state.penColor == color ? 2.2 : 0.75
-                                    )
-                            }
-                            .frame(width: 24, height: 24)
-                            .background {
-                                if isHovered {
-                                    Circle().fill(Color.primary.opacity(0.10))
+                if state.boardMode == .transparent {
+                    ForEach(PenColor.allCases) { color in
+                        let hoverKey = "pen-color-\(color.id)"
+                        let isHovered = hoveredID == hoverKey
+                        Button {
+                            state.penColor = color
+                        } label: {
+                            Circle()
+                                .fill(color.swiftUIColor)
+                                .frame(width: 18, height: 18)
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(
+                                            state.penColor == color ? Color.primary : Color.primary.opacity(0.22),
+                                            lineWidth: state.penColor == color ? 2.2 : 0.75
+                                        )
                                 }
-                            }
-                            .contentShape(Circle())
+                                .frame(width: 24, height: 24)
+                                .background {
+                                    if isHovered {
+                                        Circle().fill(Color.primary.opacity(0.10))
+                                    }
+                                }
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                        .onHover { updateHover(hoverKey, isHovering: $0) }
+                        .help(color.title)
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(hoverKey, isHovering: $0) }
-                    .help(color.title)
+                } else {
+                    ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
+                        let hoverKey = "board-pen-color-\(color.id.uuidString)"
+                        let isHovered = hoveredID == hoverKey
+                        let isSelected = (state.selectedBoardPaletteIndex == index)
+                        Button {
+                            state.selectedBoardPaletteIndex = index
+                        } label: {
+                            Circle()
+                                .fill(color.swiftUIColor)
+                                .frame(width: 18, height: 18)
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(
+                                            isSelected ? Color.primary : Color.primary.opacity(0.22),
+                                            lineWidth: isSelected ? 2.2 : 0.75
+                                        )
+                                }
+                                .frame(width: 24, height: 24)
+                                .background {
+                                    if isHovered {
+                                        Circle().fill(Color.primary.opacity(0.10))
+                                    }
+                                }
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                        .onHover { updateHover(hoverKey, isHovering: $0) }
+                        .help(color.name)
+                    }
                 }
             }
 
@@ -274,7 +306,7 @@ struct FloatingToolbarView: View {
                         state.penWidth = width
                     } label: {
                         Circle()
-                            .fill(state.penWidth == width ? state.penColor.swiftUIColor : .primary.opacity(0.65))
+                            .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
                             .frame(width: width.points + 3, height: width.points + 3)
                             .frame(width: 24, height: 24)
                             .background {
@@ -392,6 +424,52 @@ struct FloatingToolbarView: View {
                 .buttonStyle(ToolbarPressButtonStyle())
                 .onHover { updateHover(hoverKey, isHovering: $0) }
             }
+
+            if state.hasBoardStrokes {
+                Divider().frame(height: 18)
+
+                let saveKey = "board-save-pdf"
+                Button {
+                    activeDrawer = .none
+                    state.saveWhiteboardAsPDF()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Save PDF")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background {
+                        if hoveredID == saveKey {
+                            Capsule().fill(Color.primary.opacity(0.12))
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(ToolbarPressButtonStyle())
+                .onHover { updateHover(saveKey, isHovering: $0) }
+                .help("Save Whiteboard as PDF…")
+
+                let clearKey = "board-clear"
+                Button {
+                    state.clearWhiteboard()
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 26, height: 24)
+                        .background {
+                            if hoveredID == clearKey {
+                                Circle().fill(Color.primary.opacity(0.12))
+                            }
+                        }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(ToolbarPressButtonStyle())
+                .onHover { updateHover(clearKey, isHovering: $0) }
+                .help("Clear Whiteboard")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -410,7 +488,7 @@ struct FloatingToolbarView: View {
 
     private func toolAccent(for tool: AnnotationTool) -> Color {
         switch tool {
-        case .pen: return state.penColor.swiftUIColor
+        case .pen: return state.activePenSwiftUIColor
         case .sharpie: return state.sharpieColor.swiftUIColor
         case .eraser: return .pink
         case .focus: return .indigo
