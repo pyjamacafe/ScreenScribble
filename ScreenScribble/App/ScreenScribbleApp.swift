@@ -31,43 +31,44 @@ final class AppController {
         presentOnboardingOnFirstLaunchIfNeeded()
     }
 
-    var areAllSubControlsEnabled: Bool {
-        state.isOverlayVisible
-            && state.showKeystrokes
-            && state.showCameraOverlay
-            && virtualDisplayManager.isActive
-    }
+    /// Master power switch for ScreenScribble.
+    /// - Disabling snapshots the active state of Annotations, Keystrokes, Camera Overlay, and Virtual Display,
+    ///   then deactivates them all and suspends global hotkeys.
+    /// - Re-enabling restores each tool to its exact last saved state and re-arms global hotkeys.
+    func setAppEnabled(_ enabled: Bool) {
+        guard enabled != state.isAppEnabled else { return }
 
-    var isAnySubControlEnabled: Bool {
-        state.isOverlayVisible
-            || state.showKeystrokes
-            || state.showCameraOverlay
-            || virtualDisplayManager.isActive
-    }
-
-    /// Master switch that activates or deactivates all 4 presenter sub-controls together:
-    /// Virtual Display, Keystrokes, Camera Overlay, and Annotations.
-    func setAllSubControlsEnabled(_ enabled: Bool) {
-        if enabled {
-            if !virtualDisplayManager.isActive {
+        if !enabled {
+            state.savedSubControlState = SavedSubControlState(
+                annotations: state.isOverlayVisible,
+                keystrokes: state.showKeystrokes,
+                camera: state.showCameraOverlay,
+                virtualDisplay: virtualDisplayManager.isActive
+            )
+            state.isAppEnabled = false
+            windowManager.hideOverlay(suppressAutoClear: true)
+            state.showKeystrokes = false
+            state.showCameraOverlay = false
+            if virtualDisplayManager.isActive {
+                virtualDisplayManager.disable()
+            }
+        } else {
+            state.isAppEnabled = true
+            let saved = state.savedSubControlState
+            if saved.virtualDisplay && !virtualDisplayManager.isActive {
                 virtualDisplayManager.enable(
                     preset: state.virtualDisplayPreset,
                     autoMirror: state.virtualDisplayAutoMirror
                 )
             }
-            state.showKeystrokes = true
-            state.showCameraOverlay = true
-            if !state.isOverlayVisible {
-                state.showOverlay()
+            if saved.keystrokes {
+                state.showKeystrokes = true
             }
-        } else {
-            if state.isOverlayVisible {
-                state.hideOverlay()
+            if saved.camera {
+                state.showCameraOverlay = true
             }
-            state.showKeystrokes = false
-            state.showCameraOverlay = false
-            if virtualDisplayManager.isActive {
-                virtualDisplayManager.disable()
+            if saved.annotations && !state.isOverlayVisible {
+                windowManager.showOverlay()
             }
         }
     }
@@ -162,35 +163,32 @@ struct ScreenScribbleApp: App {
     private var menuBarContent: some View {
         let state = controller.state
 
-        Toggle("Enable All Controls", isOn: Binding(
-            get: { controller.areAllSubControlsEnabled },
-            set: { controller.setAllSubControlsEnabled($0) }
+        Toggle("Enable ScreenScribble", isOn: Binding(
+            get: { state.isAppEnabled },
+            set: { controller.setAppEnabled($0) }
         ))
-
-        if controller.isAnySubControlEnabled && !controller.areAllSubControlsEnabled {
-            Button("Disable All Controls") {
-                controller.setAllSubControlsEnabled(false)
-            }
-        }
 
         Divider()
 
-        Button(state.isOverlayVisible ? "Hide Annotations" : "Start Annotating") {
-            state.toggleOverlay()
+        Group {
+            Button(state.isOverlayVisible ? "Hide Annotations" : "Start Annotating") {
+                state.toggleOverlay()
+            }
+            .menuKeyboardShortcut(state.shortcut(for: .toggleOverlay))
+
+            Toggle("Show Keystrokes", isOn: Binding(
+                get: { state.showKeystrokes },
+                set: { state.showKeystrokes = $0 }
+            ))
+            .menuKeyboardShortcut(state.shortcut(for: .toggleKeystrokes))
+
+            Toggle("Show Camera Overlay", isOn: Binding(
+                get: { state.showCameraOverlay },
+                set: { state.showCameraOverlay = $0 }
+            ))
+            .menuKeyboardShortcut(state.shortcut(for: .toggleCamera))
         }
-        .menuKeyboardShortcut(state.shortcut(for: .toggleOverlay))
-
-        Toggle("Show Keystrokes", isOn: Binding(
-            get: { state.showKeystrokes },
-            set: { state.showKeystrokes = $0 }
-        ))
-        .menuKeyboardShortcut(state.shortcut(for: .toggleKeystrokes))
-
-        Toggle("Show Camera Overlay", isOn: Binding(
-            get: { state.showCameraOverlay },
-            set: { state.showCameraOverlay = $0 }
-        ))
-        .menuKeyboardShortcut(state.shortcut(for: .toggleCamera))
+        .disabled(!state.isAppEnabled)
 
         Menu(cameraMenuTitle(state: state, cameraManager: controller.windowManager.cameraCaptureManager)) {
             let cameraManager = controller.windowManager.cameraCaptureManager
@@ -289,6 +287,7 @@ struct ScreenScribbleApp: App {
             }
             .menuKeyboardShortcut(state.shortcut(for: .cycleCameraPosition))
         }
+        .disabled(!state.isAppEnabled)
 
         Divider()
 
@@ -465,6 +464,7 @@ struct ScreenScribbleApp: App {
                 }
             ))
         }
+        .disabled(!state.isAppEnabled)
 
         Button("Clear Canvas") {
             state.clearCanvas()

@@ -502,6 +502,13 @@ extension View {
     }
 }
 
+struct SavedSubControlState: Codable, Equatable, Sendable {
+    var annotations: Bool = false
+    var keystrokes: Bool = false
+    var camera: Bool = false
+    var virtualDisplay: Bool = false
+}
+
 // MARK: - SessionState
 
 @MainActor
@@ -536,6 +543,8 @@ final class SessionState {
         static let hasCompletedOnboarding = "hasCompletedOnboarding"
         static let virtualDisplayPreset = "virtualDisplayPreset"
         static let virtualDisplayAutoMirror = "virtualDisplayAutoMirror"
+        static let isAppEnabled = "isAppEnabled"
+        static let savedSubControlState = "savedSubControlState"
     }
 
     private let defaults: UserDefaults
@@ -744,6 +753,25 @@ final class SessionState {
         }
     }
 
+    /// Master power switch for ScreenScribble. When disabled, all sub-controls (annotations, keystrokes,
+    /// camera overlays, virtual display) and global hotkeys are suspended, and their last active state is
+    /// restored when re-enabled.
+    var isAppEnabled: Bool {
+        didSet {
+            defaults.set(isAppEnabled, forKey: DefaultsKey.isAppEnabled)
+            onAppEnabledChanged?(isAppEnabled)
+        }
+    }
+
+    /// Snapshot of which sub-controls were active before ScreenScribble was disabled.
+    var savedSubControlState: SavedSubControlState {
+        didSet {
+            if let data = try? JSONEncoder().encode(savedSubControlState) {
+                defaults.set(data, forKey: DefaultsKey.savedSubControlState)
+            }
+        }
+    }
+
     /// Persisted flag tracking whether first-install permission onboarding has completed.
     var hasCompletedOnboarding: Bool {
         didSet {
@@ -811,6 +839,7 @@ final class SessionState {
     @ObservationIgnored var onKeystrokesConfigChanged: (() -> Void)?
     @ObservationIgnored var onCameraConfigChanged: (() -> Void)?
     @ObservationIgnored var onCameraPositionChanged: ((String?, Bool) -> Void)?
+    @ObservationIgnored var onAppEnabledChanged: ((Bool) -> Void)?
     @ObservationIgnored var onDiagnosticLoggingChanged: ((Bool) -> Void)?
     @ObservationIgnored var onOpenSettings: (() -> Void)?
 
@@ -870,6 +899,18 @@ final class SessionState {
             self.cameraProfiles = decodedProfiles.mapValues { $0.clamped() }
         } else {
             self.cameraProfiles = [:]
+        }
+
+        if defaults.object(forKey: DefaultsKey.isAppEnabled) != nil {
+            self.isAppEnabled = defaults.bool(forKey: DefaultsKey.isAppEnabled)
+        } else {
+            self.isAppEnabled = true
+        }
+        if let savedData = defaults.data(forKey: DefaultsKey.savedSubControlState),
+           let decodedSaved = try? JSONDecoder().decode(SavedSubControlState.self, from: savedData) {
+            self.savedSubControlState = decodedSaved
+        } else {
+            self.savedSubControlState = SavedSubControlState()
         }
 
         self.hasCompletedOnboarding = defaults.bool(forKey: DefaultsKey.hasCompletedOnboarding)

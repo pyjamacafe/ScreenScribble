@@ -44,9 +44,11 @@ final class OverlayWindowManager {
         self.state = state
         wireStateCallbacks()
         observeScreenChanges()
-        registerGlobalHotkeys()
-        syncKeystrokes(promptIfNeeded: false)
-        syncCameraOverlay(promptIfNeeded: false)
+        if state.isAppEnabled {
+            registerGlobalHotkeys()
+            syncKeystrokes(promptIfNeeded: false)
+            syncCameraOverlay(promptIfNeeded: false)
+        }
     }
 
     isolated deinit {
@@ -83,26 +85,38 @@ final class OverlayWindowManager {
         state.onCameraPositionChanged = { [weak self] cameraID, animated in
             self?.updateCameraPanelPlacement(for: cameraID, animated: animated)
         }
+        state.onAppEnabledChanged = { [weak self] enabled in
+            guard let self else { return }
+            if enabled {
+                self.registerGlobalHotkeys()
+            } else {
+                self.hotkeyManager.unregisterAll()
+            }
+        }
         state.onHotkeyChanged = { [weak self] shortcut in
-            self?.hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: shortcut) { [weak self] in
+            guard let self, self.state.isAppEnabled else { return }
+            self.hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: shortcut) { [weak self] in
                 DiagnosticLogger.shared.log("hotkey", "toggleOverlay", details: "shortcut=\(shortcut.displayString)")
                 self?.toggleOverlay()
             }
         }
         state.onKeystrokesHotkeyChanged = { [weak self] shortcut in
-            self?.hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: shortcut) { [weak self] in
+            guard let self, self.state.isAppEnabled else { return }
+            self.hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: shortcut) { [weak self] in
                 DiagnosticLogger.shared.log("hotkey", "toggleKeystrokes", details: "shortcut=\(shortcut.displayString)")
                 self?.state.toggleKeystrokes()
             }
         }
         state.onCameraHotkeyChanged = { [weak self] shortcut in
-            self?.hotkeyManager.register(id: HotkeyID.toggleCamera, shortcut: shortcut) { [weak self] in
+            guard let self, self.state.isAppEnabled else { return }
+            self.hotkeyManager.register(id: HotkeyID.toggleCamera, shortcut: shortcut) { [weak self] in
                 DiagnosticLogger.shared.log("hotkey", "toggleCamera", details: "shortcut=\(shortcut.displayString)")
                 self?.state.toggleCameraOverlay()
             }
         }
         state.onCameraCyclePositionHotkeyChanged = { [weak self] shortcut in
-            self?.hotkeyManager.register(id: HotkeyID.cycleCameraPosition, shortcut: shortcut) { [weak self] in
+            guard let self, self.state.isAppEnabled else { return }
+            self.hotkeyManager.register(id: HotkeyID.cycleCameraPosition, shortcut: shortcut) { [weak self] in
                 DiagnosticLogger.shared.log("hotkey", "cycleCameraPosition", details: "shortcut=\(shortcut.displayString)")
                 self?.state.cycleAllCameraPositions()
             }
