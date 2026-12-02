@@ -65,7 +65,7 @@ final class ToolbarPanel: NSPanel {
                     width: targetWidth,
                     height: targetHeight
                 ),
-                display: true
+                display: false
             )
         } else {
             setContentSize(NSSize(width: targetWidth, height: targetHeight))

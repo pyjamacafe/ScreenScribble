@@ -982,12 +982,14 @@ final class StrokeModelTests: XCTestCase {
         canvas.handlePointerUp(isStylus: false, timestamp: 1.25)
         XCTAssertEqual(canvas.boardStrokeCount, 1)
 
-        // Tap inside the closed square with Fill tool
+        // Tap inside the closed square with Fill tool using custom opacity
+        state.fillOpacity = 0.40
         state.selectTool(.fill)
         canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
         XCTAssertEqual(canvas.boardFillCount, 1, "Flood fill should fill a closed shape")
         XCTAssertFalse(canvas.boardFills[0].contours.isEmpty)
+        XCTAssertEqual(canvas.boardFills[0].opacity, 0.40, accuracy: 0.001)
 
         // Tap outside the square (open space) — bleed guard should reject
         canvas.handlePointerDown(at: CGPoint(x: 50, y: 50), isStylus: false, timestamp: 3.0)
@@ -1068,5 +1070,33 @@ final class StrokeModelTests: XCTestCase {
             XCTAssertEqual(decoded?.scenes.first?.name, "Scene 1")
             XCTAssertEqual(decoded?.scenes.first?.scale, 1.0)
         }
+    }
+
+    @MainActor
+    func testPenWidthsTissueBoxShortcutsAndFocusDisabledOnWhiteboard() {
+        let suiteName = "com.screenscribble.tests.widthsAndShortcuts.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(PenWidth.thin.points, 1.5)
+        XCTAssertEqual(PenWidth.medium.points, 2.0)
+        XCTAssertEqual(PenWidth.thick.points, 3.0)
+
+        let state = SessionState(defaults: defaults)
+        XCTAssertEqual(state.shortcut(for: .fill).displayString, "F")
+        XCTAssertEqual(state.shortcut(for: .focus).displayString, "⇧F")
+        XCTAssertEqual(state.shortcut(for: .select).displayString, "⇧S")
+        XCTAssertEqual(state.shortcut(for: .cycleBoardPattern).displayString, "B")
+        XCTAssertEqual(state.shortcut(for: .captureScene).displayString, "⇧X")
+
+        // Focus works in transparent mode, exits when switching to whiteboard, and cannot be enabled on whiteboard
+        state.selectTool(.focus)
+        XCTAssertEqual(state.activeTool, .focus)
+        state.setBoardMode(.whiteboard)
+        XCTAssertNotEqual(state.activeTool, .focus)
+        state.toggleFocus()
+        XCTAssertNotEqual(state.activeTool, .focus)
+        state.selectTool(.focus)
+        XCTAssertNotEqual(state.activeTool, .focus)
     }
 }

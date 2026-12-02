@@ -266,9 +266,25 @@ enum PenWidth: String, CaseIterable, Identifiable, Sendable {
 
     var points: CGFloat {
         switch self {
-        case .thin: return 3.0
-        case .medium: return 5.5
-        case .thick: return 9.5
+        case .thin: return 1.5
+        case .medium: return 2.0
+        case .thick: return 3.0
+        }
+    }
+
+    var displayPoints: String {
+        switch self {
+        case .thin: return "1.5 pt"
+        case .medium: return "2 pt"
+        case .thick: return "3 pt"
+        }
+    }
+
+    var previewDotDiameter: CGFloat {
+        switch self {
+        case .thin: return 5.0
+        case .medium: return 7.5
+        case .thick: return 10.5
         }
     }
 
@@ -349,6 +365,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case select
     case focus
     case toggleBoard
+    case cycleBoardPattern
     case captureScene
     case toggleToolbar
     case clearCanvas
@@ -370,6 +387,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .select: return "Selection Tool"
         case .focus: return "Toggle Focus Spotlight"
         case .toggleBoard: return "Toggle Whiteboard / Board"
+        case .cycleBoardPattern: return "Cycle Board Background"
         case .captureScene: return "Capture Whiteboard Scene"
         case .toggleToolbar: return "Toggle Floating Toolbar"
         case .clearCanvas: return "Clear Canvas"
@@ -402,17 +420,19 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .sharpie:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_S), carbonModifiers: 0)
         case .fill:
-            return KeyShortcut(keyCode: UInt32(kVK_ANSI_G), carbonModifiers: 0)
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_F), carbonModifiers: 0)
         case .eraser:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_E), carbonModifiers: 0)
         case .select:
-            return KeyShortcut(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: 0)
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_S), carbonModifiers: UInt32(shiftKey))
         case .focus:
-            return KeyShortcut(keyCode: UInt32(kVK_ANSI_F), carbonModifiers: 0)
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_F), carbonModifiers: UInt32(shiftKey))
         case .toggleBoard:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_W), carbonModifiers: 0)
-        case .captureScene:
+        case .cycleBoardPattern:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_B), carbonModifiers: 0)
+        case .captureScene:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_X), carbonModifiers: UInt32(shiftKey))
         case .toggleToolbar:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: 0)
         case .clearCanvas:
@@ -684,6 +704,7 @@ final class SessionState {
         static let virtualDisplayAutoMirror = "virtualDisplayAutoMirror"
         static let isAppEnabled = "isAppEnabled"
         static let savedSubControlState = "savedSubControlState"
+        static let fillOpacity = "fillOpacity"
     }
 
     private let defaults: UserDefaults
@@ -767,6 +788,15 @@ final class SessionState {
         didSet {
             defaults.set(penWidth.rawValue, forKey: DefaultsKey.penWidth)
             onVisualConfigChanged?()
+        }
+    }
+
+    /// Fill opacity for the Flood Fill tool (0.15...1.0).
+    var fillOpacity: Double {
+        didSet {
+            let clamped = min(max(fillOpacity, 0.15), 1.0)
+            if clamped != fillOpacity { fillOpacity = clamped; return }
+            defaults.set(fillOpacity, forKey: DefaultsKey.fillOpacity)
         }
     }
 
@@ -1097,6 +1127,8 @@ final class SessionState {
         let savedPaletteIdx = defaults.integer(forKey: DefaultsKey.selectedBoardPaletteIndex)
         self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, loadedPalette.count - 1))
         self.penWidth = defaults.string(forKey: DefaultsKey.penWidth).flatMap(PenWidth.init(rawValue:)) ?? .medium
+        let savedFillOpacity = defaults.double(forKey: DefaultsKey.fillOpacity)
+        self.fillOpacity = savedFillOpacity > 0 ? min(max(savedFillOpacity, 0.15), 1.0) : 0.75
         self.sharpieColor = defaults.string(forKey: DefaultsKey.sharpieColor).flatMap(SharpieColor.init(rawValue:)) ?? .red
 
         if defaults.object(forKey: DefaultsKey.sharpiePersistent) != nil {
@@ -1254,6 +1286,9 @@ final class SessionState {
     }
 
     func selectTool(_ tool: AnnotationTool, ensureVisible: Bool = false) {
+        if tool == .focus && boardMode != .transparent {
+            return
+        }
         let previous = activeTool
         activeTool = tool
         DiagnosticLogger.shared.log(
@@ -1268,8 +1303,9 @@ final class SessionState {
         }
     }
 
-    /// Toggles Focus Spotlight on/off. When turning off, restores the last active non-focus tool.
+    /// Toggles Focus Spotlight on/off (screen annotation mode only). When turning off, restores the last active non-focus tool.
     func toggleFocus(ensureVisible: Bool = false) {
+        guard boardMode == .transparent else { return }
         DiagnosticLogger.shared.log(
             "state",
             "toggleFocus",
@@ -1286,12 +1322,19 @@ final class SessionState {
         boardMode = mode
         if mode != .transparent {
             preferredBoardStyle = mode
+            if activeTool == .focus {
+                activeTool = lastNonFocusTool
+            }
         }
         if ensureVisible && !isOverlayVisible {
             onShowOverlay?()
         } else {
             onToolOrBoardChanged?()
         }
+    }
+
+    func cycleBoardPattern() {
+        boardPattern = boardPattern.next
     }
 
     func toggleBoardMode() {

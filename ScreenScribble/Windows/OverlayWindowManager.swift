@@ -34,6 +34,10 @@ final class OverlayWindowManager {
     private var hudOrderOutTask: Task<Void, Never>?
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
+    private var menuBeginObserver: NSObjectProtocol?
+    private var menuEndObserver: NSObjectProtocol?
+    private var isMenuTracking: Bool = false
+    private var activeBoardSceneIndex: Int = -1
     private var focusGlobalMouseMonitor: Any?
     private var lastGlobalFocusDispatchTime: CFTimeInterval = 0
     private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval)?
@@ -46,6 +50,7 @@ final class OverlayWindowManager {
         self.state = state
         wireStateCallbacks()
         observeScreenChanges()
+        observeMenuTracking()
         if state.isAppEnabled {
             registerGlobalHotkeys()
             syncKeystrokes(promptIfNeeded: false)
@@ -56,6 +61,12 @@ final class OverlayWindowManager {
     isolated deinit {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let menuBeginObserver {
+            NotificationCenter.default.removeObserver(menuBeginObserver)
+        }
+        if let menuEndObserver {
+            NotificationCenter.default.removeObserver(menuEndObserver)
         }
         if let focusGlobalMouseMonitor {
             NSEvent.removeMonitor(focusGlobalMouseMonitor)
@@ -172,6 +183,51 @@ final class OverlayWindowManager {
         }
     }
 
+    /// Temporarily yields mouse/cursor tracking on full-screen `CanvasPanel`s while any macOS menu
+    /// (Menu Bar dropdown or context menu) is open so menu navigation stays smooth and never fights the cursor.
+    private func observeMenuTracking() {
+        menuBeginObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMenuTrackingChanged(active: true)
+            }
+        }
+        menuEndObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMenuTrackingChanged(active: false)
+            }
+        }
+    }
+
+    private func handleMenuTrackingChanged(active: Bool) {
+        guard isMenuTracking != active else { return }
+        isMenuTracking = active
+        guard state.isOverlayVisible else { return }
+
+        if active {
+            stopFocusGlobalMouseMonitor()
+            for entry in canvasPanels.values {
+                entry.view.setMenuTrackingPaused(true)
+                entry.panel.ignoresMouseEvents = true
+            }
+            NSCursor.arrow.set()
+        } else {
+            for entry in canvasPanels.values {
+                entry.panel.ignoresMouseEvents = false
+                entry.view.setMenuTrackingPaused(false)
+            }
+            syncFocusGlobalMouseMonitor()
+            applyActiveCursorNowAndNextTick()
+        }
+    }
+
     // MARK: - Show / Hide Lifecycle
 
     func toggleOverlay() {
@@ -267,7 +323,7 @@ final class OverlayWindowManager {
     /// Runs synchronously on MainActor (zero Task allocation per mouse event) and coalesces high-poll-rate
     /// bursts (>120Hz) so WindowServer & OBS ScreenCaptureKit are never flooded with redundant commits.
     private func syncFocusGlobalMouseMonitor() {
-        let shouldMonitor = state.isOverlayVisible && state.activeTool == .focus
+        let shouldMonitor = state.isOverlayVisible && state.activeTool == .focus && state.boardMode == .transparent && !isMenuTracking
         if shouldMonitor {
             guard focusGlobalMouseMonitor == nil else { return }
             focusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
@@ -875,11 +931,14 @@ final class OverlayWindowManager {
             scale: 1.0
         )
         state.boardScenes.append(scene)
+        activeBoardSceneIndex = state.boardScenes.count - 1
         scheduleWhiteboardAutoSave()
     }
 
     func navigateToBoardScene(id: UUID) {
-        guard let scene = state.boardScenes.first(where: { $0.id == id }) else { return }
+        guard let idx = state.boardScenes.firstIndex(where: { $0.id == id }) else { return }
+        activeBoardSceneIndex = idx
+        let scene = state.boardScenes[idx]
         if state.boardMode == .transparent {
             state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
         } else if !state.isOverlayVisible {
@@ -891,8 +950,19 @@ final class OverlayWindowManager {
         }
     }
 
+    func navigateToAdjacentBoardScene(delta: Int) {
+        let count = state.boardScenes.count
+        guard count > 0 else { return }
+        let base = (0..<count).contains(activeBoardSceneIndex) ? activeBoardSceneIndex : (delta > 0 ? -1 : 0)
+        let nextIndex = (base + delta + count) % count
+        navigateToBoardScene(id: state.boardScenes[nextIndex].id)
+    }
+
     func deleteBoardScene(id: UUID) {
         state.boardScenes.removeAll { $0.id == id }
+        if activeBoardSceneIndex >= state.boardScenes.count {
+            activeBoardSceneIndex = state.boardScenes.count - 1
+        }
         scheduleWhiteboardAutoSave()
     }
 
@@ -1049,6 +1119,7 @@ final class OverlayWindowManager {
             return true
         }
         if state.shortcut(for: .focus).matches(event: event) {
+            guard state.boardMode == .transparent else { return true }
             DiagnosticLogger.shared.log("overlay", "keyShortcut", details: "action=focus keyCode=\(event.keyCode) display=\(displayID)")
             state.toggleFocus()
             return true
@@ -1056,6 +1127,12 @@ final class OverlayWindowManager {
         if state.shortcut(for: .toggleBoard).matches(event: event) {
             state.toggleBoardMode()
             return true
+        }
+        if state.shortcut(for: .cycleBoardPattern).matches(event: event) {
+            if state.boardMode != .transparent {
+                state.cycleBoardPattern()
+                return true
+            }
         }
         if state.shortcut(for: .captureScene).matches(event: event) {
             captureBoardScene()
@@ -1110,6 +1187,11 @@ final class OverlayWindowManager {
             return true
         }
 
+        if event.keyCode == UInt16(kVK_Tab) && flags.isEmpty {
+            state.toggleToolbar()
+            return true
+        }
+
         if event.keyCode == UInt16(kVK_ANSI_Equal) || event.keyCode == UInt16(kVK_ANSI_KeypadPlus) {
             state.increasePenWidth()
             return true
@@ -1143,6 +1225,18 @@ final class OverlayWindowManager {
         case "-", "_":
             state.decreasePenWidth()
             return true
+        case ",":
+            if state.boardMode != .transparent && !state.boardScenes.isEmpty {
+                navigateToAdjacentBoardScene(delta: -1)
+                return true
+            }
+            return false
+        case ".":
+            if state.boardMode != .transparent && !state.boardScenes.isEmpty {
+                navigateToAdjacentBoardScene(delta: 1)
+                return true
+            }
+            return false
         case "[":
             if state.activeTool == .focus {
                 state.adjustFocusRadius(by: -18)

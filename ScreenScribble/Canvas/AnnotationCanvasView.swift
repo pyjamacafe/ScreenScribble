@@ -45,7 +45,8 @@ final class AnnotationCanvasView: NSView {
     private let focusSpotlightLayer = FocusSpotlightLayer()
 
     // Infinite whiteboard pan state
-    private static let boardGridSpacing: CGFloat = 32.0
+    /// Grid spacing chosen as an exact multiple of the `[3, 6]` dash period (9 pt) so Tissue Box dashed grid lines tile seamlessly.
+    private static let boardGridSpacing: CGFloat = 27.0
     private(set) var boardPanOffset: CGPoint = .zero
     private var lastGridSignature: String = ""
     private var isPanningBoard: Bool = false
@@ -332,9 +333,21 @@ final class AnnotationCanvasView: NSView {
 
         let spacing = Self.boardGridSpacing
         let isDark = (state.boardMode == .blackboard)
-        let inkColor: NSColor = isDark
-            ? NSColor(white: 1.0, alpha: pattern == .dots ? 0.13 : 0.08)
-            : NSColor(white: 0.0, alpha: pattern == .dots ? 0.11 : 0.07)
+        let inkColor: NSColor
+        switch pattern {
+        case .grid:
+            inkColor = isDark
+                ? NSColor(white: 1.0, alpha: 0.18)
+                : NSColor(white: 0.0, alpha: 0.15)
+        case .dots:
+            inkColor = isDark
+                ? NSColor(white: 1.0, alpha: 0.13)
+                : NSColor(white: 0.0, alpha: 0.11)
+        case .ruled, .none:
+            inkColor = isDark
+                ? NSColor(white: 1.0, alpha: 0.08)
+                : NSColor(white: 0.0, alpha: 0.07)
+        }
 
         let tile = NSImage(size: NSSize(width: spacing, height: spacing), flipped: false) { rect in
             switch pattern {
@@ -352,11 +365,13 @@ final class AnnotationCanvasView: NSView {
             case .grid:
                 inkColor.setStroke()
                 let path = NSBezierPath()
-                path.lineWidth = 0.75
-                path.move(to: NSPoint(x: 0.375, y: 0))
-                path.line(to: NSPoint(x: 0.375, y: rect.height))
-                path.move(to: NSPoint(x: 0, y: 0.375))
-                path.line(to: NSPoint(x: rect.width, y: 0.375))
+                path.lineWidth = 0.65
+                let dash: [CGFloat] = [3.0, 6.0]
+                path.setLineDash(dash, count: dash.count, phase: 0)
+                path.move(to: NSPoint(x: 0.325, y: 0))
+                path.line(to: NSPoint(x: 0.325, y: rect.height))
+                path.move(to: NSPoint(x: 0, y: 0.325))
+                path.line(to: NSPoint(x: rect.width, y: 0.325))
                 path.stroke()
 
             case .ruled:
@@ -456,7 +471,7 @@ final class AnnotationCanvasView: NSView {
             clearSelection()
         }
         let isInteractive = state.isOverlayVisible
-        let shouldShowFocus = isInteractive && state.activeTool == .focus
+        let shouldShowFocus = isInteractive && state.activeTool == .focus && state.boardMode == .transparent
         updateCursorTrackingArea(enabled: isInteractive)
         updateFocusTrackingArea(enabled: shouldShowFocus)
 
@@ -1664,7 +1679,7 @@ final class AnnotationCanvasView: NSView {
             return
         }
 
-        let fillOpacity: Double = isBoardSurfaceActive ? 0.85 : 0.45
+        let fillOpacity: Double = state.fillOpacity
         let fill = CommittedFill(
             contours: contours,
             color: state.activePenCGColor,
@@ -1760,6 +1775,21 @@ final class AnnotationCanvasView: NSView {
         let localPoint = localPointFromScreen(cursorScreenPoint)
         if bounds.contains(localPoint) {
             activeCursor().set()
+        }
+    }
+
+    /// Suspends/resumes mouse & cursor tracking areas while a macOS menu is open so AppKit menu
+    /// navigation isn't slowed down or fought by the full-screen canvas underneath.
+    func setMenuTrackingPaused(_ paused: Bool) {
+        if paused {
+            updateCursorTrackingArea(enabled: false)
+            updateFocusTrackingArea(enabled: false)
+            cancelPendingFocusFlush()
+        } else {
+            let isInteractive = state.isOverlayVisible
+            let shouldShowFocus = isInteractive && state.activeTool == .focus && state.boardMode == .transparent
+            updateCursorTrackingArea(enabled: isInteractive)
+            updateFocusTrackingArea(enabled: shouldShowFocus)
         }
     }
 

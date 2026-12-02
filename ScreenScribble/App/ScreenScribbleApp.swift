@@ -363,7 +363,7 @@ struct ScreenScribbleApp: App {
         Divider()
 
         Menu("Tool: \(state.activeTool.title)") {
-            ForEach(AnnotationTool.allCases) { tool in
+            ForEach(AnnotationTool.allCases.filter { !(state.boardMode != .transparent && $0 == .focus) }) { tool in
                 Button {
                     if tool == .focus {
                         state.toggleFocus(ensureVisible: true)
@@ -420,13 +420,13 @@ struct ScreenScribbleApp: App {
             }
         }
 
-        Menu("Pen Width: \(state.penWidth.title)") {
+        Menu("Pen Width: \(state.penWidth.title) (\(state.penWidth.displayPoints))") {
             ForEach(PenWidth.allCases) { width in
                 Button {
                     state.penWidth = width
                 } label: {
                     HStack {
-                        Text("\(width.title) (\(Int(width.points.rounded())) pt)")
+                        Text("\(width.title) (\(width.displayPoints))")
                         if state.penWidth == width {
                             Spacer()
                             Image(systemName: "checkmark")
@@ -480,6 +480,14 @@ struct ScreenScribbleApp: App {
             Divider()
 
             Menu("Background Pattern: \(state.boardPattern.title)") {
+                Button("Cycle Pattern") {
+                    state.cycleBoardPattern()
+                }
+                .menuKeyboardShortcut(state.shortcut(for: .cycleBoardPattern))
+                .disabled(state.boardMode == .transparent)
+
+                Divider()
+
                 ForEach(BoardPattern.allCases) { pattern in
                     Button {
                         state.boardPattern = pattern

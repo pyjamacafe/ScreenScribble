@@ -443,7 +443,7 @@ private struct ToolsSettingsPane: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Stroke Width")
-                        Text("\(state.penWidth.title) (\(Int(state.penWidth.points.rounded())) pt)")
+                        Text("\(state.penWidth.title) (\(state.penWidth.displayPoints))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -492,6 +492,21 @@ private struct ToolsSettingsPane: View {
                     .animation(.easeOut(duration: 0.12), value: isHoveringStrokePreview)
                     .help("Click to cycle thickness: Fine → Medium → Bold")
                 }
+            }
+
+            Section("Flood Fill") {
+                HStack {
+                    Text("Fill Opacity")
+                    Slider(value: $state.fillOpacity, in: 0.15...1.0, step: 0.05)
+                    Text("\(Int((state.fillOpacity * 100).rounded()))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                }
+
+                Text("Click inside any closed stroke with the Fill tool to color it. You can also adjust opacity from the floating toolbar.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Sharpie") {
@@ -1444,8 +1459,8 @@ private struct ShortcutsSettingsPane: View {
         .quit
     ]
     private let toolActions: [ShortcutAction] = [
-        .pen, .sharpie, .eraser, .fill, .select, .focus,
-        .toggleBoard, .captureScene, .toggleToolbar, .clearCanvas
+        .pen, .sharpie, .fill, .eraser, .select, .focus,
+        .toggleBoard, .cycleBoardPattern, .captureScene, .toggleToolbar, .clearCanvas
     ]
 
     private var duplicateShortcuts: Set<KeyShortcut> {
@@ -1479,6 +1494,7 @@ private struct ShortcutsSettingsPane: View {
                 readOnlyRow(action: "Increase / Decrease Pen Width", keys: "+ / -")
                 readOnlyRow(action: "Clear Canvas (Alternate)", keys: "⌫ / ⌦")
                 readOnlyRow(action: "Resize Focus Circle", keys: "Scroll or [ / ]")
+                readOnlyRow(action: "Previous / Next Whiteboard Scene", keys: ", / .")
                 readOnlyRow(action: "Undo / Redo", keys: "⌘Z / ⌘⇧Z")
                 readOnlyRow(action: "Hide Overlay", keys: "Esc")
             }

@@ -50,7 +50,6 @@ struct FloatingToolbarView: View {
             .padding(10)
         }
         .animation(reduceMotion ? .easeOut(duration: 0.14) : .snappy(duration: 0.20), value: activeDrawer)
-        .animation(.easeOut(duration: 0.12), value: hoveredID)
         .fixedSize()
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
@@ -61,10 +60,17 @@ struct FloatingToolbarView: View {
 
     // MARK: - Primary Capsule
 
+    private var visibleTools: [AnnotationTool] {
+        if state.boardMode != .transparent {
+            return AnnotationTool.allCases.filter { $0 != .focus }
+        }
+        return AnnotationTool.allCases
+    }
+
     private var mainCapsule: some View {
         HStack(spacing: 4) {
-            // 1–4: Pen, Sharpie, Eraser, Focus
-            ForEach(AnnotationTool.allCases) { tool in
+            // Core annotation tools (Focus is hidden on Whiteboard/Blackboard)
+            ForEach(visibleTools) { tool in
                 toolButton(for: tool)
             }
 
@@ -308,29 +314,46 @@ struct FloatingToolbarView: View {
 
             Divider().frame(height: 18)
 
-            HStack(spacing: 4) {
-                ForEach(PenWidth.allCases) { width in
-                    let hoverKey = "pen-width-\(width.id)"
-                    let isHovered = hoveredID == hoverKey
-                    Button {
-                        state.penWidth = width
-                    } label: {
-                        Circle()
-                            .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
-                            .frame(width: width.points + 3, height: width.points + 3)
-                            .frame(width: 24, height: 24)
-                            .background {
-                                if state.penWidth == width {
-                                    Circle().fill(Color.primary.opacity(0.16))
-                                } else if isHovered {
-                                    Circle().fill(Color.primary.opacity(0.10))
+            if state.activeTool == .fill {
+                HStack(spacing: 6) {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Slider(value: $state.fillOpacity, in: 0.15...1.0, step: 0.05)
+                        .frame(width: 82)
+                        .controlSize(.small)
+                    Text("\(Int((state.fillOpacity * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, alignment: .trailing)
+                }
+                .help("Fill Opacity: \(Int((state.fillOpacity * 100).rounded()))%")
+            } else {
+                HStack(spacing: 4) {
+                    ForEach(PenWidth.allCases) { width in
+                        let hoverKey = "pen-width-\(width.id)"
+                        let isHovered = hoveredID == hoverKey
+                        Button {
+                            state.penWidth = width
+                        } label: {
+                            Circle()
+                                .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
+                                .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
+                                .frame(width: 24, height: 24)
+                                .background {
+                                    if state.penWidth == width {
+                                        Circle().fill(Color.primary.opacity(0.16))
+                                    } else if isHovered {
+                                        Circle().fill(Color.primary.opacity(0.10))
+                                    }
                                 }
-                            }
-                            .contentShape(Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                        .onHover { updateHover(hoverKey, isHovering: $0) }
+                        .help("\(width.title) Pen (\(width.displayPoints))")
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(hoverKey, isHovering: $0) }
-                    .help("\(width.title) Pen")
                 }
             }
         }
@@ -604,7 +627,7 @@ struct FloatingToolbarView: View {
         case .eraser:
             return "Eraser (\(key)) — Selectively erase strokes & fills"
         case .fill:
-            return "Flood Fill (\(key)) — Click inside a closed shape to fill (click again for color)"
+            return "Flood Fill (\(key)) — Click inside a closed shape to fill (click again for color & opacity)"
         case .select:
             return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
         case .focus:
