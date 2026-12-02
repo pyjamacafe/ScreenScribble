@@ -26,6 +26,7 @@
 		A100001A2C00000100000001 /* CameraModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001C2C00000100000001 /* CameraModels.swift */; };
 		A100001B2C00000100000001 /* CameraCaptureManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001D2C00000100000001 /* CameraCaptureManager.swift */; };
 		A100001C2C00000100000001 /* CameraOverlayPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001E2C00000100000001 /* CameraOverlayPanel.swift */; };
+		A100001D2C00000100000001 /* VirtualDisplayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000202C00000100000001 /* VirtualDisplayManager.swift */; };
 		A10000072C00000100000001 /* AnnotationCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000072C00000100000001 /* AnnotationCanvasView.swift */; };
 		A10000082C00000100000001 /* StrokeModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000082C00000100000001 /* StrokeModel.swift */; };
 		A10000092C00000100000001 /* FocusSpotlightLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000092C00000100000001 /* FocusSpotlightLayer.swift */; };
@@ -40,6 +41,7 @@
 		A20000042C00000100000001 /* UpdateManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000042C00000100000001 /* UpdateManagerTests.swift */; };
 		A20000052C00000100000001 /* KeystrokeAndDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000052C00000100000001 /* KeystrokeAndDisplayTests.swift */; };
 		A20000062C00000100000001 /* CameraOverlayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000062C00000100000001 /* CameraOverlayTests.swift */; };
+		A20000072C00000100000001 /* VirtualDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000072C00000100000001 /* VirtualDisplayTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -72,6 +74,8 @@
 		B100001C2C00000100000001 /* CameraModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraModels.swift; sourceTree = "<group>"; };
 		B100001D2C00000100000001 /* CameraCaptureManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCaptureManager.swift; sourceTree = "<group>"; };
 		B100001E2C00000100000001 /* CameraOverlayPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraOverlayPanel.swift; sourceTree = "<group>"; };
+		B100001F2C00000100000001 /* CGVirtualDisplayPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CGVirtualDisplayPrivate.h; sourceTree = "<group>"; };
+		B10000202C00000100000001 /* VirtualDisplayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayManager.swift; sourceTree = "<group>"; };
 		B10000072C00000100000001 /* AnnotationCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationCanvasView.swift; sourceTree = "<group>"; };
 		B10000082C00000100000001 /* StrokeModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StrokeModel.swift; sourceTree = "<group>"; };
 		B10000092C00000100000001 /* FocusSpotlightLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSpotlightLayer.swift; sourceTree = "<group>"; };
@@ -88,6 +92,7 @@
 		B20000042C00000100000001 /* UpdateManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateManagerTests.swift; sourceTree = "<group>"; };
 		B20000052C00000100000001 /* KeystrokeAndDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeystrokeAndDisplayTests.swift; sourceTree = "<group>"; };
 		B20000062C00000100000001 /* CameraOverlayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraOverlayTests.swift; sourceTree = "<group>"; };
+		B20000072C00000100000001 /* VirtualDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayTests.swift; sourceTree = "<group>"; };
 		P10000012C00000100000001 /* ScreenScribble.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScreenScribble.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		P20000012C00000100000001 /* ScreenScribbleTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScreenScribbleTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -128,6 +133,7 @@
 				G10000052C00000100000001 /* Toolbar */,
 				G10000082C00000100000001 /* Keystrokes */,
 				G10000092C00000100000001 /* Camera */,
+				G100000A2C00000100000001 /* Display */,
 				G10000062C00000100000001 /* Settings */,
 				G10000072C00000100000001 /* Resources */,
 			);
@@ -199,6 +205,15 @@
 			path = Camera;
 			sourceTree = "<group>";
 		};
+		G100000A2C00000100000001 /* Display */ = {
+			isa = PBXGroup;
+			children = (
+				B100001F2C00000100000001 /* CGVirtualDisplayPrivate.h */,
+				B10000202C00000100000001 /* VirtualDisplayManager.swift */,
+			);
+			path = Display;
+			sourceTree = "<group>";
+		};
 		G10000062C00000100000001 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
@@ -228,6 +243,7 @@
 				B20000042C00000100000001 /* UpdateManagerTests.swift */,
 				B20000052C00000100000001 /* KeystrokeAndDisplayTests.swift */,
 				B20000062C00000100000001 /* CameraOverlayTests.swift */,
+				B20000072C00000100000001 /* VirtualDisplayTests.swift */,
 			);
 			path = ScreenScribbleTests;
 			sourceTree = "<group>";
@@ -359,6 +375,7 @@
 				A100001A2C00000100000001 /* CameraModels.swift in Sources */,
 				A100001B2C00000100000001 /* CameraCaptureManager.swift in Sources */,
 				A100001C2C00000100000001 /* CameraOverlayPanel.swift in Sources */,
+				A100001D2C00000100000001 /* VirtualDisplayManager.swift in Sources */,
 				A10000072C00000100000001 /* AnnotationCanvasView.swift in Sources */,
 				A10000082C00000100000001 /* StrokeModel.swift in Sources */,
 				A10000092C00000100000001 /* FocusSpotlightLayer.swift in Sources */,
@@ -379,6 +396,7 @@
 				A20000042C00000100000001 /* UpdateManagerTests.swift in Sources */,
 				A20000052C00000100000001 /* KeystrokeAndDisplayTests.swift in Sources */,
 				A20000062C00000100000001 /* CameraOverlayTests.swift in Sources */,
+				A20000072C00000100000001 /* VirtualDisplayTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -441,17 +459,18 @@
 				CODE_SIGN_ENTITLEMENTS = ScreenScribble/Resources/ScreenScribble.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 31;
+				CURRENT_PROJECT_VERSION = 32;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ScreenScribble/Resources/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.5.0;
+				MARKETING_VERSION = 1.5.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.screenscribble.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = ScreenScribble/Display/CGVirtualDisplayPrivate.h;
 			};
 			name = Debug;
 		};
@@ -462,17 +481,18 @@
 				CODE_SIGN_ENTITLEMENTS = ScreenScribble/Resources/ScreenScribble.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 31;
+				CURRENT_PROJECT_VERSION = 32;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ScreenScribble/Resources/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.5.0;
+				MARKETING_VERSION = 1.5.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.screenscribble.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = ScreenScribble/Display/CGVirtualDisplayPrivate.h;
 			};
 			name = Release;
 		};
