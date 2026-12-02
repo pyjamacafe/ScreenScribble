@@ -21,12 +21,19 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
     private var videoOutput: AVCaptureVideoDataOutput?
     private var backgroundMode: CameraBackgroundMode = .off
     private var onSegmentedFrame: (@Sendable (CGImage?) -> Void)?
+    private var lastSegmentationTime: CFTimeInterval = 0
+    private static let minSegmentationInterval: CFTimeInterval = 1.0 / 24.0
+    private static let maxSegmentedDimension: CGFloat = 640.0
 
-    private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private lazy var ciContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false
+    ])
+    private lazy var blendFilter = CIFilter(name: "CIBlendWithMask")
     private lazy var sequenceHandler = VNSequenceRequestHandler()
     private lazy var segmentationRequest: VNGeneratePersonSegmentationRequest = {
         let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = .balanced
+        request.qualityLevel = .fast
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8
         return request
     }()
@@ -99,6 +106,13 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
             return
         }
 
+        // Throttle Vision + CoreImage compositing to ~24 fps so 60 fps webcams don't burn redundant CPU/GPU.
+        let now = CACurrentMediaTime()
+        guard now - lastSegmentationTime >= Self.minSegmentationInterval else {
+            return
+        }
+        lastSegmentationTime = now
+
         do {
             try sequenceHandler.perform([segmentationRequest], on: pixelBuffer, orientation: .up)
         } catch {
@@ -109,8 +123,16 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
             return
         }
 
-        let inputImage = CIImage(cvPixelBuffer: pixelBuffer)
+        var inputImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let rawExtent = inputImage.extent
+        let maxSide = max(rawExtent.width, rawExtent.height)
+        if maxSide > Self.maxSegmentedDimension {
+            let downscale = Self.maxSegmentedDimension / maxSide
+            inputImage = inputImage.transformed(by: CGAffineTransform(scaleX: downscale, y: downscale))
+        }
         let extent = inputImage.extent
+        guard extent.width > 0, extent.height > 0 else { return }
+
         let maskImage = CIImage(cvPixelBuffer: maskPixelBuffer)
         let maskExtent = maskImage.extent
         guard maskExtent.width > 0, maskExtent.height > 0 else { return }
@@ -126,13 +148,18 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
         case .transparentCutout:
             backgroundImage = CIImage.empty()
         case .blurredBackground:
-            backgroundImage = inputImage
+            // Downscale by 0.25x before Gaussian blur (~16x fewer blur taps, identical smooth bokeh).
+            let quarter = inputImage.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+            let blurredQuarter = quarter
                 .clampedToExtent()
-                .applyingGaussianBlur(sigma: 18.0)
+                .applyingGaussianBlur(sigma: 4.5)
+                .cropped(to: quarter.extent)
+            backgroundImage = blurredQuarter
+                .transformed(by: CGAffineTransform(scaleX: 4.0, y: 4.0))
                 .cropped(to: extent)
         }
 
-        guard let blendFilter = CIFilter(name: "CIBlendWithMask") else { return }
+        guard let blendFilter else { return }
         blendFilter.setValue(inputImage, forKey: kCIInputImageKey)
         blendFilter.setValue(backgroundImage, forKey: kCIInputBackgroundImageKey)
         blendFilter.setValue(scaledMask, forKey: kCIInputMaskImageKey)
@@ -162,8 +189,11 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
             }
 
             self.session.beginConfiguration()
-            if self.session.canSetSessionPreset(.high) {
-                self.session.sessionPreset = .high
+            // Prefer lightweight capture presets suited for floating overlays (~540p/480p/720p)
+            // instead of .high (1080p/4K), dramatically lowering CPU/GPU & Video Effects overhead.
+            let preferredPresets: [AVCaptureSession.Preset] = [.iFrame960x540, .medium, .vga640x480, .hd1280x720]
+            if let chosenPreset = preferredPresets.first(where: { self.session.canSetSessionPreset($0) }) {
+                self.session.sessionPreset = chosenPreset
             }
             for existing in self.session.inputs {
                 self.session.removeInput(existing)
@@ -186,6 +216,9 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
             }
 
             self.session.commitConfiguration()
+
+            // Cap capture frame rate to 30 fps when supported so 60 fps webcams don't double CPU load.
+            Self.capFrameRate(of: device, maxFPS: 30)
 
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -216,6 +249,21 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
         }
         session.commitConfiguration()
         currentDeviceID = nil
+    }
+
+    private static func capFrameRate(of device: AVCaptureDevice, maxFPS: Int32) {
+        let targetDuration = CMTime(value: 1, timescale: maxFPS)
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        guard ranges.contains(where: { $0.minFrameDuration <= targetDuration && targetDuration <= $0.maxFrameDuration }) else {
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            device.activeVideoMinFrameDuration = targetDuration
+            device.unlockForConfiguration()
+        } catch {
+            // Non-fatal: some virtual or Continuity cameras lock frame rate externally.
+        }
     }
 
     private static func resolveDevice(id: String) -> AVCaptureDevice? {

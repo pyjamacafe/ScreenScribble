@@ -28,6 +28,9 @@ final class OverlayWindowManager {
     private var cameraHoverLocalMouseMonitor: Any?
     private var cameraHoverFlagsMonitor: Any?
     private var cameraHoverLocalFlagsMonitor: Any?
+    private var lastCameraHoverEvalTime: CFTimeInterval = 0
+    private var pendingCameraHoverFlush: DispatchWorkItem?
+    private static let cameraHoverCoalesceInterval: CFTimeInterval = 1.0 / 30.0
     private var hudOrderOutTask: Task<Void, Never>?
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
@@ -590,18 +593,18 @@ final class OverlayWindowManager {
                 cameraHoverMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
                     if Thread.isMainThread {
                         MainActor.assumeIsolated {
-                            self?.evaluateCameraHoverState()
+                            self?.coalesceCameraHoverEvaluation()
                         }
                     } else {
                         DispatchQueue.main.async { [weak self] in
-                            self?.evaluateCameraHoverState()
+                            self?.coalesceCameraHoverEvaluation()
                         }
                     }
                 }
             }
             if cameraHoverLocalMouseMonitor == nil {
                 cameraHoverLocalMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-                    self?.evaluateCameraHoverState()
+                    self?.coalesceCameraHoverEvaluation()
                     return event
                 }
             }
@@ -614,6 +617,8 @@ final class OverlayWindowManager {
                 NSEvent.removeMonitor(cameraHoverLocalMouseMonitor)
                 self.cameraHoverLocalMouseMonitor = nil
             }
+            pendingCameraHoverFlush?.cancel()
+            pendingCameraHoverFlush = nil
         }
 
         if hasVisibleCameras {
@@ -661,6 +666,31 @@ final class OverlayWindowManager {
             NSEvent.removeMonitor(cameraHoverLocalFlagsMonitor)
             self.cameraHoverLocalFlagsMonitor = nil
         }
+        pendingCameraHoverFlush?.cancel()
+        pendingCameraHoverFlush = nil
+    }
+
+    private func coalesceCameraHoverEvaluation() {
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastCameraHoverEvalTime
+        if elapsed >= Self.cameraHoverCoalesceInterval {
+            pendingCameraHoverFlush?.cancel()
+            pendingCameraHoverFlush = nil
+            lastCameraHoverEvalTime = now
+            evaluateCameraHoverState()
+            return
+        }
+
+        guard pendingCameraHoverFlush == nil else { return }
+        let delay = Self.cameraHoverCoalesceInterval - elapsed
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingCameraHoverFlush = nil
+            self.lastCameraHoverEvalTime = CACurrentMediaTime()
+            self.evaluateCameraHoverState()
+        }
+        pendingCameraHoverFlush = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func evaluateCameraHoverState() {

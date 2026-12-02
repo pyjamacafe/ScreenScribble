@@ -192,8 +192,11 @@ final class CameraOverlayContentView: NSView {
         self.sharpVideoHostView = NSView(frame: NSRect(origin: .zero, size: frame.size))
         self.sharpVideoHostView.wantsLayer = true
 
-        self.sharpPreviewLayer = AVCaptureVideoPreviewLayer(session: session)
+        self.sharpPreviewLayer = AVCaptureVideoPreviewLayer()
         self.sharpPreviewLayer.videoGravity = .resizeAspectFill
+        if profile.backgroundMode == .off {
+            self.sharpPreviewLayer.session = session
+        }
 
         self.segmentedLayer.contentsGravity = .resizeAspectFill
         self.segmentedLayer.masksToBounds = true
@@ -202,7 +205,7 @@ final class CameraOverlayContentView: NSView {
         self.hoverBlurView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
         self.hoverBlurView.material = .hudWindow
         self.hoverBlurView.blendingMode = .withinWindow
-        self.hoverBlurView.state = .active
+        self.hoverBlurView.state = .inactive
         self.hoverBlurView.wantsLayer = true
         self.hoverBlurView.alphaValue = 0
         self.hoverBlurView.isHidden = true
@@ -245,7 +248,9 @@ final class CameraOverlayContentView: NSView {
     func updateSession(_ newSession: AVCaptureSession) {
         guard session !== newSession else { return }
         session = newSession
-        sharpPreviewLayer.session = newSession
+        if profile.backgroundMode == .off {
+            sharpPreviewLayer.session = newSession
+        }
     }
 
     func updateSegmentedFrame(_ image: CGImage?) {
@@ -257,6 +262,7 @@ final class CameraOverlayContentView: NSView {
 
     func setHoverBlurVisible(_ visible: Bool, animated: Bool) {
         if visible {
+            hoverBlurView.state = .active
             hoverBlurView.isHidden = false
         }
         if animated {
@@ -267,11 +273,13 @@ final class CameraOverlayContentView: NSView {
                 Task { @MainActor in
                     guard let self, !visible else { return }
                     self.hoverBlurView.isHidden = true
+                    self.hoverBlurView.state = .inactive
                 }
             })
         } else {
             hoverBlurView.alphaValue = visible ? 0.72 : 0.0
             hoverBlurView.isHidden = !visible
+            hoverBlurView.state = visible ? .active : .inactive
         }
     }
 
@@ -300,7 +308,12 @@ final class CameraOverlayContentView: NSView {
         sharpPreviewLayer.transform = transform
         segmentedLayer.transform = transform
 
-        // Toggle live preview layer vs. segmented output layer
+        // Toggle live preview layer vs. segmented output layer, detaching preview session
+        // when segmentation is active so AVFoundation doesn't run a duplicate hidden stream.
+        let desiredPreviewSession: AVCaptureSession? = usesSegmentation ? nil : session
+        if sharpPreviewLayer.session !== desiredPreviewSession {
+            sharpPreviewLayer.session = desiredPreviewSession
+        }
         sharpPreviewLayer.isHidden = usesSegmentation
         segmentedLayer.isHidden = !usesSegmentation
 

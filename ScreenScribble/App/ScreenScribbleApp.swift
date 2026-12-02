@@ -5,6 +5,7 @@ import SwiftUI
 final class AppController {
     let state: SessionState
     let windowManager: OverlayWindowManager
+    let virtualDisplayManager = VirtualDisplayManager()
     let updateManager: UpdateManager
     let onboardingController = PermissionOnboardingWindowController()
     let updaterWindowController = UpdaterWindowController()
@@ -28,6 +29,47 @@ final class AppController {
 
         updater.checkOnLaunchIfNeeded()
         presentOnboardingOnFirstLaunchIfNeeded()
+    }
+
+    var areAllSubControlsEnabled: Bool {
+        state.isOverlayVisible
+            && state.showKeystrokes
+            && state.showCameraOverlay
+            && virtualDisplayManager.isActive
+    }
+
+    var isAnySubControlEnabled: Bool {
+        state.isOverlayVisible
+            || state.showKeystrokes
+            || state.showCameraOverlay
+            || virtualDisplayManager.isActive
+    }
+
+    /// Master switch that activates or deactivates all 4 presenter sub-controls together:
+    /// Virtual Display, Keystrokes, Camera Overlay, and Annotations.
+    func setAllSubControlsEnabled(_ enabled: Bool) {
+        if enabled {
+            if !virtualDisplayManager.isActive {
+                virtualDisplayManager.enable(
+                    preset: state.virtualDisplayPreset,
+                    autoMirror: state.virtualDisplayAutoMirror
+                )
+            }
+            state.showKeystrokes = true
+            state.showCameraOverlay = true
+            if !state.isOverlayVisible {
+                state.showOverlay()
+            }
+        } else {
+            if state.isOverlayVisible {
+                state.hideOverlay()
+            }
+            state.showKeystrokes = false
+            state.showCameraOverlay = false
+            if virtualDisplayManager.isActive {
+                virtualDisplayManager.disable()
+            }
+        }
     }
 
     private func presentOnboardingOnFirstLaunchIfNeeded() {
@@ -109,9 +151,29 @@ struct ScreenScribbleApp: App {
         return "Cameras (\(enabledCount)/\(total))"
     }
 
+    private func virtualDisplayMenuTitle(manager: VirtualDisplayManager) -> String {
+        if manager.isActive {
+            return "16:9 HiDPI Display (\(manager.activePreset.shortTitle))"
+        }
+        return "16:9 HiDPI Display"
+    }
+
     @ViewBuilder
     private var menuBarContent: some View {
         let state = controller.state
+
+        Toggle("Enable All Controls", isOn: Binding(
+            get: { controller.areAllSubControlsEnabled },
+            set: { controller.setAllSubControlsEnabled($0) }
+        ))
+
+        if controller.isAnySubControlEnabled && !controller.areAllSubControlsEnabled {
+            Button("Disable All Controls") {
+                controller.setAllSubControlsEnabled(false)
+            }
+        }
+
+        Divider()
 
         Button(state.isOverlayVisible ? "Hide Annotations" : "Start Annotating") {
             state.toggleOverlay()
@@ -349,6 +411,61 @@ struct ScreenScribbleApp: App {
             }
         }
 
+        Menu(virtualDisplayMenuTitle(manager: controller.virtualDisplayManager)) {
+            let vdManager = controller.virtualDisplayManager
+
+            Toggle("Enable 16:9 HiDPI Display", isOn: Binding(
+                get: { vdManager.isActive },
+                set: { enabled in
+                    if enabled {
+                        vdManager.enable(
+                            preset: state.virtualDisplayPreset,
+                            autoMirror: state.virtualDisplayAutoMirror
+                        )
+                    } else {
+                        vdManager.disable()
+                    }
+                }
+            ))
+
+            if let status = vdManager.statusSummary {
+                Text(status)
+            }
+
+            if let error = vdManager.lastError {
+                Text(error)
+            }
+
+            Divider()
+
+            ForEach(VirtualDisplayPreset.allCases) { preset in
+                Button {
+                    state.virtualDisplayPreset = preset
+                    if vdManager.isActive {
+                        vdManager.updatePreset(preset, autoMirror: state.virtualDisplayAutoMirror)
+                    }
+                } label: {
+                    HStack {
+                        Text(preset.menuTitle)
+                        if state.virtualDisplayPreset == preset {
+                            Spacer()
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Toggle("Auto-Mirror Mac Display", isOn: Binding(
+                get: { state.virtualDisplayAutoMirror },
+                set: { enabled in
+                    state.virtualDisplayAutoMirror = enabled
+                    vdManager.setAutoMirror(enabled)
+                }
+            ))
+        }
+
         Button("Clear Canvas") {
             state.clearCanvas()
         }
@@ -406,10 +523,12 @@ struct ScreenScribbleApp: App {
         .menuKeyboardShortcut(state.shortcut(for: .openSettings))
 
         Button("Restart ScreenScribble") {
+            controller.virtualDisplayManager.disable()
             AppRelauncher.relaunch()
         }
 
         Button("Quit ScreenScribble") {
+            controller.virtualDisplayManager.disable()
             NSApplication.shared.terminate(nil)
         }
         .menuKeyboardShortcut(state.shortcut(for: .quit))
