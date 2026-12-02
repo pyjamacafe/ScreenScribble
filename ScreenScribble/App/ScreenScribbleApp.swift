@@ -154,9 +154,9 @@ struct ScreenScribbleApp: App {
 
     private func virtualDisplayMenuTitle(manager: VirtualDisplayManager) -> String {
         if manager.isActive {
-            return "16:9 HiDPI Display (\(manager.activePreset.shortTitle))"
+            return "Virtual Screen (\(manager.activePreset.shortTitle))"
         }
-        return "16:9 HiDPI Display"
+        return "Virtual Screen"
     }
 
     @ViewBuilder
@@ -289,6 +289,62 @@ struct ScreenScribbleApp: App {
         }
         .disabled(!state.isAppEnabled)
 
+        Menu(virtualDisplayMenuTitle(manager: controller.virtualDisplayManager)) {
+            let vdManager = controller.virtualDisplayManager
+
+            Toggle("Enable Virtual Screen", isOn: Binding(
+                get: { vdManager.isActive },
+                set: { enabled in
+                    if enabled {
+                        vdManager.enable(
+                            preset: state.virtualDisplayPreset,
+                            autoMirror: state.virtualDisplayAutoMirror
+                        )
+                    } else {
+                        vdManager.disable()
+                    }
+                }
+            ))
+
+            if let status = vdManager.statusSummary {
+                Text(status)
+            }
+
+            if let error = vdManager.lastError {
+                Text(error)
+            }
+
+            Divider()
+
+            ForEach(VirtualDisplayPreset.allCases) { preset in
+                Button {
+                    state.virtualDisplayPreset = preset
+                    if vdManager.isActive {
+                        vdManager.updatePreset(preset, autoMirror: state.virtualDisplayAutoMirror)
+                    }
+                } label: {
+                    HStack {
+                        Text(preset.menuTitle)
+                        if state.virtualDisplayPreset == preset {
+                            Spacer()
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Toggle("Auto-Mirror Mac Display", isOn: Binding(
+                get: { state.virtualDisplayAutoMirror },
+                set: { enabled in
+                    state.virtualDisplayAutoMirror = enabled
+                    vdManager.setAutoMirror(enabled)
+                }
+            ))
+        }
+        .disabled(!state.isAppEnabled)
+
         Divider()
 
         Menu("Tool: \(state.activeTool.title)") {
@@ -409,62 +465,6 @@ struct ScreenScribbleApp: App {
                 }
             }
         }
-
-        Menu(virtualDisplayMenuTitle(manager: controller.virtualDisplayManager)) {
-            let vdManager = controller.virtualDisplayManager
-
-            Toggle("Enable 16:9 HiDPI Display", isOn: Binding(
-                get: { vdManager.isActive },
-                set: { enabled in
-                    if enabled {
-                        vdManager.enable(
-                            preset: state.virtualDisplayPreset,
-                            autoMirror: state.virtualDisplayAutoMirror
-                        )
-                    } else {
-                        vdManager.disable()
-                    }
-                }
-            ))
-
-            if let status = vdManager.statusSummary {
-                Text(status)
-            }
-
-            if let error = vdManager.lastError {
-                Text(error)
-            }
-
-            Divider()
-
-            ForEach(VirtualDisplayPreset.allCases) { preset in
-                Button {
-                    state.virtualDisplayPreset = preset
-                    if vdManager.isActive {
-                        vdManager.updatePreset(preset, autoMirror: state.virtualDisplayAutoMirror)
-                    }
-                } label: {
-                    HStack {
-                        Text(preset.menuTitle)
-                        if state.virtualDisplayPreset == preset {
-                            Spacer()
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Toggle("Auto-Mirror Mac Display", isOn: Binding(
-                get: { state.virtualDisplayAutoMirror },
-                set: { enabled in
-                    state.virtualDisplayAutoMirror = enabled
-                    vdManager.setAutoMirror(enabled)
-                }
-            ))
-        }
-        .disabled(!state.isAppEnabled)
 
         Button("Clear Canvas") {
             state.clearCanvas()
