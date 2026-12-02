@@ -15,7 +15,7 @@ final class ToolbarPanel: NSPanel {
             defer: false
         )
 
-        level = .statusBar
+        level = CanvasPanel.floatingOverlayLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear

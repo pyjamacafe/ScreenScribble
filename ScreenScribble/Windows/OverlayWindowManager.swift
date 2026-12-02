@@ -228,6 +228,7 @@ final class OverlayWindowManager {
 
         for (displayID, entry) in canvasPanels {
             entry.panel.ignoresMouseEvents = false
+            entry.panel.updateLevel(for: state.boardMode)
             entry.view.syncBoardMode()
             entry.view.syncVisualConfig()
 
@@ -792,6 +793,7 @@ final class OverlayWindowManager {
     private func syncAllCanvases() {
         let cursorLocation = NSEvent.mouseLocation
         for entry in canvasPanels.values {
+            entry.panel.updateLevel(for: state.boardMode)
             entry.view.syncBoardMode()
             entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
         }

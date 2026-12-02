@@ -17,7 +17,7 @@ final class KeystrokeHUDPanel: NSPanel {
             defer: false
         )
 
-        level = .statusBar
+        level = CanvasPanel.floatingOverlayLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear

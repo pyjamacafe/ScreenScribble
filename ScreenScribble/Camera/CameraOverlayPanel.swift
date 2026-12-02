@@ -42,8 +42,8 @@ final class CameraOverlayPanel: NSPanel {
             defer: false
         )
 
-        // Sit above regular & full-screen apps and above CanvasPanel (.mainMenu), so annotations draw underneath.
-        level = .statusBar
+        // Sit above regular & full-screen apps and above CanvasPanel (including Whiteboard/Blackboard mode).
+        level = CanvasPanel.floatingOverlayLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear

@@ -3,6 +3,13 @@ import AppKit
 /// Full-display transparent, borderless, non-activating NSPanel hosting the Core Animation canvas.
 /// Floats above regular and full-screen Spaces while staying just below the menu bar and floating toolbar.
 final class CanvasPanel: NSPanel {
+    /// Transparent annotation mode sits just below the macOS menu bar (`.statusBar`).
+    static let transparentLevel: NSWindow.Level = .mainMenu
+    /// Whiteboard / Blackboard mode sits 1 level above `.statusBar` so the macOS menu bar and Dock stay hidden behind the board.
+    static let boardLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+    /// Floating presenter overlays (Camera, Toolbar, Keystrokes) sit 1 level above the board.
+    static let floatingOverlayLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+
     var onKeyDown: ((NSEvent) -> Bool)?
 
     init(screenFrame: NSRect) {
@@ -13,8 +20,8 @@ final class CanvasPanel: NSPanel {
             defer: false
         )
 
-        // Sit above regular & full-screen app windows, just below menu bar (.statusBar) and ToolbarPanel.
-        level = .mainMenu
+        // Sit above regular & full-screen app windows, just below menu bar (.statusBar) in transparent mode.
+        level = Self.transparentLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
         // Barely non-zero alpha (rounds to 0 visually) ensures WindowServer never treats
@@ -26,6 +33,13 @@ final class CanvasPanel: NSPanel {
         isMovable = false
         acceptsMouseMovedEvents = false
         ignoresMouseEvents = false
+    }
+
+    func updateLevel(for boardMode: BoardMode) {
+        let targetLevel = (boardMode == .transparent) ? Self.transparentLevel : Self.boardLevel
+        if level != targetLevel {
+            level = targetLevel
+        }
     }
 
     override var canBecomeKey: Bool { !ignoresMouseEvents }
