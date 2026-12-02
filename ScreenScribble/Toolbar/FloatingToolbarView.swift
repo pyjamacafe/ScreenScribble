@@ -132,6 +132,9 @@ struct FloatingToolbarView: View {
             case .eraser:
                 activeDrawer = .none
                 state.selectTool(.eraser)
+            case .select:
+                activeDrawer = .none
+                state.selectTool(.select)
             case .focus:
                 activeDrawer = .none
                 state.toggleFocus()
@@ -425,10 +428,37 @@ struct FloatingToolbarView: View {
                 .onHover { updateHover(hoverKey, isHovering: $0) }
             }
 
+            Divider().frame(height: 18)
+
+            HStack(spacing: 4) {
+                ForEach(BoardPattern.allCases) { pattern in
+                    let patKey = "board-pattern-\(pattern.id)"
+                    let isPatHovered = hoveredID == patKey
+                    Button {
+                        state.boardPattern = pattern
+                    } label: {
+                        Image(systemName: pattern.symbolName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background {
+                                if state.boardPattern == pattern {
+                                    Circle().fill(Color.accentColor.opacity(isPatHovered ? 0.30 : 0.22))
+                                } else if isPatHovered {
+                                    Circle().fill(Color.primary.opacity(0.12))
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                    .onHover { updateHover(patKey, isHovering: $0) }
+                    .help("Background: \(pattern.title)")
+                }
+            }
+
             if state.hasBoardStrokes {
                 Divider().frame(height: 18)
 
-                let saveKey = "board-save-pdf"
+                let saveKey = "board-save-wb"
                 Button {
                     activeDrawer = .none
                     state.saveWhiteboardAsPDF()
@@ -436,7 +466,7 @@ struct FloatingToolbarView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.arrow.down")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("Save PDF")
+                        Text("Save .wb")
                             .font(.system(size: 12, weight: .medium))
                     }
                     .padding(.horizontal, 9)
@@ -450,7 +480,7 @@ struct FloatingToolbarView: View {
                 }
                 .buttonStyle(ToolbarPressButtonStyle())
                 .onHover { updateHover(saveKey, isHovering: $0) }
-                .help("Save Whiteboard as PDF…")
+                .help("Save Whiteboard (.wb)…")
 
                 let clearKey = "board-clear"
                 Button {
@@ -491,6 +521,7 @@ struct FloatingToolbarView: View {
         case .pen: return state.activePenSwiftUIColor
         case .sharpie: return state.sharpieColor.swiftUIColor
         case .eraser: return .pink
+        case .select: return .accentColor
         case .focus: return .indigo
         }
     }
@@ -504,6 +535,8 @@ struct FloatingToolbarView: View {
             return "Sharpie (\(key)) — Click again for color & persistent/timeout mode"
         case .eraser:
             return "Eraser (\(key)) — Selectively erase Pen & Sharpie strokes"
+        case .select:
+            return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
         case .focus:
             return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
         }

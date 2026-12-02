@@ -833,13 +833,28 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertEqual(canvas.boardStrokeCount, 1)
         XCTAssertEqual(canvas.boardPanOffset, CGPoint(x: -400, y: 250))
 
-        // Export whiteboard strokes to vector PDF
-        let pdfData = WhiteboardPDFExporter.exportPDFData(strokes: canvas.boardStrokes, boardMode: .whiteboard)
-        XCTAssertNotNil(pdfData)
-        if let pdfData {
-            let header = String(decoding: pdfData.prefix(5), as: UTF8.self)
-            XCTAssertEqual(header, "%PDF-")
-            XCTAssertGreaterThan(pdfData.count, 400)
+        // Export whiteboard strokes to Tissue Box .wb JSON format
+        let wbData = WhiteboardWBExporter.exportWBData(strokes: canvas.boardStrokes)
+        XCTAssertNotNil(wbData)
+        if let wbData {
+            let decoded = try? JSONDecoder().decode(WhiteboardWBExporter.WBDocument.self, from: wbData)
+            XCTAssertNotNil(decoded)
+            XCTAssertEqual(decoded?.strokes.count, 1)
+            XCTAssertEqual(decoded?.placedImages.count, 0)
+            XCTAssertEqual(decoded?.fills.count, 0)
+            XCTAssertEqual(decoded?.scenes.count, 0)
+            XCTAssertEqual(decoded?.shapes.count, 0)
+            XCTAssertEqual(decoded?.textLabels.count, 0)
+            if let firstStroke = decoded?.strokes.first {
+                XCTAssertEqual(firstStroke.presetIndex, -1)
+                XCTAssertFalse(firstStroke.isEraser)
+                XCTAssertFalse(firstStroke.isSharpie)
+                // Y-up (200 -> 260) flips to Y-down in Tissue Box coordinates (first point y > last point y)
+                XCTAssertGreaterThan(firstStroke.points.first?.y ?? 0, firstStroke.points.last?.y ?? 0)
+                // Origin normalized cleanly to margin (100, 100) even after panning to (-400, 250)
+                XCTAssertEqual(firstStroke.points.map(\.x).min() ?? 0, WhiteboardWBExporter.originMargin, accuracy: 0.01)
+                XCTAssertEqual(firstStroke.points.map(\.y).min() ?? 0, WhiteboardWBExporter.originMargin, accuracy: 0.01)
+            }
         }
 
         // Explicit clearBoard clears whiteboard and resets pan
@@ -878,5 +893,69 @@ final class StrokeModelTests: XCTestCase {
 
         reloaded.resetBoardPalette()
         XCTAssertEqual(reloaded.selectedBoardPaletteIndex, 0)
+    }
+
+    @MainActor
+    func testSelectionToolMovesDeletesWithUndoAndAutoSavesWBToDirectory() {
+        let suiteName = "com.screenscribble.tests.selectandautosave.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ScreenScribbleWB-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+        state.boardPattern = .ruled
+        state.whiteboardAutoSaveEnabled = true
+        state.whiteboardSaveDirectoryPath = tempDir.path
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Draw a stroke on Whiteboard
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 100), isStylus: false, timestamp: 1.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+        let originalMinX = canvas.boardStrokes[0].boundingBox.minX
+
+        // Marquee-select the stroke
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 80, y: 80), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 220, y: 120), isStylus: false, timestamp: 2.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.2)
+        XCTAssertTrue(canvas.hasSelection)
+        XCTAssertEqual(canvas.selectedStrokeIDs.count, 1)
+
+        // Drag inside selection box to move stroke by (+150, +60)
+        canvas.handlePointerDown(at: CGPoint(x: 150, y: 100), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 300, y: 160), isStylus: false, timestamp: 3.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.2)
+        XCTAssertEqual(canvas.boardStrokes[0].boundingBox.minX, originalMinX + 150, accuracy: 0.5)
+
+        // Undo reverses the move cleanly
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes[0].boundingBox.minX, originalMinX, accuracy: 0.5)
+
+        // Write .wb file into configured directory
+        let outURL = tempDir.appendingPathComponent("session-test.wb")
+        XCTAssertTrue(WhiteboardWBExporter.writeWBFile(strokes: canvas.boardStrokes, to: outURL))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path))
+
+        // Delete selected strokes removes only selected strokes and supports Undo
+        XCTAssertTrue(canvas.deleteSelectedStrokes())
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertFalse(canvas.hasSelection)
+
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+
+        // Reload SessionState verifies boardPattern and save directory persist
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.boardPattern, .ruled)
+        XCTAssertEqual(reloaded.resolvedWhiteboardSaveDirectoryURL.path, tempDir.path)
     }
 }

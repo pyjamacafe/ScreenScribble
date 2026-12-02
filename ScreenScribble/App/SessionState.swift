@@ -10,6 +10,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
     case pen
     case sharpie
     case eraser
+    case select
     case focus
 
     var id: String { rawValue }
@@ -19,6 +20,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         case .pen: return "Pen"
         case .sharpie: return "Sharpie"
         case .eraser: return "Eraser"
+        case .select: return "Select"
         case .focus: return "Focus"
         }
     }
@@ -30,6 +32,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         case .pen: return "pencil.tip"
         case .sharpie: return "highlighter"
         case .eraser: return "eraser.fill"
+        case .select: return "rectangle.dashed"
         case .focus: return "circle.dashed.inset.filled"
         }
     }
@@ -39,8 +42,42 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         case .pen: return "1"
         case .sharpie: return "2"
         case .eraser: return "3"
-        case .focus: return "4"
+        case .select: return "4"
+        case .focus: return "5"
         }
+    }
+}
+
+enum BoardPattern: String, CaseIterable, Identifiable, Codable, Sendable {
+    case dots
+    case grid
+    case ruled
+    case none
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dots: return "Dots"
+        case .grid: return "Grid"
+        case .ruled: return "Ruled"
+        case .none: return "None"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .dots: return "circle.grid.3x3"
+        case .grid: return "squareshape.split.3x3"
+        case .ruled: return "line.3.horizontal"
+        case .none: return "rectangle"
+        }
+    }
+
+    var next: BoardPattern {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .dots }
+        return all[(idx + 1) % all.count]
     }
 }
 
@@ -288,6 +325,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case pen
     case sharpie
     case eraser
+    case select
     case focus
     case toggleBoard
     case toggleToolbar
@@ -306,6 +344,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .pen: return "Pen Tool"
         case .sharpie: return "Sharpie Tool"
         case .eraser: return "Eraser Tool"
+        case .select: return "Selection Tool"
         case .focus: return "Toggle Focus Spotlight"
         case .toggleBoard: return "Toggle Whiteboard / Board"
         case .toggleToolbar: return "Toggle Floating Toolbar"
@@ -340,6 +379,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_S), carbonModifiers: 0)
         case .eraser:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_E), carbonModifiers: 0)
+        case .select:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: 0)
         case .focus:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_F), carbonModifiers: 0)
         case .toggleBoard:
@@ -360,6 +401,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .pen: return .pen
         case .sharpie: return .sharpie
         case .eraser: return .eraser
+        case .select: return .select
         case .focus: return .focus
         }
     }
@@ -593,6 +635,9 @@ final class SessionState {
         static let pencilOnlyDisplayIDs = "pencilOnlyDisplayIDs"
         static let diagnosticLoggingEnabled = "diagnosticLoggingEnabled"
         static let defaultBoardStyle = "defaultBoardStyle"
+        static let boardPattern = "boardPattern"
+        static let whiteboardAutoSaveEnabled = "whiteboardAutoSaveEnabled"
+        static let whiteboardSaveDirectoryPath = "whiteboardSaveDirectoryPath"
         static let globalHotkey = "globalHotkey"
         static let customShortcuts = "customShortcuts"
         static let excludedDisplayIDs = "excludedDisplayIDs"
@@ -772,6 +817,42 @@ final class SessionState {
             if normalized != preferredBoardStyle { preferredBoardStyle = normalized; return }
             defaults.set(preferredBoardStyle.rawValue, forKey: DefaultsKey.defaultBoardStyle)
         }
+    }
+
+    /// Background pattern rendered on Whiteboard / Blackboard (Dots, Grid, Ruled, or None).
+    var boardPattern: BoardPattern {
+        didSet {
+            defaults.set(boardPattern.rawValue, forKey: DefaultsKey.boardPattern)
+            onToolOrBoardChanged?()
+        }
+    }
+
+    /// Automatically saves each whiteboard session as a Tissue Box `.wb` file into `whiteboardSaveDirectoryPath`.
+    var whiteboardAutoSaveEnabled: Bool {
+        didSet {
+            defaults.set(whiteboardAutoSaveEnabled, forKey: DefaultsKey.whiteboardAutoSaveEnabled)
+        }
+    }
+
+    /// Dedicated directory where `.wb` whiteboard sessions are auto-saved (empty = default `~/Documents/ScreenScribble Whiteboards`).
+    var whiteboardSaveDirectoryPath: String {
+        didSet {
+            defaults.set(whiteboardSaveDirectoryPath, forKey: DefaultsKey.whiteboardSaveDirectoryPath)
+        }
+    }
+
+    static var defaultWhiteboardSaveDirectoryURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true)
+        return docs.appendingPathComponent("ScreenScribble Whiteboards", isDirectory: true)
+    }
+
+    var resolvedWhiteboardSaveDirectoryURL: URL {
+        let trimmed = whiteboardSaveDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return Self.defaultWhiteboardSaveDirectoryURL
+        }
+        return URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath, isDirectory: true)
     }
 
     /// Live list of connected displays (refreshed on screen configuration changes).
@@ -1006,6 +1087,13 @@ final class SessionState {
         self.diagnosticLoggingEnabled = defaults.bool(forKey: DefaultsKey.diagnosticLoggingEnabled)
         let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardMode.init(rawValue:))
         self.preferredBoardStyle = (savedBoard == .blackboard) ? .blackboard : .whiteboard
+        self.boardPattern = defaults.string(forKey: DefaultsKey.boardPattern).flatMap(BoardPattern.init(rawValue:)) ?? .dots
+        if defaults.object(forKey: DefaultsKey.whiteboardAutoSaveEnabled) != nil {
+            self.whiteboardAutoSaveEnabled = defaults.bool(forKey: DefaultsKey.whiteboardAutoSaveEnabled)
+        } else {
+            self.whiteboardAutoSaveEnabled = true
+        }
+        self.whiteboardSaveDirectoryPath = defaults.string(forKey: DefaultsKey.whiteboardSaveDirectoryPath) ?? ""
 
         let savedExcluded = defaults.stringArray(forKey: DefaultsKey.excludedDisplayIDs) ?? []
         self.excludedDisplayIDs = Set(savedExcluded)

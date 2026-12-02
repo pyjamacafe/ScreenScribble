@@ -305,8 +305,8 @@ final class SharpieStrokeLayer: CALayer {
 final class CommittedStroke {
     let id = UUID()
     let kind: StrokeKind
-    let points: [CGPoint]
-    let boundingBox: CGRect
+    private(set) var points: [CGPoint]
+    private(set) var boundingBox: CGRect
     let lineWidth: CGFloat
     let color: CGColor
     let layer: CALayer
@@ -348,5 +348,13 @@ final class CommittedStroke {
             sharpie.setPath(localPath)
             self.layer = sharpie
         }
+    }
+
+    /// Translates the stroke in world coordinates in O(1) GPU time (zero path re-rasterization).
+    func translate(by delta: CGPoint) {
+        guard abs(delta.x) > 0.0001 || abs(delta.y) > 0.0001 else { return }
+        points = points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) }
+        boundingBox = boundingBox.offsetBy(dx: delta.x, dy: delta.y)
+        layer.frame = boundingBox
     }
 }

@@ -3,6 +3,169 @@ import CoreGraphics
 import Foundation
 import UniformTypeIdentifiers
 
+// MARK: - Tissue Box Compatible `.wb` Exporter
+
+/// Exports ScreenScribble's infinite Whiteboard/Blackboard strokes to the portable `.wb` JSON format
+/// 100% compatible with macOS, iPadOS, and Web **Tissue Box** (`SaveData`).
+///
+/// Key format details matched to Tissue Box (`BoardStore.swift` / `DrawingModel.swift` / `wbCodec.ts`):
+/// - `CGPoint` encodes as `[x, y]` in **Y-down** canvas coordinates (ScreenScribble is Y-up, so Y is flipped).
+/// - `CodableColor` encodes as `{ "r": ..., "g": ..., "b": ..., "a": ... }` in sRGB.
+/// - `presetIndex = -1` ensures Tissue Box renders our exact custom pen color instead of substituting a preset.
+/// - `isSharpie = true` preserves Sharpie strokes natively in Tissue Box.
+@MainActor
+enum WhiteboardWBExporter {
+    struct WBCodableColor: Codable, Equatable, Sendable {
+        let r: Double
+        let g: Double
+        let b: Double
+        let a: Double
+    }
+
+    struct WBStroke: Codable, Equatable, Sendable {
+        let id: UUID
+        let points: [CGPoint]
+        let color: WBCodableColor
+        let lineWidth: CGFloat
+        let isEraser: Bool
+        let presetIndex: Int
+        let isCatmullRom: Bool
+        let isSharpie: Bool
+    }
+
+    struct WBEmptyRecord: Codable, Equatable, Sendable {}
+
+    struct WBDocument: Codable, Equatable, Sendable {
+        let strokes: [WBStroke]
+        let placedImages: [WBEmptyRecord]
+        let fills: [WBEmptyRecord]
+        let scenes: [WBEmptyRecord]
+        let shapes: [WBEmptyRecord]
+        let textLabels: [WBEmptyRecord]
+    }
+
+    static let originMargin: CGFloat = 100.0
+
+    /// Encodes committed board strokes into Tissue Box `.wb` JSON data with Y-down coordinates
+    /// normalized so even far-panned drawings open cleanly near `(100, 100)` in Tissue Box.
+    static func exportWBData(strokes: [CommittedStroke]) -> Data? {
+        let nonEmpty = strokes.filter { !$0.points.isEmpty }
+        guard !nonEmpty.isEmpty else { return nil }
+
+        var minX = CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        for stroke in nonEmpty {
+            for p in stroke.points {
+                if p.x < minX { minX = p.x }
+                if p.y > maxY { maxY = p.y }
+            }
+        }
+        guard minX.isFinite, maxY.isFinite else { return nil }
+
+        let wbStrokes: [WBStroke] = nonEmpty.map { stroke in
+            let nsColor = (NSColor(cgColor: stroke.color) ?? NSColor.black).usingColorSpace(.sRGB) ?? NSColor.black
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+            nsColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+
+            // Flip AppKit Y-up coordinates into Tissue Box Y-down canvas coordinates
+            let flippedPoints = stroke.points.map { p in
+                CGPoint(
+                    x: (p.x - minX) + originMargin,
+                    y: (maxY - p.y) + originMargin
+                )
+            }
+
+            return WBStroke(
+                id: stroke.id,
+                points: flippedPoints,
+                color: WBCodableColor(r: Double(r), g: Double(g), b: Double(b), a: Double(a)),
+                lineWidth: stroke.lineWidth,
+                isEraser: false,
+                presetIndex: -1,
+                isCatmullRom: false,
+                isSharpie: stroke.kind == .sharpie
+            )
+        }
+
+        let document = WBDocument(
+            strokes: wbStrokes,
+            placedImages: [],
+            fills: [],
+            scenes: [],
+            shapes: [],
+            textLabels: []
+        )
+
+        return try? JSONEncoder().encode(document)
+    }
+
+    static func defaultFileName(date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        return "ScreenScribble-Whiteboard-\(formatter.string(from: date)).wb"
+    }
+
+    /// Writes `.wb` JSON data atomically into `url`, creating parent directories automatically.
+    @discardableResult
+    static func writeWBFile(strokes: [CommittedStroke], to url: URL) -> Bool {
+        guard let data = exportWBData(strokes: strokes) else { return false }
+        let directory = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Presents a native macOS Save Panel to write the whiteboard as a Tissue Box `.wb` file.
+    /// Returns `true` if the user saved the file, `false` if cancelled or failed.
+    @discardableResult
+    static func presentSavePanel(strokes: [CommittedStroke]) -> Bool {
+        guard let data = exportWBData(strokes: strokes) else {
+            return false
+        }
+
+        let wbType = UTType(filenameExtension: "wb") ?? .json
+        let panel = NSSavePanel()
+        panel.title = "Save Whiteboard (.wb)"
+        panel.prompt = "Save"
+        panel.allowedContentTypes = [wbType]
+        panel.allowsOtherFileTypes = true
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = defaultFileName()
+
+        let previousPolicy = NSApplication.shared.activationPolicy()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate()
+        }
+        defer {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+               previousPolicy == .accessory {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
+        }
+
+        guard panel.runModal() == .OK, var url = panel.url else {
+            return false
+        }
+        if url.pathExtension.lowercased() != "wb" {
+            url.appendPathExtension("wb")
+        }
+
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.runModal()
+            return false
+        }
+    }
+}
+
 /// Renders infinite-canvas Whiteboard / Blackboard strokes to a crisp, resolution-independent vector PDF.
 @MainActor
 enum WhiteboardPDFExporter {

@@ -32,16 +32,14 @@ final class AppController {
     }
 
     /// Master power switch for ScreenScribble.
-    /// - Disabling offers to save the whiteboard as a PDF if it has drawings, snapshots the active state
+    /// - Disabling quietly auto-saves the whiteboard `.wb` session (no modal prompt), snapshots the active state
     ///   of Annotations, Keystrokes, Camera Overlay, and Virtual Display, then deactivates them all and suspends hotkeys.
     /// - Re-enabling restores each tool to its exact last saved state and re-arms global hotkeys.
     func setAppEnabled(_ enabled: Bool) {
         guard enabled != state.isAppEnabled else { return }
 
         if !enabled {
-            guard confirmWhiteboardSaveBeforeEnding(reason: "disabling ScreenScribble") else {
-                return
-            }
+            windowManager.flushWhiteboardAutoSave(rotateSession: true)
             state.savedSubControlState = SavedSubControlState(
                 annotations: state.isOverlayVisible,
                 keystrokes: state.showKeystrokes,
@@ -50,7 +48,7 @@ final class AppController {
             )
             state.isAppEnabled = false
             windowManager.hideOverlay(suppressAutoClear: true)
-            windowManager.clearWhiteboard(recordUndo: false)
+            windowManager.clearWhiteboard(recordUndo: false, saveBeforeClearing: false)
             state.showKeystrokes = false
             state.showCameraOverlay = false
             if virtualDisplayManager.isActive {
@@ -77,51 +75,17 @@ final class AppController {
         }
     }
 
-    /// Offers to save the whiteboard as a PDF if drawings exist before terminating ScreenScribble.
+    /// Auto-saves the current whiteboard `.wb` session before terminating ScreenScribble (no prompt).
     func quitApplication() {
-        guard confirmWhiteboardSaveBeforeEnding(reason: "quitting ScreenScribble") else {
-            return
-        }
+        windowManager.flushWhiteboardAutoSave(rotateSession: true)
         virtualDisplayManager.disable()
         NSApplication.shared.terminate(nil)
     }
 
-    private func confirmWhiteboardSaveBeforeEnding(reason: String) -> Bool {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
-            return true
-        }
-        guard windowManager.hasBoardStrokes else {
-            return true
-        }
-
-        windowManager.hideOverlay(suppressAutoClear: true)
-
-        let previousPolicy = NSApplication.shared.activationPolicy()
-        NSApplication.shared.setActivationPolicy(.regular)
-        NSApplication.shared.activate()
-        defer {
-            if previousPolicy == .accessory {
-                NSApplication.shared.setActivationPolicy(.accessory)
-            }
-        }
-
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Save Whiteboard as PDF?"
-        alert.informativeText = "Your whiteboard has unsaved drawings. Would you like to save them as a PDF before \(reason)?"
-        alert.addButton(withTitle: "Save as PDF…")
-        alert.addButton(withTitle: "Don't Save")
-        alert.addButton(withTitle: "Cancel")
-
-        let response = alert.runModal()
-        switch response {
-        case .alertFirstButtonReturn:
-            return windowManager.saveWhiteboardAsPDF()
-        case .alertSecondButtonReturn:
-            return true
-        default:
-            return false
-        }
+    func openWhiteboardsFolder() {
+        let dir = state.resolvedWhiteboardSaveDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     private func presentOnboardingOnFirstLaunchIfNeeded() {
@@ -515,10 +479,33 @@ struct ScreenScribbleApp: App {
 
             Divider()
 
-            Button("Save Whiteboard as PDF…") {
+            Menu("Background Pattern: \(state.boardPattern.title)") {
+                ForEach(BoardPattern.allCases) { pattern in
+                    Button {
+                        state.boardPattern = pattern
+                    } label: {
+                        HStack {
+                            Image(systemName: pattern.symbolName)
+                            Text(pattern.title)
+                            if state.boardPattern == pattern {
+                                Spacer()
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Save Whiteboard As (.wb)…") {
                 state.saveWhiteboardAsPDF()
             }
             .disabled(!state.hasBoardStrokes)
+
+            Button("Open Whiteboards Folder…") {
+                controller.openWhiteboardsFolder()
+            }
 
             Button("Clear Whiteboard") {
                 state.clearWhiteboard()

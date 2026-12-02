@@ -16,6 +16,8 @@ enum ToolCursorFactory {
             return sharpieCursor(color: state.sharpieColor)
         case .eraser:
             return .disappearingItem
+        case .select:
+            return .crosshair
         case .focus:
             return .arrow
         }

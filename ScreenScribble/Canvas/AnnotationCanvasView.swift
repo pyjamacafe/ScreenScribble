@@ -12,6 +12,7 @@ final class AnnotationCanvasView: NSView {
     private enum UndoAction {
         case addStroke(CommittedStroke)
         case eraseStrokes([(stroke: CommittedStroke, index: Int)])
+        case moveStrokes(strokeIDs: Set<UUID>, delta: CGPoint)
         case clearAll([CommittedStroke])
     }
 
@@ -35,15 +36,24 @@ final class AnnotationCanvasView: NSView {
     private let boardSurface = SurfaceStorage()
     private let activePenLayer = CAShapeLayer()
     private let activeSharpieLayer = SharpieStrokeLayer()
+    private let selectionOverlayLayer = CAShapeLayer()
+    private let selectionMarqueeLayer = CAShapeLayer()
     private let focusSpotlightLayer = FocusSpotlightLayer()
 
     // Infinite whiteboard pan state
     private static let boardGridSpacing: CGFloat = 32.0
     private(set) var boardPanOffset: CGPoint = .zero
-    private var lastGridBoardMode: BoardMode?
-    private var isSpacePanHeld: Bool = false
+    private var lastGridSignature: String = ""
     private var isPanningBoard: Bool = false
     private var lastPanViewPoint: CGPoint?
+
+    // Selection tool state (world-space coordinates on active surface)
+    private(set) var selectedStrokeIDs: Set<UUID> = []
+    private var isMarqueeSelecting: Bool = false
+    private var marqueeStartWorldPoint: CGPoint?
+    private var isMovingSelection: Bool = false
+    private var lastMoveWorldPoint: CGPoint?
+    private var cumulativeMoveDelta: CGPoint = .zero
 
     private var isBoardSurfaceActive: Bool {
         state.boardMode != .transparent
@@ -108,8 +118,10 @@ final class AnnotationCanvasView: NSView {
     var isStickyPencilLockEngaged: Bool { isStickyPencilLocked }
 
     private var isDrawingActive: Bool {
-        isDrawingPen || isDrawingSharpie || isErasing
+        isDrawingPen || isDrawingSharpie || isErasing || isMarqueeSelecting || isMovingSelection
     }
+
+    var hasSelection: Bool { !selectedStrokeIDs.isEmpty }
 
     private var isGestureActive: Bool {
         isDrawingActive || isTrackingFocus
@@ -204,6 +216,21 @@ final class AnnotationCanvasView: NSView {
         activeSharpieLayer.actions = noLayerActions
         root.addSublayer(activeSharpieLayer)
 
+        // 4b. Selection bounding box & marquee layers (transformed with active surface)
+        selectionOverlayLayer.actions = noLayerActions
+        selectionOverlayLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
+        selectionOverlayLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+        selectionOverlayLayer.lineWidth = 1.5
+        selectionOverlayLayer.lineDashPattern = [6, 4]
+        root.addSublayer(selectionOverlayLayer)
+
+        selectionMarqueeLayer.actions = noLayerActions
+        selectionMarqueeLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+        selectionMarqueeLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+        selectionMarqueeLayer.lineWidth = 1.25
+        selectionMarqueeLayer.lineDashPattern = [4, 3]
+        root.addSublayer(selectionMarqueeLayer)
+
         // 5. Focus spotlight layer (5-layer GPU cutout, always in view coordinates)
         root.addSublayer(focusSpotlightLayer)
 
@@ -240,6 +267,8 @@ final class AnnotationCanvasView: NSView {
         boardSurface.fadingSharpiesLayer.frame = bounds
         activePenLayer.frame = bounds
         activeSharpieLayer.frame = bounds
+        selectionOverlayLayer.frame = bounds
+        selectionMarqueeLayer.frame = bounds
         focusSpotlightLayer.frame = bounds
         focusSpotlightLayer.relayoutIfActive()
         applyBoardPanTransform()
@@ -252,11 +281,9 @@ final class AnnotationCanvasView: NSView {
         if isDrawingActive {
             finishActiveGestureIfNeeded()
         }
+        clearSelection()
         isPanningBoard = false
         lastPanViewPoint = nil
-        if !isBoardSurfaceActive {
-            isSpacePanHeld = false
-        }
 
         let isBoard = isBoardSurfaceActive
         CATransaction.begin()
@@ -268,7 +295,7 @@ final class AnnotationCanvasView: NSView {
         case .whiteboard, .blackboard:
             boardLayer.backgroundColor = state.boardMode.cgColor
             boardLayer.opacity = 1
-            boardGridLayer.isHidden = false
+            boardGridLayer.isHidden = (state.boardPattern == .none)
             updateBoardGridPatternIfNeeded()
         }
         screenSurface.committedStrokesLayer.isHidden = isBoard
@@ -280,23 +307,56 @@ final class AnnotationCanvasView: NSView {
     }
 
     private func updateBoardGridPatternIfNeeded() {
-        guard lastGridBoardMode != state.boardMode else { return }
-        lastGridBoardMode = state.boardMode
+        let pattern = state.boardPattern
+        let signature = "\(state.boardMode.rawValue)_\(pattern.rawValue)"
+        guard lastGridSignature != signature else { return }
+        lastGridSignature = signature
+
+        guard pattern != .none else {
+            boardGridLayer.backgroundColor = NSColor.clear.cgColor
+            return
+        }
+
         let spacing = Self.boardGridSpacing
-        let dotColor: NSColor = (state.boardMode == .blackboard)
-            ? NSColor(white: 1.0, alpha: 0.11)
-            : NSColor(white: 0.0, alpha: 0.09)
+        let isDark = (state.boardMode == .blackboard)
+        let inkColor: NSColor = isDark
+            ? NSColor(white: 1.0, alpha: pattern == .dots ? 0.13 : 0.08)
+            : NSColor(white: 0.0, alpha: pattern == .dots ? 0.11 : 0.07)
 
         let tile = NSImage(size: NSSize(width: spacing, height: spacing), flipped: false) { rect in
-            dotColor.setFill()
-            let dotSize: CGFloat = 2.0
-            let dotRect = NSRect(
-                x: (rect.width - dotSize) * 0.5,
-                y: (rect.height - dotSize) * 0.5,
-                width: dotSize,
-                height: dotSize
-            )
-            NSBezierPath(ovalIn: dotRect).fill()
+            switch pattern {
+            case .dots:
+                inkColor.setFill()
+                let dotSize: CGFloat = 2.0
+                let dotRect = NSRect(
+                    x: (rect.width - dotSize) * 0.5,
+                    y: (rect.height - dotSize) * 0.5,
+                    width: dotSize,
+                    height: dotSize
+                )
+                NSBezierPath(ovalIn: dotRect).fill()
+
+            case .grid:
+                inkColor.setStroke()
+                let path = NSBezierPath()
+                path.lineWidth = 0.75
+                path.move(to: NSPoint(x: 0.375, y: 0))
+                path.line(to: NSPoint(x: 0.375, y: rect.height))
+                path.move(to: NSPoint(x: 0, y: 0.375))
+                path.line(to: NSPoint(x: rect.width, y: 0.375))
+                path.stroke()
+
+            case .ruled:
+                inkColor.setStroke()
+                let path = NSBezierPath()
+                path.lineWidth = 0.75
+                path.move(to: NSPoint(x: 0, y: 0.375))
+                path.line(to: NSPoint(x: rect.width, y: 0.375))
+                path.stroke()
+
+            case .none:
+                break
+            }
             return true
         }
         boardGridLayer.backgroundColor = NSColor(patternImage: tile).cgColor
@@ -309,6 +369,8 @@ final class AnnotationCanvasView: NSView {
         let activeTransform = isBoardSurfaceActive ? boardTransform : CATransform3DIdentity
         activePenLayer.transform = activeTransform
         activeSharpieLayer.transform = activeTransform
+        selectionOverlayLayer.transform = activeTransform
+        selectionMarqueeLayer.transform = activeTransform
 
         // Wrap the subtle dot grid modulo `boardGridSpacing` so it pans infinitely with zero memory growth.
         let spacing = Self.boardGridSpacing
@@ -338,17 +400,6 @@ final class AnnotationCanvasView: NSView {
         CATransaction.commit()
     }
 
-    func setSpacePanHeld(_ held: Bool) {
-        let effective = held && isBoardSurfaceActive
-        guard effective != isSpacePanHeld else { return }
-        isSpacePanHeld = effective
-        if !effective && isPanningBoard {
-            isPanningBoard = false
-            lastPanViewPoint = nil
-        }
-        applyCursorIfPointerInside()
-    }
-
     private func canvasPoint(from viewPoint: CGPoint) -> CGPoint {
         let offset = currentPanOffset
         return CGPoint(x: viewPoint.x - offset.x, y: viewPoint.y - offset.y)
@@ -368,6 +419,9 @@ final class AnnotationCanvasView: NSView {
     }
 
     func syncToolAndFocusState(cursorScreenPoint: NSPoint) {
+        if state.activeTool != .select && !selectedStrokeIDs.isEmpty {
+            clearSelection()
+        }
         let isInteractive = state.isOverlayVisible
         let shouldShowFocus = isInteractive && state.activeTool == .focus
         updateCursorTrackingArea(enabled: isInteractive)
@@ -409,7 +463,12 @@ final class AnnotationCanvasView: NSView {
         isDrawingSharpie = false
         isErasing = false
         isTrackingFocus = false
-        isSpacePanHeld = false
+        isMarqueeSelecting = false
+        isMovingSelection = false
+        marqueeStartWorldPoint = nil
+        lastMoveWorldPoint = nil
+        cumulativeMoveDelta = .zero
+        clearSelection()
         isPanningBoard = false
         lastPanViewPoint = nil
         activeGestureIsStylus = false
@@ -479,9 +538,65 @@ final class AnnotationCanvasView: NSView {
         removeAllFadingSharpies(in: surface)
         activePenLayer.path = nil
         activeSharpieLayer.setPath(nil)
+        clearSelection()
         CATransaction.commit()
 
         onHistoryStateChanged?()
+    }
+
+    func clearSelection() {
+        selectedStrokeIDs.removeAll()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        selectionOverlayLayer.path = nil
+        selectionMarqueeLayer.path = nil
+        CATransaction.commit()
+    }
+
+    @discardableResult
+    func deleteSelectedStrokes() -> Bool {
+        guard !selectedStrokeIDs.isEmpty else { return false }
+        let surface = activeSurface
+        var removedBatch: [(stroke: CommittedStroke, index: Int)] = []
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for idx in surface.strokes.indices.reversed() {
+            let stroke = surface.strokes[idx]
+            if selectedStrokeIDs.contains(stroke.id) {
+                surface.strokes.remove(at: idx)
+                stroke.layer.removeFromSuperlayer()
+                removedBatch.append((stroke: stroke, index: idx))
+            }
+        }
+        CATransaction.commit()
+
+        clearSelection()
+        guard !removedBatch.isEmpty else { return false }
+        surface.undoStack.append(.eraseStrokes(removedBatch))
+        surface.redoStack.removeAll()
+        onHistoryStateChanged?()
+        return true
+    }
+
+    private func selectionBoundingBox(in surface: SurfaceStorage) -> CGRect? {
+        var unionRect = CGRect.null
+        for stroke in surface.strokes where selectedStrokeIDs.contains(stroke.id) {
+            unionRect = unionRect.union(stroke.boundingBox)
+        }
+        return unionRect.isNull ? nil : unionRect
+    }
+
+    private func updateSelectionOverlayPath() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let box = selectionBoundingBox(in: activeSurface) {
+            let padded = box.insetBy(dx: -6, dy: -6)
+            selectionOverlayLayer.path = CGPath(roundedRect: padded, cornerWidth: 6, cornerHeight: 6, transform: nil)
+        } else {
+            selectionOverlayLayer.path = nil
+        }
+        CATransaction.commit()
     }
 
     func undo() {
@@ -495,11 +610,17 @@ final class AnnotationCanvasView: NSView {
             if let idx = surface.strokes.lastIndex(where: { $0.id == stroke.id }) {
                 surface.strokes.remove(at: idx)
             }
+            selectedStrokeIDs.remove(stroke.id)
         case .eraseStrokes(let items):
             for item in items.sorted(by: { $0.index < $1.index }) {
                 let insertIdx = min(item.index, surface.strokes.count)
                 surface.strokes.insert(item.stroke, at: insertIdx)
                 surface.committedStrokesLayer.insertSublayer(item.stroke.layer, at: UInt32(insertIdx))
+            }
+        case .moveStrokes(let ids, let delta):
+            let reverse = CGPoint(x: -delta.x, y: -delta.y)
+            for stroke in surface.strokes where ids.contains(stroke.id) {
+                stroke.translate(by: reverse)
             }
         case .clearAll(let previous):
             for stroke in previous {
@@ -509,6 +630,7 @@ final class AnnotationCanvasView: NSView {
         }
         CATransaction.commit()
 
+        updateSelectionOverlayPath()
         surface.redoStack.append(action)
         onHistoryStateChanged?()
     }
@@ -528,14 +650,21 @@ final class AnnotationCanvasView: NSView {
                 item.stroke.layer.removeFromSuperlayer()
             }
             surface.strokes.removeAll { ids.contains($0.id) }
+            selectedStrokeIDs.subtract(ids)
+        case .moveStrokes(let ids, let delta):
+            for stroke in surface.strokes where ids.contains(stroke.id) {
+                stroke.translate(by: delta)
+            }
         case .clearAll:
             for stroke in surface.strokes {
                 stroke.layer.removeFromSuperlayer()
             }
             surface.strokes.removeAll(keepingCapacity: true)
+            clearSelection()
         }
         CATransaction.commit()
 
+        updateSelectionOverlayPath()
         surface.undoStack.append(action)
         onHistoryStateChanged?()
     }
@@ -559,9 +688,6 @@ final class AnnotationCanvasView: NSView {
     private func activeCursor() -> NSCursor {
         if isPanningBoard {
             return .closedHand
-        }
-        if isSpacePanHeld && isBoardSurfaceActive {
-            return .openHand
         }
         return ToolCursorFactory.cursor(for: state)
     }
@@ -665,6 +791,25 @@ final class AnnotationCanvasView: NSView {
                 pendingErasedBatch.removeAll(keepingCapacity: true)
                 onHistoryStateChanged?()
             }
+        } else if isMovingSelection {
+            isMovingSelection = false
+            lastMoveWorldPoint = nil
+            let delta = cumulativeMoveDelta
+            cumulativeMoveDelta = .zero
+            if !selectedStrokeIDs.isEmpty, hypot(delta.x, delta.y) > 0.5 {
+                let surface = activeSurface
+                surface.undoStack.append(.moveStrokes(strokeIDs: selectedStrokeIDs, delta: delta))
+                surface.redoStack.removeAll()
+                onHistoryStateChanged?()
+            }
+        } else if isMarqueeSelecting {
+            isMarqueeSelecting = false
+            marqueeStartWorldPoint = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            selectionMarqueeLayer.path = nil
+            CATransaction.commit()
+            updateSelectionOverlayPath()
         }
     }
 
@@ -900,37 +1045,15 @@ final class AnnotationCanvasView: NSView {
             window.makeKey()
         }
         let pt = convert(event.locationInWindow, from: nil)
-        if isSpacePanHeld && isBoardSurfaceActive {
-            if isDrawingActive {
-                finishActiveGestureIfNeeded()
-            }
-            isPanningBoard = true
-            lastPanViewPoint = pt
-            applyCursorIfPointerInside()
-            return
-        }
         handlePointerDown(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     override func mouseDragged(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if isPanningBoard {
-            if let last = lastPanViewPoint {
-                panBoard(by: CGPoint(x: pt.x - last.x, y: pt.y - last.y))
-            }
-            lastPanViewPoint = pt
-            return
-        }
         handlePointerDragged(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     override func mouseUp(with event: NSEvent) {
-        if isPanningBoard {
-            isPanningBoard = false
-            lastPanViewPoint = nil
-            applyCursorIfPointerInside()
-            return
-        }
         handlePointerUp(isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
@@ -1052,6 +1175,42 @@ final class AnnotationCanvasView: NSView {
             eraseStrokes(from: start, to: worldPt)
             lastEraserPoint = worldPt
 
+        case .select:
+            let worldPt = canvasPoint(from: pt)
+            if isMovingSelection {
+                if let last = lastMoveWorldPoint {
+                    let delta = CGPoint(x: worldPt.x - last.x, y: worldPt.y - last.y)
+                    if abs(delta.x) > 0.01 || abs(delta.y) > 0.01 {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        for stroke in activeSurface.strokes where selectedStrokeIDs.contains(stroke.id) {
+                            stroke.translate(by: delta)
+                        }
+                        CATransaction.commit()
+                        cumulativeMoveDelta = CGPoint(x: cumulativeMoveDelta.x + delta.x, y: cumulativeMoveDelta.y + delta.y)
+                        updateSelectionOverlayPath()
+                    }
+                }
+                lastMoveWorldPoint = worldPt
+            } else if isMarqueeSelecting, let start = marqueeStartWorldPoint {
+                let marqueeRect = CGRect(
+                    x: min(start.x, worldPt.x),
+                    y: min(start.y, worldPt.y),
+                    width: abs(worldPt.x - start.x),
+                    height: abs(worldPt.y - start.y)
+                )
+                selectedStrokeIDs = Set(
+                    activeSurface.strokes
+                        .filter { $0.boundingBox.intersects(marqueeRect) }
+                        .map(\.id)
+                )
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                selectionMarqueeLayer.path = CGPath(rect: marqueeRect, transform: nil)
+                CATransaction.commit()
+                updateSelectionOverlayPath()
+            }
+
         case .focus:
             if !isTrackingFocus {
                 beginStroke(at: pt, isStylus: isStylus, timestamp: timestamp)
@@ -1142,6 +1301,36 @@ final class AnnotationCanvasView: NSView {
             lastEraserPoint = worldPt
             pendingErasedBatch.removeAll(keepingCapacity: true)
             eraseStrokes(from: worldPt, to: worldPt)
+
+        case .select:
+            let worldPt = canvasPoint(from: pt)
+            let surface = activeSurface
+            if !selectedStrokeIDs.isEmpty,
+               let box = selectionBoundingBox(in: surface)?.insetBy(dx: -8, dy: -8),
+               box.contains(worldPt) {
+                isMovingSelection = true
+                lastMoveWorldPoint = worldPt
+                cumulativeMoveDelta = .zero
+            } else if let hitStroke = surface.strokes.last(where: { stroke in
+                StrokeGeometry.hitsPolylineAlongSegment(
+                    points: stroke.points,
+                    boundingBox: stroke.boundingBox,
+                    strokeWidth: stroke.lineWidth,
+                    from: worldPt,
+                    to: worldPt,
+                    eraserRadius: 10.0
+                )
+            }) {
+                selectedStrokeIDs = [hitStroke.id]
+                updateSelectionOverlayPath()
+                isMovingSelection = true
+                lastMoveWorldPoint = worldPt
+                cumulativeMoveDelta = .zero
+            } else {
+                clearSelection()
+                isMarqueeSelecting = true
+                marqueeStartWorldPoint = worldPt
+            }
 
         case .focus:
             isTrackingFocus = true

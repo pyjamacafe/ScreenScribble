@@ -39,6 +39,8 @@ final class OverlayWindowManager {
     private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval)?
     private var pendingGlobalFocusFlush: DispatchWorkItem?
     private static let focusCoalesceInterval: CFTimeInterval = 1.0 / 60.0
+    private var currentWhiteboardSessionFileName: String?
+    private var pendingWhiteboardAutoSave: DispatchWorkItem?
 
     init(state: SessionState) {
         self.state = state
@@ -375,9 +377,6 @@ final class OverlayWindowManager {
                 panel.onKeyDown = { [weak self] event in
                     self?.handleCanvasKeyEvent(event, on: id) ?? false
                 }
-                panel.onKeyUp = { [weak self] event in
-                    self?.handleCanvasKeyUpEvent(event, on: id) ?? false
-                }
                 canvasPanels[id] = (panel, canvasView)
             }
         }
@@ -403,6 +402,7 @@ final class OverlayWindowManager {
     private func syncKeystrokes(promptIfNeeded: Bool) {
         keystrokeStore.applyLimit(maxCount: state.keystrokeMaxCount)
         keystrokeMonitor.ignoredBundleIdentifiers = state.ignoredKeystrokeBundleIDs
+        keystrokeMonitor.ignoredBundlePaths = Set(state.keystrokeIgnoredApps.compactMap(\.bundlePath))
         keystrokeMonitor.shouldIgnoreEvent = { [weak self] event in
             guard let self else { return false }
             return KeystrokeMonitor.isScreenScribbleShortcut(
@@ -852,15 +852,65 @@ final class OverlayWindowManager {
         return canvasPanels.values.flatMap { $0.view.boardStrokes }
     }
 
-    func clearWhiteboard(recordUndo: Bool = false) {
+    func clearWhiteboard(recordUndo: Bool = false, saveBeforeClearing: Bool = true) {
+        if saveBeforeClearing {
+            // Save the completed session into its existing .wb file before clearing,
+            // then rotate so the next whiteboard session gets a fresh filename.
+            flushWhiteboardAutoSave(rotateSession: true)
+        }
         for entry in canvasPanels.values {
             entry.view.clearBoard(recordUndo: recordUndo)
         }
         refreshHistoryState()
     }
 
+    func scheduleWhiteboardAutoSave() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard state.whiteboardAutoSaveEnabled, hasBoardStrokes else { return }
+
+        pendingWhiteboardAutoSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.flushWhiteboardAutoSave(rotateSession: false)
+        }
+        pendingWhiteboardAutoSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    @discardableResult
+    func flushWhiteboardAutoSave(rotateSession: Bool = false) -> URL? {
+        pendingWhiteboardAutoSave?.cancel()
+        pendingWhiteboardAutoSave = nil
+
+        guard state.whiteboardAutoSaveEnabled else {
+            if rotateSession { currentWhiteboardSessionFileName = nil }
+            return nil
+        }
+
+        let strokes = collectBoardStrokes()
+        guard !strokes.isEmpty else {
+            if rotateSession { currentWhiteboardSessionFileName = nil }
+            return nil
+        }
+
+        let fileName = currentWhiteboardSessionFileName ?? WhiteboardWBExporter.defaultFileName()
+        currentWhiteboardSessionFileName = fileName
+
+        let fileURL = state.resolvedWhiteboardSaveDirectoryURL.appendingPathComponent(fileName)
+        let ok = WhiteboardWBExporter.writeWBFile(strokes: strokes, to: fileURL)
+
+        if rotateSession {
+            currentWhiteboardSessionFileName = nil
+        }
+        return ok ? fileURL : nil
+    }
+
     @discardableResult
     func saveWhiteboardAsPDF() -> Bool {
+        saveWhiteboardAsWB()
+    }
+
+    @discardableResult
+    func saveWhiteboardAsWB() -> Bool {
         let strokes = collectBoardStrokes()
         guard !strokes.isEmpty else { return false }
 
@@ -869,8 +919,7 @@ final class OverlayWindowManager {
             hideOverlay(suppressAutoClear: true)
         }
 
-        let exportMode: BoardMode = (state.boardMode == .transparent) ? state.preferredBoardStyle : state.boardMode
-        let saved = WhiteboardPDFExporter.presentSavePanel(strokes: strokes, boardMode: exportMode)
+        let saved = WhiteboardWBExporter.presentSavePanel(strokes: strokes)
 
         if wasOverlayVisible {
             showOverlay()
@@ -911,6 +960,9 @@ final class OverlayWindowManager {
         state.hasBoardStrokes = canvasPanels.values.contains { $0.view.hasBoardStrokes }
         state.canUndo = canvasPanels.values.contains { $0.view.canUndo }
         state.canRedo = canvasPanels.values.contains { $0.view.canRedo }
+        if state.hasBoardStrokes {
+            scheduleWhiteboardAutoSave()
+        }
     }
 
     // MARK: - Keyboard Shortcuts on Active Overlay
@@ -937,6 +989,10 @@ final class OverlayWindowManager {
         }
         if state.shortcut(for: .eraser).matches(event: event) {
             state.selectTool(.eraser)
+            return true
+        }
+        if state.shortcut(for: .select).matches(event: event) {
+            state.selectTool(.select)
             return true
         }
         if state.shortcut(for: .focus).matches(event: event) {
@@ -978,20 +1034,21 @@ final class OverlayWindowManager {
             return false
         }
 
-        if event.keyCode == UInt16(kVK_Space), flags.isEmpty, state.boardMode != .transparent {
-            for entry in canvasPanels.values {
-                entry.view.setSpacePanHeld(true)
-            }
-            return true
-        }
-
         if event.keyCode == UInt16(kVK_Escape) {
+            if let active = activeCanvasView(), active.hasSelection {
+                active.clearSelection()
+                return true
+            }
             DiagnosticLogger.shared.log("overlay", "keyShortcut", details: "action=escapeHide display=\(displayID)")
             hideOverlay(suppressAutoClear: false)
             return true
         }
 
         if event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete) {
+            if let active = activeCanvasView(), active.deleteSelectedStrokes() {
+                refreshHistoryState()
+                return true
+            }
             clearAllCanvases()
             return true
         }
@@ -1044,16 +1101,6 @@ final class OverlayWindowManager {
         default:
             return false
         }
-    }
-
-    private func handleCanvasKeyUpEvent(_ event: NSEvent, on displayID: CGDirectDisplayID) -> Bool {
-        if event.keyCode == UInt16(kVK_Space) {
-            for entry in canvasPanels.values {
-                entry.view.setSpacePanHeld(false)
-            }
-            return true
-        }
-        return false
     }
 
     // MARK: - Screen Utilities

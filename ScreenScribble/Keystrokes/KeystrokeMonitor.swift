@@ -22,24 +22,44 @@ final class KeystrokeMonitor {
     @ObservationIgnored private var onKeystroke: (@MainActor (String) -> Void)?
     @ObservationIgnored private var lastEventTimestamp: TimeInterval = -1
     @ObservationIgnored var ignoredBundleIdentifiers: Set<String> = []
+    @ObservationIgnored var ignoredBundlePaths: Set<String> = []
     @ObservationIgnored var shouldIgnoreEvent: (@MainActor (NSEvent) -> Bool)?
 
     nonisolated static func shouldIgnoreKeystroke(
         frontmostBundleID: String?,
-        ignoredBundleIDs: Set<String>
+        frontmostBundlePath: String? = nil,
+        ignoredBundleIDs: Set<String>,
+        ignoredBundlePaths: Set<String> = []
     ) -> Bool {
-        guard let frontmostBundleID, !ignoredBundleIDs.isEmpty else { return false }
-        return ignoredBundleIDs.contains(frontmostBundleID)
+        if let frontmostBundleID, !ignoredBundleIDs.isEmpty {
+            let lowered = frontmostBundleID.lowercased()
+            if ignoredBundleIDs.contains(where: { $0.lowercased() == lowered }) {
+                return true
+            }
+        }
+        if let frontmostBundlePath, !ignoredBundlePaths.isEmpty {
+            for ignoredPath in ignoredBundlePaths where !ignoredPath.isEmpty {
+                if frontmostBundlePath == ignoredPath || frontmostBundlePath.hasPrefix(ignoredPath + "/") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
-    /// Returns `true` if the key event matches any ScreenScribble global shortcut (always ignored),
-    /// or any in-overlay ScreenScribble tool/canvas shortcut while the annotation overlay is visible.
+    /// Returns `true` if ScreenScribble's annotation overlay is currently active (all key presses ignored),
+    /// or if the key event matches any ScreenScribble global shortcut (always ignored).
     nonisolated static func isScreenScribbleShortcut(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
         isOverlayVisible: Bool,
         shortcuts: [ShortcutAction: KeyShortcut]
     ) -> Bool {
+        // When ScreenScribble's annotation/whiteboard screen is active, ignore ALL key presses.
+        if isOverlayVisible {
+            return true
+        }
+
         let relevantFlags = modifiers.intersection([.command, .shift, .option, .control])
         var carbonMods: UInt32 = 0
         if relevantFlags.contains(.command) { carbonMods |= UInt32(cmdKey) }
@@ -59,42 +79,6 @@ final class KeystrokeMonitor {
         for action in globalActions {
             let configured = shortcuts[action] ?? action.defaultShortcut
             if configured == pressed {
-                return true
-            }
-        }
-
-        // In-overlay shortcuts are ignored while ScreenScribble's annotation overlay is visible.
-        guard isOverlayVisible else { return false }
-
-        for action in ShortcutAction.allCases {
-            let configured = shortcuts[action] ?? action.defaultShortcut
-            if configured == pressed {
-                return true
-            }
-        }
-
-        // Built-in overlay-only keys (Esc, Undo/Redo, Clear, Width +/-, Focus [/], 0-9 colors/reset, Space pan)
-        if keyCode == UInt16(kVK_Escape)
-            || keyCode == UInt16(kVK_Delete)
-            || keyCode == UInt16(kVK_ForwardDelete) {
-            return true
-        }
-        if relevantFlags == .command || relevantFlags == [.command, .shift],
-           keyCode == UInt16(kVK_ANSI_Z) {
-            return true
-        }
-        if relevantFlags.isEmpty || relevantFlags == .shift {
-            let overlaySingleKeys: Set<UInt16> = [
-                UInt16(kVK_ANSI_Equal), UInt16(kVK_ANSI_KeypadPlus),
-                UInt16(kVK_ANSI_Minus), UInt16(kVK_ANSI_KeypadMinus),
-                UInt16(kVK_ANSI_LeftBracket), UInt16(kVK_ANSI_RightBracket),
-                UInt16(kVK_Space),
-                UInt16(kVK_ANSI_0), UInt16(kVK_ANSI_1), UInt16(kVK_ANSI_2),
-                UInt16(kVK_ANSI_3), UInt16(kVK_ANSI_4), UInt16(kVK_ANSI_5),
-                UInt16(kVK_ANSI_6), UInt16(kVK_ANSI_7), UInt16(kVK_ANSI_8),
-                UInt16(kVK_ANSI_9)
-            ]
-            if overlaySingleKeys.contains(keyCode) {
                 return true
             }
         }
@@ -228,9 +212,12 @@ final class KeystrokeMonitor {
 
     private func processNSEvent(_ event: NSEvent) {
         guard !IsSecureEventInputEnabled() else { return }
+        let frontApp = NSWorkspace.shared.frontmostApplication
         if Self.shouldIgnoreKeystroke(
-            frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-            ignoredBundleIDs: ignoredBundleIdentifiers
+            frontmostBundleID: frontApp?.bundleIdentifier,
+            frontmostBundlePath: frontApp?.bundleURL?.path,
+            ignoredBundleIDs: ignoredBundleIdentifiers,
+            ignoredBundlePaths: ignoredBundlePaths
         ) {
             return
         }

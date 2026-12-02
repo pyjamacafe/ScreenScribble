@@ -609,6 +609,55 @@ private struct ToolsSettingsPane: View {
                     }
                 }
 
+                Picker("Background Pattern", selection: $state.boardPattern) {
+                    ForEach(BoardPattern.allCases) { pattern in
+                        Text(pattern.title).tag(pattern)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle(isOn: $state.whiteboardAutoSaveEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-Save Whiteboards (.wb)")
+                        Text("Automatically preserves every whiteboard session as a Tissue Box .wb file with no prompts.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Whiteboards Folder")
+                        Text(state.resolvedWhiteboardSaveDirectoryURL.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Choose Whiteboards Auto-Save Folder"
+                        panel.prompt = "Select Folder"
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.canCreateDirectories = true
+                        panel.allowsMultipleSelection = false
+                        panel.directoryURL = state.resolvedWhiteboardSaveDirectoryURL
+                        if panel.runModal() == .OK, let url = panel.url {
+                            state.whiteboardSaveDirectoryPath = url.path
+                        }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Reveal") {
+                        let dir = state.resolvedWhiteboardSaveDirectoryURL
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(dir)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -1395,7 +1444,7 @@ private struct ShortcutsSettingsPane: View {
         .quit
     ]
     private let toolActions: [ShortcutAction] = [
-        .pen, .sharpie, .eraser, .focus,
+        .pen, .sharpie, .eraser, .select, .focus,
         .toggleBoard, .toggleToolbar, .clearCanvas
     ]
 
