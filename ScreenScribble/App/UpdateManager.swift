@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import Observation
+import SwiftUI
 
 // MARK: - SemVer & Checksum Parsing (Pure, Unit-Testable)
 
@@ -120,6 +121,7 @@ final class UpdateManager {
     private let session: URLSession
 
     var status: Status = .idle
+    var installProgress: Double? = nil
 
     var checkAutomatically: Bool {
         didSet { defaults.set(checkAutomatically, forKey: DefaultsKey.autoCheckUpdates) }
@@ -287,6 +289,7 @@ final class UpdateManager {
     /// strips quarantine xattr, swaps the installed `.app` atomically, and relaunches ScreenScribble.
     func installAndRelaunch(_ release: GitHubReleaseInfo) async {
         guard !isBusy else { return }
+        installProgress = 0.08
         status = .installing("Checking latest release…")
 
         // If a newer release shipped since this button was shown, jump directly to it instead of updating incrementally.
@@ -297,6 +300,7 @@ final class UpdateManager {
             targetRelease = release
         }
 
+        installProgress = 0.20
         status = .installing("Downloading \(targetRelease.tagName)…")
 
         let fm = FileManager.default
@@ -316,6 +320,7 @@ final class UpdateManager {
                 try fm.removeItem(at: zipDest)
             }
             try fm.moveItem(at: downloadedTempURL, to: zipDest)
+            installProgress = 0.62
 
             // 2. Verify SHA-256 checksum if SHA256.txt asset exists on the release
             if let checksumURL = targetRelease.checksumURL {
@@ -330,10 +335,12 @@ final class UpdateManager {
                     }
                 }
             }
+            installProgress = 0.76
 
             // 3. Extract archive using macOS ditto (preserves bundle signatures & symlinks)
             status = .installing("Extracting \(targetRelease.tagName)…")
             try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipDest.path, extractDir.path])
+            installProgress = 0.90
 
             let extractedApp = extractDir.appendingPathComponent("ScreenScribble.app", isDirectory: true)
             guard fm.fileExists(atPath: extractedApp.path) else {
@@ -366,6 +373,7 @@ final class UpdateManager {
             }
 
             // 6. Launch detached swap-and-relaunch helper and terminate current process
+            installProgress = 1.0
             status = .installing("Relaunching \(targetRelease.tagName)…")
             defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
             defaults.synchronize()
@@ -380,6 +388,7 @@ final class UpdateManager {
 
             NSApplication.shared.terminate(nil)
         } catch {
+            installProgress = nil
             defaults.removeObject(forKey: DefaultsKey.pendingUpdatedVersion)
             try? fm.removeItem(at: stagingDir)
             status = .failed(error.localizedDescription)
@@ -426,8 +435,7 @@ final class UpdateManager {
     }
 
     /// Shell script executed in a detached `nohup` subshell after the current app terminates.
-    /// Swaps the `.app` bundle, clears quarantine xattrs, resets stale ad-hoc TCC entries
-    /// (Accessibility / "Device Control and Data Access" and Input Monitoring / ListenEvent)
+    /// Swaps the `.app` bundle, clears quarantine xattrs, resets stale ad-hoc Accessibility TCC entries
     /// so the new version registers a clean toggleable entry on launch, then relaunches.
     static let swapScriptContents: String = """
     #!/bin/sh
@@ -453,7 +461,6 @@ final class UpdateManager {
       /usr/bin/xattr -cr "$DST" 2>/dev/null || true
       if [ -n "$BUNDLE_ID" ]; then
         /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
-        /usr/bin/tccutil reset ListenEvent "$BUNDLE_ID" 2>/dev/null || true
       fi
       /usr/bin/open -n "$DST"
       rm -rf "$STAGE"
@@ -510,6 +517,193 @@ final class UpdateManager {
                 return "Cannot write to \(dir). Download the update manually from GitHub Releases."
             case .processFailed(let tool, let code):
                 return "\(tool) exited with status \(code)."
+            }
+        }
+    }
+}
+
+// MARK: - Standalone Menu Bar Updater Progress Window
+
+@MainActor
+final class UpdaterWindowController {
+    private var window: NSWindow?
+
+    func present(updateManager: UpdateManager) {
+        if let existing = window {
+            existing.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let contentView = UpdaterProgressView(updateManager: updateManager) { [weak self] in
+            self?.dismiss()
+        }
+        let hostingController = NSHostingController(rootView: contentView)
+        let win = NSWindow(contentViewController: hostingController)
+        win.title = "Software Update"
+        win.styleMask = [.titled, .closable]
+        win.isReleasedWhenClosed = false
+        win.titlebarAppearsTransparent = true
+        win.setContentSize(NSSize(width: 390, height: 184))
+        win.center()
+        win.level = .floating
+
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.window = nil
+            }
+        }
+
+        self.window = win
+        win.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func dismiss() {
+        window?.close()
+        window = nil
+    }
+}
+
+struct UpdaterProgressView: View {
+    @Bindable var updateManager: UpdateManager
+    var onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(.tint)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(headerTitle)
+                        .font(.headline)
+                    Text("Current version: v\(updateManager.currentVersionString) (build \(updateManager.currentBuildString))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            statusContent
+
+            Spacer(minLength: 0)
+
+            HStack {
+                if case .failed = updateManager.status {
+                    Button("Open Releases…") {
+                        updateManager.openReleasesPage()
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+
+                if case .updateAvailable(let release) = updateManager.status {
+                    Button("Install & Relaunch") {
+                        Task {
+                            await updateManager.installAndRelaunch(release)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if case .failed = updateManager.status {
+                    Button("Try Again") {
+                        Task {
+                            await updateManager.checkForUpdates(userInitiated: true)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                Button("Close") {
+                    onClose()
+                }
+                .buttonStyle(.bordered)
+                .disabled(updateManager.isInstalling)
+            }
+        }
+        .padding(18)
+        .frame(width: 390, height: 184)
+    }
+
+    private var headerTitle: String {
+        switch updateManager.status {
+        case .checking:
+            return "Checking for Updates…"
+        case .installing:
+            return "Updating ScreenScribble"
+        case .updateAvailable(let release):
+            return "ScreenScribble \(release.tagName) Available"
+        case .upToDate, .justUpdated:
+            return "ScreenScribble Is Up to Date"
+        case .failed:
+            return "Update Failed"
+        case .idle:
+            return "Software Update"
+        }
+    }
+
+    @ViewBuilder
+    private var statusContent: some View {
+        switch updateManager.status {
+        case .checking:
+            VStack(alignment: .leading, spacing: 6) {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                Text("Contacting GitHub Releases…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .installing(let step):
+            VStack(alignment: .leading, spacing: 6) {
+                if let progress = updateManager.installProgress {
+                    ProgressView(value: progress, total: 1.0)
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+                Text(step)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .updateAvailable(let release):
+            VStack(alignment: .leading, spacing: 6) {
+                ProgressView(value: 0, total: 1.0)
+                    .progressViewStyle(.linear)
+                Text("Version \(release.tagName) is ready to download and install.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .upToDate(let current), .justUpdated(let current):
+            VStack(alignment: .leading, spacing: 6) {
+                ProgressView(value: 1.0, total: 1.0)
+                    .progressViewStyle(.linear)
+                Text("You are running the latest version (v\(current)).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .failed(let message):
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+
+        case .idle:
+            VStack(alignment: .leading, spacing: 6) {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                Text("Preparing update check…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

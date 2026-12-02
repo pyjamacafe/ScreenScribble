@@ -212,7 +212,7 @@ jobs:
 
              *(Alternatively, try opening the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.)*
           4. **Enable Show Keystrokes across all apps (optional):**
-             Open **System Settings → Privacy & Security → Input Monitoring** (or **Accessibility**), click **\`+\`** at the bottom-left, select \`/Applications/ScreenScribble.app\`, toggle it **ON**, and click **Restart ScreenScribble** in the menu bar. *(Ad-hoc signed apps may not auto-appear in the list. If updating from an older build and the toggle won't stick, run \`tccutil reset ListenEvent com.screenscribble.app\` in Terminal first.)*
+             Open **System Settings → Privacy & Security → Accessibility**, click **\`+\`** at the bottom-left, select \`/Applications/ScreenScribble.app\`, toggle it **ON**, and click **Restart ScreenScribble** in the menu bar. *(Ad-hoc signed apps may not auto-appear in the list. If updating from an older build and the toggle won't stick, run \`tccutil reset Accessibility com.screenscribble.app\` in Terminal first.)*
 
           ### Verify Checksums
 

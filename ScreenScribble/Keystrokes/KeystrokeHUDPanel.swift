@@ -68,7 +68,7 @@ final class KeystrokeHUDPanel: NSPanel {
     }
 }
 
-/// Graceful macOS 27 Liquid Glass renderer for single-pill and horizontal stacked keystrokes.
+/// Graceful macOS 27 Liquid Glass renderer for horizontal stacked keystrokes.
 struct KeystrokeHUDView: View {
     @Bindable var state: SessionState
     @Bindable var store: KeystrokeHUDStore
@@ -109,19 +109,9 @@ struct KeystrokeHUDView: View {
             Color.clear
 
             GlassEffectContainer(spacing: 8) {
-                Group {
-                    if state.keystrokeStyle == .singlePill {
-                        ZStack {
-                            ForEach(store.entries) { entry in
-                                keycapPill(entry)
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            ForEach(store.entries) { entry in
-                                keycapPill(entry)
-                            }
-                        }
+                HStack(spacing: 8) {
+                    ForEach(store.entries) { entry in
+                        keycapPill(entry)
                     }
                 }
                 .padding(10)
@@ -142,10 +132,7 @@ struct KeystrokeHUDView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .glassEffect(.regular, in: Capsule())
-            .glassEffectID(
-                state.keystrokeStyle == .singlePill ? "single-keystroke-pill" : entry.id.uuidString,
-                in: glassNamespace
-            )
+            .glassEffectID(entry.id.uuidString, in: glassNamespace)
             .transition(pillTransition)
     }
 }

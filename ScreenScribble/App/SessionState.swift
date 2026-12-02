@@ -203,20 +203,6 @@ enum SharpieColor: String, CaseIterable, Identifiable, Sendable {
     var cgColor: CGColor { nsColor.cgColor }
 }
 
-enum KeystrokeVisualStyle: String, CaseIterable, Identifiable, Sendable {
-    case singlePill
-    case stack
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .singlePill: return "Single Pill"
-        case .stack: return "Keystroke Stack"
-        }
-    }
-}
-
 enum KeystrokePosition: String, CaseIterable, Identifiable, Sendable {
     case bottomLeft
     case bottomCenter
@@ -540,7 +526,6 @@ final class SessionState {
         static let customShortcuts = "customShortcuts"
         static let excludedDisplayIDs = "excludedDisplayIDs"
         static let showKeystrokes = "showKeystrokes"
-        static let keystrokeStyle = "keystrokeStyle"
         static let keystrokeMaxCount = "keystrokeMaxCount"
         static let keystrokeDuration = "keystrokeDuration"
         static let keystrokePosition = "keystrokePosition"
@@ -684,13 +669,6 @@ final class SessionState {
     var showKeystrokes: Bool {
         didSet {
             defaults.set(showKeystrokes, forKey: DefaultsKey.showKeystrokes)
-            onKeystrokesConfigChanged?()
-        }
-    }
-
-    var keystrokeStyle: KeystrokeVisualStyle {
-        didSet {
-            defaults.set(keystrokeStyle.rawValue, forKey: DefaultsKey.keystrokeStyle)
             onKeystrokesConfigChanged?()
         }
     }
@@ -861,7 +839,6 @@ final class SessionState {
         self.pencilOnlyDisplayIDs = Set(savedPencilOnlyDisplays)
 
         self.showKeystrokes = defaults.bool(forKey: DefaultsKey.showKeystrokes)
-        self.keystrokeStyle = defaults.string(forKey: DefaultsKey.keystrokeStyle).flatMap(KeystrokeVisualStyle.init(rawValue:)) ?? .stack
         let savedMaxCount = defaults.integer(forKey: DefaultsKey.keystrokeMaxCount)
         self.keystrokeMaxCount = savedMaxCount > 0 ? min(max(savedMaxCount, 1), 10) : 5
         let savedDuration = defaults.double(forKey: DefaultsKey.keystrokeDuration)

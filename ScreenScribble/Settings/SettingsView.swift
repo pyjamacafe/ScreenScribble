@@ -295,10 +295,10 @@ private struct GeneralSettingsPane: View {
                 }
             }
 
-            Section("Diagnostics") {
+            Section("Debug Mode") {
                 Toggle(isOn: $state.diagnosticLoggingEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Collect Diagnostic Logs")
+                        Text("Debug Mode")
                         Text(
                             state.diagnosticLoggingEnabled
                                 ? "Recording pointer, stylus, touch, focus, and overlay events locally to ~/ScreenScribble-diagnostics.log."
@@ -351,7 +351,7 @@ private struct GeneralSettingsPane: View {
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Report an Issue")
-                            Text("Tip: Turn on **Collect Diagnostic Logs**, reproduce the problem, then click **Reveal Log** and attach `~/ScreenScribble-diagnostics.log` to your GitHub issue.")
+                            Text("Tip: Turn on **Debug Mode**, reproduce the problem, then click **Reveal Log** and attach `~/ScreenScribble-diagnostics.log` to your GitHub issue.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -390,8 +390,8 @@ private struct GeneralSettingsPane: View {
         - ScreenScribble: v\(version) (build \(build))
         - macOS: \(osVersion)
 
-        **Diagnostic Log**
-        <!-- Please attach ~/ScreenScribble-diagnostics.log (enable "Collect Diagnostic Logs" in Settings -> General -> Diagnostics, reproduce the issue, then click Reveal Log). -->
+        **Debug Log**
+        <!-- Please attach ~/ScreenScribble-diagnostics.log (enable "Debug Mode" in Settings -> General -> Debug Mode, reproduce the issue, then click Reveal Log). -->
         """
 
         var components = URLComponents(string: "https://github.com/pyjamacafe/ScreenScribble/issues/new")
@@ -642,7 +642,7 @@ private struct KeystrokesSettingsPane: View {
                             Text(
                                 keystrokeMonitor.hasPermission
                                     ? "Granted — displaying keystrokes across all apps even when annotations are off. Password fields are automatically excluded."
-                                    : "Enable ScreenScribble in Input Monitoring OR Device Control and Data Access (Accessibility) to display keystrokes while using other apps."
+                                    : "Enable ScreenScribble in Device Control & Data Access (Accessibility) to display keystrokes while using other apps."
                             )
                             .font(.caption)
                             .foregroundStyle(keystrokeMonitor.hasPermission ? Color.green : Color.orange)
@@ -656,21 +656,16 @@ private struct KeystrokesSettingsPane: View {
 
                     if !keystrokeMonitor.hasPermission {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("1. Open **Input Monitoring…** or **Device Control & Data Access…** (either works).\n2. After an update, stale entries are cleared automatically — if toggling still does nothing, click **Reset Stale Permissions** below so macOS registers the new version.\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
+                            Text("1. Open **Device Control & Data Access…**.\n2. After an update, stale entries are cleared automatically — if toggling still does nothing, click **Reset Stale Permissions** below so macOS registers the new version.\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
 
                             HStack(spacing: 8) {
-                                Button("Input Monitoring…") {
-                                    keystrokeMonitor.openInputMonitoringSettings()
-                                }
-                                .buttonStyle(.borderedProminent)
-
-                                Button("Device Control…") {
+                                Button("Device Control & Data Access…") {
                                     keystrokeMonitor.openAccessibilitySettings()
                                 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(.borderedProminent)
 
                                 Button("Reveal App") {
                                     keystrokeMonitor.revealAppInFinder()
@@ -714,22 +709,13 @@ private struct KeystrokesSettingsPane: View {
             }
 
             Section("Appearance & Retention") {
-                Picker("Visual Style", selection: $state.keystrokeStyle) {
-                    ForEach(KeystrokeVisualStyle.allCases) { style in
-                        Text(style.title).tag(style)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if state.keystrokeStyle == .stack {
-                    Stepper(value: $state.keystrokeMaxCount, in: 1...10) {
-                        HStack {
-                            Text("Retained Keystrokes")
-                            Spacer()
-                            Text("\(state.keystrokeMaxCount)")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
+                Stepper(value: $state.keystrokeMaxCount, in: 1...10) {
+                    HStack {
+                        Text("Retained Keystrokes")
+                        Spacer()
+                        Text("\(state.keystrokeMaxCount)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -753,13 +739,9 @@ private struct KeystrokesSettingsPane: View {
                 HStack {
                     Spacer()
                     GlassEffectContainer(spacing: 8) {
-                        if state.keystrokeStyle == .singlePill {
-                            previewPill("⌘⇧P")
-                        } else {
-                            HStack(spacing: 6) {
-                                ForEach(previewTokens.prefix(state.keystrokeMaxCount), id: \.self) { token in
-                                    previewPill(token)
-                                }
+                        HStack(spacing: 6) {
+                            ForEach(previewTokens.prefix(state.keystrokeMaxCount), id: \.self) { token in
+                                previewPill(token)
                             }
                         }
                     }
@@ -817,6 +799,15 @@ private struct CameraSettingsPane: View {
 
     private var editingCameraDisplayName: String {
         cameraCaptureManager.availableDevices.first(where: { $0.id == activeEditingID })?.name ?? "Default Camera"
+    }
+
+    @State private var selectedOrientation: CameraOrientation = .landscape
+
+    private var activeOrientation: CameraOrientation {
+        if activeEditingProfile.aspectRatio == .ratio1x1 {
+            return selectedOrientation
+        }
+        return activeEditingProfile.aspectRatio.orientation
     }
 
     private func updateEditingProfile(_ mutate: (inout CameraDeviceProfile) -> Void) {
@@ -954,11 +945,32 @@ private struct CameraSettingsPane: View {
             }
 
             Section("Framing & Shape — \(editingCameraDisplayName)") {
+                Picker("Orientation", selection: Binding(
+                    get: { activeOrientation },
+                    set: { newOrientation in
+                        selectedOrientation = newOrientation
+                        updateEditingProfile { profile in
+                            profile.aspectRatio = profile.aspectRatio.flipped(to: newOrientation)
+                        }
+                    }
+                )) {
+                    ForEach(CameraOrientation.allCases) { orientation in
+                        Text(orientation.title).tag(orientation)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(activeEditingProfile.shape == .circle)
+
                 Picker("Aspect Ratio", selection: Binding(
                     get: { activeEditingProfile.aspectRatio },
-                    set: { newValue in updateEditingProfile { $0.aspectRatio = newValue } }
+                    set: { newValue in
+                        if newValue != .ratio1x1 {
+                            selectedOrientation = newValue.orientation
+                        }
+                        updateEditingProfile { $0.aspectRatio = newValue }
+                    }
                 )) {
-                    ForEach(CameraAspectRatio.allCases) { ratio in
+                    ForEach(CameraAspectRatio.cases(for: activeOrientation)) { ratio in
                         Text(ratio.title).tag(ratio)
                     }
                 }
@@ -1024,7 +1036,21 @@ private struct CameraSettingsPane: View {
                 }
             }
 
-            Section("Edge Style — \(editingCameraDisplayName)") {
+            Section("Background & Edge Style — \(editingCameraDisplayName)") {
+                Picker("Person Segmentation", selection: Binding(
+                    get: { activeEditingProfile.backgroundMode },
+                    set: { newValue in updateEditingProfile { $0.backgroundMode = newValue } }
+                )) {
+                    ForEach(CameraBackgroundMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(activeEditingProfile.backgroundMode.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Picker("Edge Style", selection: Binding(
                     get: { activeEditingProfile.edgeStyle },
                     set: { newValue in updateEditingProfile { $0.edgeStyle = newValue } }
@@ -1039,7 +1065,7 @@ private struct CameraSettingsPane: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if activeEditingProfile.edgeStyle == .feathered || activeEditingProfile.edgeStyle == .blurredEdge {
+                if activeEditingProfile.edgeStyle == .feathered {
                     HStack {
                         Text("Edge Softness")
                         Slider(
@@ -1075,9 +1101,9 @@ private struct CameraSettingsPane: View {
                     }
                 }
 
-                if activeEditingProfile.edgeStyle == .clean || activeEditingProfile.edgeStyle == .liquidGlass {
+                if activeEditingProfile.edgeStyle == .clean && activeEditingProfile.backgroundMode != .transparentCutout {
                     HStack {
-                        Text(activeEditingProfile.edgeStyle == .liquidGlass ? "Glass Rim Width" : "Border Width")
+                        Text("Border Width")
                         Slider(
                             value: Binding(
                                 get: { Double(activeEditingProfile.borderWidth) },
@@ -1111,7 +1137,7 @@ private struct CameraSettingsPane: View {
                     .buttonStyle(.bordered)
                 }
 
-                Text("Drag any camera freely on screen — releasing near a corner snaps cleanly into place. Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
+                Text("Hold **⌥ Option** to drag or right-click any camera overlay (cameras stay click-through otherwise so you can draw and click behind them). Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

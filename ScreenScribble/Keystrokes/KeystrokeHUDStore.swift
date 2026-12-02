@@ -26,28 +26,22 @@ final class KeystrokeHUDStore {
 
     func record(
         label: String,
-        style: KeystrokeVisualStyle,
         maxCount: Int,
         duration: Double,
         now: Date = Date(),
         scheduleExpiry: Bool = true
     ) {
-        let clampedLimit = (style == .singlePill) ? 1 : min(max(maxCount, 1), 10)
+        let clampedLimit = min(max(maxCount, 1), 10)
         let clampedDuration = min(max(duration, 0.5), 5.0)
 
         let entry = KeystrokeEntry(label: label, createdAt: now)
-        if style == .singlePill {
-            cancelAllExpiryTasks()
-            entries = [entry]
-        } else {
-            entries.append(entry)
-            if entries.count > clampedLimit {
-                let overflow = entries.count - clampedLimit
-                for removed in entries.prefix(overflow) {
-                    expiryTasks.removeValue(forKey: removed.id)?.cancel()
-                }
-                entries.removeFirst(overflow)
+        entries.append(entry)
+        if entries.count > clampedLimit {
+            let overflow = entries.count - clampedLimit
+            for removed in entries.prefix(overflow) {
+                expiryTasks.removeValue(forKey: removed.id)?.cancel()
             }
+            entries.removeFirst(overflow)
         }
 
         if scheduleExpiry {
@@ -56,8 +50,8 @@ final class KeystrokeHUDStore {
         onEntriesChanged?()
     }
 
-    func applyLimit(style: KeystrokeVisualStyle, maxCount: Int) {
-        let clampedLimit = (style == .singlePill) ? 1 : min(max(maxCount, 1), 10)
+    func applyLimit(maxCount: Int) {
+        let clampedLimit = min(max(maxCount, 1), 10)
         guard entries.count > clampedLimit else { return }
         let overflow = entries.count - clampedLimit
         for removed in entries.prefix(overflow) {

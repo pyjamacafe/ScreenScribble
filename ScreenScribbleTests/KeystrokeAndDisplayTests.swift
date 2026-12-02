@@ -67,25 +67,25 @@ final class KeystrokeAndDisplayTests: XCTestCase {
     }
 
     @MainActor
-    func testKeystrokeHUDStoreStackLimitRepeatCollapsingAndSinglePill() {
+    func testKeystrokeHUDStoreStackLimitAndRepeats() {
         let store = KeystrokeHUDStore()
         let t0 = Date(timeIntervalSince1970: 1_000)
 
         // Stack retains at most maxCount entries
-        store.record(label: "a", style: .stack, maxCount: 3, duration: 2.0, now: t0, scheduleExpiry: false)
-        store.record(label: "b", style: .stack, maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.1), scheduleExpiry: false)
-        store.record(label: "c", style: .stack, maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.2), scheduleExpiry: false)
-        store.record(label: "d", style: .stack, maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.3), scheduleExpiry: false)
+        store.record(label: "a", maxCount: 3, duration: 2.0, now: t0, scheduleExpiry: false)
+        store.record(label: "b", maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.1), scheduleExpiry: false)
+        store.record(label: "c", maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.2), scheduleExpiry: false)
+        store.record(label: "d", maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.3), scheduleExpiry: false)
         XCTAssertEqual(store.entries.map(\.displayText), ["b", "c", "d"])
 
         // Rapid identical repeats display each repeated keystroke directly without a ×N count
-        store.record(label: "d", style: .stack, maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.4), scheduleExpiry: false)
-        store.record(label: "d", style: .stack, maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.5), scheduleExpiry: false)
+        store.record(label: "d", maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.4), scheduleExpiry: false)
+        store.record(label: "d", maxCount: 3, duration: 2.0, now: t0.addingTimeInterval(0.5), scheduleExpiry: false)
         XCTAssertEqual(store.entries.map(\.displayText), ["d", "d", "d"])
 
-        // Single pill mode keeps only the latest pill
-        store.record(label: "⌘K", style: .singlePill, maxCount: 5, duration: 2.0, now: t0.addingTimeInterval(1.5), scheduleExpiry: false)
-        XCTAssertEqual(store.entries.map(\.displayText), ["⌘K"])
+        // Lowering maxCount trims oldest entries
+        store.applyLimit(maxCount: 1)
+        XCTAssertEqual(store.entries.map(\.displayText), ["d"])
 
         store.clear()
         XCTAssertTrue(store.entries.isEmpty)
@@ -113,7 +113,6 @@ final class KeystrokeAndDisplayTests: XCTestCase {
 
         // Configure keystroke preferences with out-of-range values to verify clamping
         state.showKeystrokes = true
-        state.keystrokeStyle = .stack
         state.keystrokeMaxCount = 99
         state.keystrokeDuration = 20.0
         state.keystrokePosition = .bottomRight

@@ -47,11 +47,12 @@ final class CameraOverlayPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = (profile.edgeStyle == .clean || profile.edgeStyle == .liquidGlass)
+        hasShadow = (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovable = false
-        ignoresMouseEvents = false
+        // Always click-through unless ⌥ Option is held so users can draw or click behind the overlay.
+        ignoresMouseEvents = true
 
         overlayContentView.autoresizingMask = [.width, .height]
         contentView = overlayContentView
@@ -61,7 +62,7 @@ final class CameraOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func apply(profile: CameraDeviceProfile, animated: Bool = false) {
-        let wantsShadow = (profile.edgeStyle == .clean || profile.edgeStyle == .liquidGlass)
+        let wantsShadow = (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
         if hasShadow != wantsShadow {
             hasShadow = wantsShadow
         }
@@ -73,6 +74,10 @@ final class CameraOverlayPanel: NSPanel {
 
     func updateSession(_ session: AVCaptureSession) {
         overlayContentView.updateSession(session)
+    }
+
+    func updateSegmentedFrame(_ image: CGImage?) {
+        overlayContentView.updateSegmentedFrame(image)
     }
 
     func updateFrame(_ targetFrame: NSRect, animated: Bool) {
@@ -97,13 +102,14 @@ final class CameraOverlayPanel: NSPanel {
         hoverOpacity: Double,
         optionKeyHeld: Bool
     ) {
-        let shouldIgnoreMouse = (behavior == .fadeClickThrough) && !optionKeyHeld
+        // Never allow dragging or intercepting clicks without ⌥ Option held.
+        let shouldIgnoreMouse = !optionKeyHeld
         if ignoresMouseEvents != shouldIgnoreMouse {
             ignoresMouseEvents = shouldIgnoreMouse
         }
 
-        let effectiveHovered = hovered && behavior != .off && !(behavior == .fadeClickThrough && optionKeyHeld)
-        let targetAlpha: CGFloat = effectiveHovered ? CGFloat(min(max(hoverOpacity, 0.05), 0.85)) : 1.0
+        let effectiveHovered = hovered && behavior != .off && !optionKeyHeld
+        let targetAlpha: CGFloat = effectiveHovered ? CGFloat(min(max(hoverOpacity, 0.0), 0.85)) : 1.0
         let wantsHoverBlur = effectiveHovered && (behavior == .fadeAndBlur)
 
         guard effectiveHovered != isCurrentlyHovered
@@ -126,10 +132,10 @@ final class CameraOverlayPanel: NSPanel {
         }
     }
 
-    func resetHoverState() {
+    func resetHoverState(optionKeyHeld: Bool = false) {
         isCurrentlyHovered = false
-        lastOptionHeld = false
-        ignoresMouseEvents = false
+        lastOptionHeld = optionKeyHeld
+        ignoresMouseEvents = !optionKeyHeld
         alphaValue = 1.0
         overlayContentView.setHoverBlurVisible(false, animated: false)
     }
@@ -139,6 +145,7 @@ enum CameraContextMenuAction: Sendable {
     case cycleCorner
     case snapTo(CameraSmartPosition)
     case setEdgeStyle(CameraEdgeStyle)
+    case setBackgroundMode(CameraBackgroundMode)
     case setShape(CameraShape)
     case setAspectRatio(CameraAspectRatio)
     case setHoverBehavior(CameraHoverBehavior)
@@ -156,18 +163,12 @@ final class CameraOverlayContentView: NSView {
     private var session: AVCaptureSession
     private var profile: CameraDeviceProfile
 
-    // Frosted glass backdrop for Liquid Glass Rim style
-    private let glassRimView: NSVisualEffectView
-
-    // Blurred outer video host for Blurred Edge style
-    private let blurredVideoHostView: NSView
-    private let blurredPreviewLayer: AVCaptureVideoPreviewLayer
-
-    // Primary sharp video host
+    // Primary sharp video host (hosts both live preview layer and optional segmented output layer)
     private let sharpVideoHostView: NSView
     private let sharpPreviewLayer: AVCaptureVideoPreviewLayer
+    private let segmentedLayer = CALayer()
 
-    // Optional crisp border overlay (Clean & Liquid Glass styles)
+    // Optional crisp border overlay (Clean style)
     private let borderLayer = CAShapeLayer()
 
     // Hover blur overlay (for Fade & Blur cursor hover behavior)
@@ -188,26 +189,15 @@ final class CameraOverlayContentView: NSView {
         self.session = session
         self.profile = profile
 
-        self.glassRimView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
-        self.glassRimView.material = .hudWindow
-        self.glassRimView.blendingMode = .behindWindow
-        self.glassRimView.state = .active
-        self.glassRimView.wantsLayer = true
-        self.glassRimView.isHidden = true
-
-        self.blurredVideoHostView = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        self.blurredVideoHostView.wantsLayer = true
-        self.blurredVideoHostView.layerUsesCoreImageFilters = true
-        self.blurredVideoHostView.isHidden = true
-
-        self.blurredPreviewLayer = AVCaptureVideoPreviewLayer(session: session)
-        self.blurredPreviewLayer.videoGravity = .resizeAspectFill
-
         self.sharpVideoHostView = NSView(frame: NSRect(origin: .zero, size: frame.size))
         self.sharpVideoHostView.wantsLayer = true
 
         self.sharpPreviewLayer = AVCaptureVideoPreviewLayer(session: session)
         self.sharpPreviewLayer.videoGravity = .resizeAspectFill
+
+        self.segmentedLayer.contentsGravity = .resizeAspectFill
+        self.segmentedLayer.masksToBounds = true
+        self.segmentedLayer.isHidden = true
 
         self.hoverBlurView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
         self.hoverBlurView.material = .hudWindow
@@ -222,13 +212,11 @@ final class CameraOverlayContentView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
 
-        addSubview(glassRimView)
-        addSubview(blurredVideoHostView)
         addSubview(sharpVideoHostView)
         addSubview(hoverBlurView)
 
-        blurredVideoHostView.layer?.addSublayer(blurredPreviewLayer)
         sharpVideoHostView.layer?.addSublayer(sharpPreviewLayer)
+        sharpVideoHostView.layer?.addSublayer(segmentedLayer)
 
         borderLayer.fillColor = NSColor.clear.cgColor
         layer?.addSublayer(borderLayer)
@@ -248,14 +236,23 @@ final class CameraOverlayContentView: NSView {
 
     func apply(profile: CameraDeviceProfile) {
         self.profile = profile.clamped()
+        if self.profile.backgroundMode == .off {
+            segmentedLayer.contents = nil
+        }
         layoutLayersAndMasks(forceMaskUpdate: true)
     }
 
     func updateSession(_ newSession: AVCaptureSession) {
         guard session !== newSession else { return }
         session = newSession
-        blurredPreviewLayer.session = newSession
         sharpPreviewLayer.session = newSession
+    }
+
+    func updateSegmentedFrame(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        segmentedLayer.contents = image
+        CATransaction.commit()
     }
 
     func setHoverBlurVisible(_ visible: Bool, animated: Bool) {
@@ -285,45 +282,41 @@ final class CameraOverlayContentView: NSView {
         guard bounds.width > 1, bounds.height > 1 else { return }
 
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let rimInset: CGFloat = (profile.edgeStyle == .liquidGlass) ? max(5, profile.borderWidth + 4) : 0
-        let sharpRect = bounds.insetBy(dx: rimInset, dy: rimInset)
+        let usesSegmentation = (profile.backgroundMode != .off)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        glassRimView.frame = bounds
-        blurredVideoHostView.frame = bounds
-        sharpVideoHostView.frame = sharpRect
+        sharpVideoHostView.frame = bounds
         hoverBlurView.frame = bounds
 
-        blurredPreviewLayer.frame = blurredVideoHostView.bounds
         sharpPreviewLayer.frame = sharpVideoHostView.bounds
+        segmentedLayer.frame = sharpVideoHostView.bounds
 
         // Apply horizontal mirroring and digital zoom via GPU layer transform.
         let z = CGFloat(profile.zoom)
         let xScale: CGFloat = profile.isMirrored ? -z : z
         let transform = CATransform3DMakeScale(xScale, z, 1.0)
         sharpPreviewLayer.transform = transform
-        blurredPreviewLayer.transform = transform
+        segmentedLayer.transform = transform
 
-        // Configure visibility per edge style
-        glassRimView.isHidden = (profile.edgeStyle != .liquidGlass)
-        blurredVideoHostView.isHidden = (profile.edgeStyle != .blurredEdge)
+        // Toggle live preview layer vs. segmented output layer
+        sharpPreviewLayer.isHidden = usesSegmentation
+        segmentedLayer.isHidden = !usesSegmentation
 
-        let maskSignature = "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale))_\(profile.shape.rawValue)_\(profile.edgeStyle.rawValue)_\(Int(profile.cornerRadius))_\(Int(profile.edgeFeatherAmount * 1000))_\(Int(profile.borderWidth * 10))"
+        let maskSignature = "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale))_\(profile.shape.rawValue)_\(profile.edgeStyle.rawValue)_\(profile.backgroundMode.rawValue)_\(Int(profile.cornerRadius))_\(Int(profile.edgeFeatherAmount * 1000))_\(Int(profile.borderWidth * 10))"
 
         if forceMaskUpdate || maskSignature != lastMaskSignature {
             lastMaskSignature = maskSignature
-            rebuildMasksAndBorders(in: bounds, sharpRect: sharpRect, scale: scale)
+            rebuildMasksAndBorders(in: bounds, scale: scale)
         }
 
         CATransaction.commit()
     }
 
-    private func rebuildMasksAndBorders(in bounds: CGRect, sharpRect: CGRect, scale: CGFloat) {
+    private func rebuildMasksAndBorders(in bounds: CGRect, scale: CGFloat) {
         let minDim = min(bounds.width, bounds.height)
         let outerPath = shapePath(in: bounds, cornerRadius: profile.cornerRadius)
-        let sharpPath = shapePath(in: CGRect(origin: .zero, size: sharpRect.size), cornerRadius: max(0, profile.cornerRadius - (bounds.width - sharpRect.width) * 0.5))
 
         // Hover blur always matches the outer silhouette
         let hoverMask = CAShapeLayer()
@@ -341,63 +334,15 @@ final class CameraOverlayContentView: NSView {
                 blurRadius: featherRadius,
                 scale: scale
             )
-            blurredVideoHostView.layer?.filters = nil
-            blurredVideoHostView.layer?.mask = nil
             borderLayer.path = nil
-
-        case .blurredEdge:
-            let featherPx = max(6, minDim * CGFloat(profile.edgeFeatherAmount))
-            // Outer video layer: blurred + soft feathered outer edge
-            if let blurFilter = CIFilter(name: "CIGaussianBlur") {
-                blurFilter.setDefaults()
-                blurFilter.setValue(max(8, featherPx * 0.42), forKey: kCIInputRadiusKey)
-                blurredVideoHostView.layer?.filters = [blurFilter]
-            }
-            blurredVideoHostView.layer?.mask = makeFeatheredMaskLayer(
-                bounds: blurredVideoHostView.bounds,
-                inset: featherPx * 0.35,
-                blurRadius: featherPx * 0.32,
-                scale: scale
-            )
-            // Inner sharp video layer: inset further with soft feather transition into the blurred outer rim
-            sharpVideoHostView.layer?.mask = makeFeatheredMaskLayer(
-                bounds: sharpVideoHostView.bounds,
-                inset: featherPx * 0.85,
-                blurRadius: featherPx * 0.45,
-                scale: scale
-            )
-            borderLayer.path = nil
-
-        case .liquidGlass:
-            let glassMask = CAShapeLayer()
-            glassMask.frame = bounds
-            glassMask.path = outerPath
-            glassRimView.layer?.mask = glassMask
-
-            let innerMask = CAShapeLayer()
-            innerMask.frame = sharpVideoHostView.bounds
-            innerMask.path = sharpPath
-            sharpVideoHostView.layer?.mask = innerMask
-
-            blurredVideoHostView.layer?.filters = nil
-            blurredVideoHostView.layer?.mask = nil
-
-            borderLayer.frame = bounds
-            let strokeInset: CGFloat = 0.75
-            borderLayer.path = shapePath(in: bounds.insetBy(dx: strokeInset, dy: strokeInset), cornerRadius: max(0, profile.cornerRadius - strokeInset))
-            borderLayer.lineWidth = 1.25
-            borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.36).cgColor
 
         case .clean:
             let sharpMask = CAShapeLayer()
             sharpMask.frame = sharpVideoHostView.bounds
-            sharpMask.path = sharpPath
+            sharpMask.path = outerPath
             sharpVideoHostView.layer?.mask = sharpMask
 
-            blurredVideoHostView.layer?.filters = nil
-            blurredVideoHostView.layer?.mask = nil
-
-            if profile.borderWidth > 0.1 {
+            if profile.borderWidth > 0.1 && profile.backgroundMode != .transparentCutout {
                 borderLayer.frame = bounds
                 let half = profile.borderWidth * 0.5
                 borderLayer.path = shapePath(
@@ -484,7 +429,7 @@ final class CameraOverlayContentView: NSView {
     // MARK: - Free Drag + Magnetic Corner Snap
 
     override func mouseDown(with event: NSEvent) {
-        guard let window else { return }
+        guard let window, event.modifierFlags.contains(.option) else { return }
         dragStartMouseScreen = NSEvent.mouseLocation
         dragStartWindowOrigin = window.frame.origin
     }
@@ -569,6 +514,18 @@ final class CameraOverlayContentView: NSView {
         edgeRoot.submenu = edgeMenu
         menu.addItem(edgeRoot)
 
+        let bgMenu = NSMenu(title: "Background")
+        for mode in CameraBackgroundMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(handleSetBackgroundMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (profile.backgroundMode == mode) ? .on : .off
+            bgMenu.addItem(item)
+        }
+        let bgRoot = NSMenuItem(title: "Background", action: nil, keyEquivalent: "")
+        bgRoot.submenu = bgMenu
+        menu.addItem(bgRoot)
+
         let shapeMenu = NSMenu(title: "Shape")
         for shape in CameraShape.allCases {
             let item = NSMenuItem(title: shape.title, action: #selector(handleSetShape(_:)), keyEquivalent: "")
@@ -637,6 +594,12 @@ final class CameraOverlayContentView: NSView {
         guard let raw = sender.representedObject as? String,
               let style = CameraEdgeStyle(rawValue: raw) else { return }
         onContextMenuAction?(.setEdgeStyle(style))
+    }
+
+    @objc private func handleSetBackgroundMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = CameraBackgroundMode(rawValue: raw) else { return }
+        onContextMenuAction?(.setBackgroundMode(mode))
     }
 
     @objc private func handleSetShape(_ sender: NSMenuItem) {

@@ -25,7 +25,9 @@ final class OverlayWindowManager {
     private var keystrokeHUDPanel: KeystrokeHUDPanel?
     private var cameraOverlayPanels: [String: CameraOverlayPanel] = [:]
     private var cameraHoverMouseMonitor: Any?
+    private var cameraHoverLocalMouseMonitor: Any?
     private var cameraHoverFlagsMonitor: Any?
+    private var cameraHoverLocalFlagsMonitor: Any?
     private var hudOrderOutTask: Task<Void, Never>?
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
@@ -376,7 +378,7 @@ final class OverlayWindowManager {
     // MARK: - Keystrokes HUD Lifecycle (Independent of Drawing Overlay)
 
     private func syncKeystrokes(promptIfNeeded: Bool) {
-        keystrokeStore.applyLimit(style: state.keystrokeStyle, maxCount: state.keystrokeMaxCount)
+        keystrokeStore.applyLimit(maxCount: state.keystrokeMaxCount)
 
         if state.showKeystrokes {
             if !keystrokeMonitor.isRunning {
@@ -384,7 +386,6 @@ final class OverlayWindowManager {
                     guard let self, self.state.showKeystrokes else { return }
                     self.keystrokeStore.record(
                         label: label,
-                        style: self.state.keystrokeStyle,
                         maxCount: self.state.keystrokeMaxCount,
                         duration: self.state.keystrokeDuration
                     )
@@ -490,26 +491,35 @@ final class OverlayWindowManager {
         for cameraID in activeIDs {
             let profile = state.profile(for: cameraID)
             let liveSession = cameraCaptureManager.session(for: cameraID)
+            let panel: CameraOverlayPanel
             if let existing = cameraOverlayPanels[cameraID] {
                 existing.updateSession(liveSession)
                 existing.apply(profile: profile)
                 existing.orderFrontRegardless()
+                panel = existing
             } else {
                 let deviceName = cameraCaptureManager.availableDevices.first(where: { $0.id == cameraID })?.name ?? "Camera"
-                let panel = CameraOverlayPanel(
+                let created = CameraOverlayPanel(
                     cameraID: cameraID,
                     cameraName: deviceName,
                     session: liveSession,
                     profile: profile
                 )
-                panel.onPositionCommitted = { [weak self] origin, snapped in
+                created.onPositionCommitted = { [weak self] origin, snapped in
                     self?.state.commitCameraDrag(for: cameraID, origin: origin, snappedPosition: snapped)
                 }
-                panel.onContextMenuAction = { [weak self] action in
+                created.onContextMenuAction = { [weak self] action in
                     self?.handleCameraContextMenuAction(action, for: cameraID)
                 }
-                cameraOverlayPanels[cameraID] = panel
-                panel.orderFrontRegardless()
+                cameraOverlayPanels[cameraID] = created
+                created.orderFrontRegardless()
+                panel = created
+            }
+
+            cameraCaptureManager.setBackgroundMode(profile.backgroundMode, for: cameraID) { [weak panel] cgImage in
+                DispatchQueue.main.async { [weak panel] in
+                    panel?.updateSegmentedFrame(cgImage)
+                }
             }
         }
 
@@ -570,7 +580,8 @@ final class OverlayWindowManager {
     }
 
     private func syncCameraHoverMonitors() {
-        let anyHoverActive = state.showCameraOverlay && cameraOverlayPanels.keys.contains {
+        let hasVisibleCameras = state.showCameraOverlay && !cameraOverlayPanels.isEmpty
+        let anyHoverActive = hasVisibleCameras && cameraOverlayPanels.keys.contains {
             state.profile(for: $0).hoverBehavior != .off
         }
 
@@ -588,6 +599,24 @@ final class OverlayWindowManager {
                     }
                 }
             }
+            if cameraHoverLocalMouseMonitor == nil {
+                cameraHoverLocalMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                    self?.evaluateCameraHoverState()
+                    return event
+                }
+            }
+        } else {
+            if let cameraHoverMouseMonitor {
+                NSEvent.removeMonitor(cameraHoverMouseMonitor)
+                self.cameraHoverMouseMonitor = nil
+            }
+            if let cameraHoverLocalMouseMonitor {
+                NSEvent.removeMonitor(cameraHoverLocalMouseMonitor)
+                self.cameraHoverLocalMouseMonitor = nil
+            }
+        }
+
+        if hasVisibleCameras {
             if cameraHoverFlagsMonitor == nil {
                 cameraHoverFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] _ in
                     if Thread.isMainThread {
@@ -601,10 +630,16 @@ final class OverlayWindowManager {
                     }
                 }
             }
+            if cameraHoverLocalFlagsMonitor == nil {
+                cameraHoverLocalFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                    self?.evaluateCameraHoverState()
+                    return event
+                }
+            }
         } else {
             stopCameraHoverMonitors()
             for panel in cameraOverlayPanels.values {
-                panel.resetHoverState()
+                panel.resetHoverState(optionKeyHeld: false)
             }
         }
     }
@@ -614,9 +649,17 @@ final class OverlayWindowManager {
             NSEvent.removeMonitor(cameraHoverMouseMonitor)
             self.cameraHoverMouseMonitor = nil
         }
+        if let cameraHoverLocalMouseMonitor {
+            NSEvent.removeMonitor(cameraHoverLocalMouseMonitor)
+            self.cameraHoverLocalMouseMonitor = nil
+        }
         if let cameraHoverFlagsMonitor {
             NSEvent.removeMonitor(cameraHoverFlagsMonitor)
             self.cameraHoverFlagsMonitor = nil
+        }
+        if let cameraHoverLocalFlagsMonitor {
+            NSEvent.removeMonitor(cameraHoverLocalFlagsMonitor)
+            self.cameraHoverLocalFlagsMonitor = nil
         }
     }
 
@@ -628,7 +671,7 @@ final class OverlayWindowManager {
         for (cameraID, panel) in cameraOverlayPanels {
             let profile = state.profile(for: cameraID)
             guard profile.hoverBehavior != .off else {
-                panel.resetHoverState()
+                panel.resetHoverState(optionKeyHeld: optionHeld)
                 continue
             }
 
@@ -653,6 +696,10 @@ final class OverlayWindowManager {
         case .setEdgeStyle(let style):
             var profile = state.profile(for: cameraID)
             profile.edgeStyle = style
+            state.setProfile(profile, for: cameraID)
+        case .setBackgroundMode(let mode):
+            var profile = state.profile(for: cameraID)
+            profile.backgroundMode = mode
             state.setProfile(profile, for: cameraID)
         case .setShape(let shape):
             var profile = state.profile(for: cameraID)

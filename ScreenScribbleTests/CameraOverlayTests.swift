@@ -92,40 +92,43 @@ final class CameraOverlayTests: XCTestCase {
         // Customize camera A with out-of-range values to verify clamping + full isolation
         state.setProfile(
             CameraDeviceProfile(
-                aspectRatio: .ratio16x9,
+                aspectRatio: .ratio7x5,
                 shape: .roundedRect,
-                edgeStyle: .blurredEdge,
+                edgeStyle: .feathered,
+                backgroundMode: .transparentCutout,
                 width: 999,
                 cornerRadius: 40,
                 edgeFeatherAmount: 0.99,
                 borderWidth: 15,
                 isMirrored: false,
                 zoom: 9.0,
-                position: .topRight,
+                position: .centerRight,
                 customOrigin: nil,
                 hoverBehavior: .fadeClickThrough,
-                hoverOpacity: 0.01
+                hoverOpacity: -0.2
             ),
             for: "cam-continuity-iphone"
         )
 
         let savedA = state.profile(for: "cam-continuity-iphone")
-        XCTAssertEqual(savedA.aspectRatio, .ratio16x9)
-        XCTAssertEqual(savedA.edgeStyle, .blurredEdge)
+        XCTAssertEqual(savedA.aspectRatio, .ratio7x5)
+        XCTAssertEqual(savedA.edgeStyle, .feathered)
+        XCTAssertEqual(savedA.backgroundMode, .transparentCutout)
         XCTAssertEqual(savedA.width, CameraDeviceProfile.widthRange.upperBound)
         XCTAssertEqual(savedA.edgeFeatherAmount, CameraDeviceProfile.edgeFeatherRange.upperBound, accuracy: 0.001)
         XCTAssertEqual(savedA.borderWidth, CameraDeviceProfile.borderWidthRange.upperBound)
         XCTAssertEqual(savedA.zoom, CameraDeviceProfile.zoomRange.upperBound, accuracy: 0.001)
         XCTAssertFalse(savedA.isMirrored)
-        XCTAssertEqual(savedA.position, .topRight)
+        XCTAssertEqual(savedA.position, .centerRight)
         XCTAssertEqual(savedA.hoverBehavior, .fadeClickThrough)
-        XCTAssertEqual(savedA.hoverOpacity, 0.05, accuracy: 0.001)
+        XCTAssertEqual(savedA.hoverOpacity, 0.0, accuracy: 0.001)
 
-        // Customize camera B independently (different shape, edge style, hover, and free-drag origin)
+        // Customize camera B independently (different shape, edge style, background mode, hover, and free-drag origin)
         var camB = state.profile(for: "cam-facetime-hd")
-        camB.aspectRatio = .ratio1x1
+        camB.aspectRatio = .ratio5x7
         camB.shape = .circle
-        camB.edgeStyle = .liquidGlass
+        camB.edgeStyle = .clean
+        camB.backgroundMode = .blurredBackground
         camB.hoverBehavior = .fadeAndBlur
         camB.hoverOpacity = 0.35
         state.setProfile(camB, for: "cam-facetime-hd")
@@ -142,29 +145,33 @@ final class CameraOverlayTests: XCTestCase {
         let reloadedB = reloaded.profile(for: "cam-facetime-hd")
         let reloadedC = reloaded.profile(for: "cam-usb-desk")
 
-        XCTAssertEqual(reloadedA.aspectRatio, .ratio16x9)
-        XCTAssertEqual(reloadedA.edgeStyle, .blurredEdge)
+        XCTAssertEqual(reloadedA.aspectRatio, .ratio7x5)
+        XCTAssertEqual(reloadedA.edgeStyle, .feathered)
+        XCTAssertEqual(reloadedA.backgroundMode, .transparentCutout)
         XCTAssertEqual(reloadedA.hoverBehavior, .fadeClickThrough)
-        XCTAssertEqual(reloadedA.position, .topRight)
+        XCTAssertEqual(reloadedA.hoverOpacity, 0.0, accuracy: 0.001)
+        XCTAssertEqual(reloadedA.position, .centerRight)
 
         XCTAssertEqual(reloadedB.shape, .circle)
-        XCTAssertEqual(reloadedB.edgeStyle, .liquidGlass)
+        XCTAssertEqual(reloadedB.edgeStyle, .clean)
+        XCTAssertEqual(reloadedB.backgroundMode, .blurredBackground)
         XCTAssertEqual(reloadedB.hoverBehavior, .fadeAndBlur)
         XCTAssertEqual(reloadedB.hoverOpacity, 0.35, accuracy: 0.001)
         XCTAssertEqual(reloadedB.customOrigin, CGPoint(x: 410, y: 260))
 
         XCTAssertEqual(reloadedC.position, .topLeft)
         XCTAssertEqual(reloadedC.edgeStyle, .feathered)
+        XCTAssertEqual(reloadedC.backgroundMode, .off)
 
         // Snapping camera B clears only camera B's custom origin
-        reloaded.snapCamera("cam-facetime-hd", to: .bottomCenter)
+        reloaded.snapCamera("cam-facetime-hd", to: .centerLeft)
         XCTAssertNil(reloaded.profile(for: "cam-facetime-hd").customOrigin)
-        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").position, .bottomCenter)
+        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").position, .centerLeft)
 
         // Cycling all active cameras rotates every enabled camera independently
         reloaded.cycleAllCameraPositions()
-        XCTAssertEqual(reloaded.profile(for: "cam-continuity-iphone").position, .bottomRight) // topRight -> bottomRight
-        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").position, .bottomRight) // bottomCenter -> bottomRight
+        XCTAssertEqual(reloaded.profile(for: "cam-continuity-iphone").position, .bottomRight) // centerRight -> bottomRight
+        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").position, .bottomRight) // centerLeft -> bottomRight
         XCTAssertEqual(reloaded.profile(for: "cam-usb-desk").position, .topRight) // topLeft -> topRight
 
         // Disabling one camera keeps the others enabled
@@ -180,7 +187,33 @@ final class CameraOverlayTests: XCTestCase {
         reloaded.toggleCameraOverlay()
         XCTAssertTrue(reloaded.showCameraOverlay)
         XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
-        XCTAssertEqual(reloaded.profile(for: "cam-continuity-iphone").edgeStyle, .blurredEdge)
-        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").edgeStyle, .liquidGlass)
+        XCTAssertEqual(reloaded.profile(for: "cam-continuity-iphone").edgeStyle, .feathered)
+        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").edgeStyle, .clean)
+    }
+
+    func testOrientationAspectRatioFlippingAndCenterPlacement() {
+        XCTAssertEqual(CameraAspectRatio.ratio7x5.orientation, .landscape)
+        XCTAssertEqual(CameraAspectRatio.ratio5x7.orientation, .portrait)
+        XCTAssertEqual(CameraAspectRatio.ratio7x5.flipped(to: .portrait), .ratio5x7)
+        XCTAssertEqual(CameraAspectRatio.ratio5x7.flipped(to: .landscape), .ratio7x5)
+        XCTAssertEqual(CameraAspectRatio.ratio16x9.flipped(to: .portrait), .ratio9x16)
+        XCTAssertEqual(CameraAspectRatio.ratio4x3.flipped(to: .portrait), .ratio3x4)
+        XCTAssertEqual(CameraAspectRatio.ratio1x1.flipped(to: .portrait), .ratio1x1)
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = CGSize(width: 280, height: 200)
+        let leftFrame = CameraSmartPosition.centerLeft.frame(for: size, in: visible, margin: 24)
+        let rightFrame = CameraSmartPosition.centerRight.frame(for: size, in: visible, margin: 24)
+
+        XCTAssertEqual(leftFrame.minX, 24)
+        XCTAssertEqual(leftFrame.midY, visible.midY, accuracy: 1.0)
+        XCTAssertEqual(rightFrame.maxX, visible.maxX - 24)
+        XCTAssertEqual(rightFrame.midY, visible.midY, accuracy: 1.0)
+
+        // Legacy edge styles decode gracefully
+        let legacyBlurred = try? JSONDecoder().decode(CameraEdgeStyle.self, from: Data(#""blurredEdge""#.utf8))
+        let legacyGlass = try? JSONDecoder().decode(CameraEdgeStyle.self, from: Data(#""liquidGlass""#.utf8))
+        XCTAssertEqual(legacyBlurred, .feathered)
+        XCTAssertEqual(legacyGlass, .clean)
     }
 }

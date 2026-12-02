@@ -28,10 +28,27 @@ enum CameraShape: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+enum CameraOrientation: String, CaseIterable, Identifiable, Codable, Sendable {
+    case landscape
+    case portrait
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .landscape: return "Landscape"
+        case .portrait: return "Portrait"
+        }
+    }
+}
+
 enum CameraAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
     case ratio16x9
+    case ratio7x5
     case ratio4x3
     case ratio1x1
+    case ratio9x16
+    case ratio5x7
     case ratio3x4
 
     var id: String { rawValue }
@@ -39,9 +56,49 @@ enum CameraAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
     var title: String {
         switch self {
         case .ratio16x9: return "16:9"
+        case .ratio7x5: return "7:5"
         case .ratio4x3: return "4:3"
         case .ratio1x1: return "1:1"
+        case .ratio9x16: return "9:16"
+        case .ratio5x7: return "5:7"
         case .ratio3x4: return "3:4"
+        }
+    }
+
+    var orientation: CameraOrientation {
+        switch self {
+        case .ratio16x9, .ratio7x5, .ratio4x3, .ratio1x1:
+            return .landscape
+        case .ratio9x16, .ratio5x7, .ratio3x4:
+            return .portrait
+        }
+    }
+
+    static func cases(for orientation: CameraOrientation) -> [CameraAspectRatio] {
+        switch orientation {
+        case .landscape:
+            return [.ratio16x9, .ratio7x5, .ratio4x3, .ratio1x1]
+        case .portrait:
+            return [.ratio9x16, .ratio5x7, .ratio3x4, .ratio1x1]
+        }
+    }
+
+    func flipped(to targetOrientation: CameraOrientation) -> CameraAspectRatio {
+        switch targetOrientation {
+        case .landscape:
+            switch self {
+            case .ratio9x16: return .ratio16x9
+            case .ratio5x7: return .ratio7x5
+            case .ratio3x4: return .ratio4x3
+            default: return self
+            }
+        case .portrait:
+            switch self {
+            case .ratio16x9: return .ratio9x16
+            case .ratio7x5: return .ratio5x7
+            case .ratio4x3: return .ratio3x4
+            default: return self
+            }
         }
     }
 
@@ -49,8 +106,11 @@ enum CameraAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
     var ratio: CGFloat {
         switch self {
         case .ratio16x9: return 16.0 / 9.0
+        case .ratio7x5: return 7.0 / 5.0
         case .ratio4x3: return 4.0 / 3.0
         case .ratio1x1: return 1.0
+        case .ratio9x16: return 9.0 / 16.0
+        case .ratio5x7: return 5.0 / 7.0
         case .ratio3x4: return 3.0 / 4.0
         }
     }
@@ -70,8 +130,6 @@ enum CameraAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
 
 enum CameraEdgeStyle: String, CaseIterable, Identifiable, Codable, Sendable {
     case feathered
-    case blurredEdge
-    case liquidGlass
     case clean
 
     var id: String { rawValue }
@@ -79,18 +137,52 @@ enum CameraEdgeStyle: String, CaseIterable, Identifiable, Codable, Sendable {
     var title: String {
         switch self {
         case .feathered: return "Feathered"
-        case .blurredEdge: return "Blurred Edge"
-        case .liquidGlass: return "Liquid Glass"
         case .clean: return "Clean"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .feathered: return "Softly fades edges into the desktop like Presenter Overlay."
-        case .blurredEdge: return "Sharp center with a progressively blurred, soft outer rim."
-        case .liquidGlass: return "Crisp feed framed inside a frosted macOS Liquid Glass rim."
+        case .feathered: return "Softly fades edges into the desktop."
         case .clean: return "Sharp cutout with a subtle border and drop shadow."
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        switch raw {
+        case "clean", "liquidGlass":
+            self = .clean
+        default:
+            self = .feathered
+        }
+    }
+}
+
+enum CameraBackgroundMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case transparentCutout
+    case blurredBackground
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .transparentCutout: return "Transparent Cutout"
+        case .blurredBackground: return "Blurred Background"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .off:
+            return "Full camera feed with zero extra processing."
+        case .transparentCutout:
+            return "Uses Person Segmentation so only you float over your screen."
+        case .blurredBackground:
+            return "Uses Person Segmentation to keep you sharp with a softly blurred background."
         }
     }
 }
@@ -114,10 +206,10 @@ enum CameraHoverBehavior: String, CaseIterable, Identifiable, Codable, Sendable 
 
     var description: String {
         switch self {
-        case .fade: return "Fades out when your cursor approaches. Drag freely anytime."
-        case .fadeAndBlur: return "Fades and blurs on hover. Drag freely anytime."
+        case .fade: return "Fades out when your cursor approaches. Always click-through — hold ⌥ Option to drag."
+        case .fadeAndBlur: return "Fades and blurs on hover. Always click-through — hold ⌥ Option to drag."
         case .fadeClickThrough: return "Fades and passes clicks through to windows underneath. Hold ⌥ Option to drag."
-        case .off: return "Always stays fully opaque and draggable."
+        case .off: return "Stays fully opaque and click-through. Hold ⌥ Option to drag."
         }
     }
 }
@@ -127,6 +219,8 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
     case bottomLeft
     case topLeft
     case topRight
+    case centerLeft
+    case centerRight
     case bottomCenter
 
     var id: String { rawValue }
@@ -137,6 +231,8 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         case .bottomLeft: return "Bottom Left"
         case .topLeft: return "Top Left"
         case .topRight: return "Top Right"
+        case .centerLeft: return "Center Left"
+        case .centerRight: return "Center Right"
         case .bottomCenter: return "Bottom Center"
         }
     }
@@ -171,6 +267,12 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         case .topRight:
             x = visibleFrame.maxX - clampedW - margin
             y = visibleFrame.maxY - clampedH - margin
+        case .centerLeft:
+            x = visibleFrame.minX + margin
+            y = visibleFrame.midY - clampedH * 0.5
+        case .centerRight:
+            x = visibleFrame.maxX - clampedW - margin
+            y = visibleFrame.midY - clampedH * 0.5
         case .bottomCenter:
             x = visibleFrame.midX - clampedW * 0.5
             y = visibleFrame.minY + margin
@@ -230,11 +332,12 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     static let edgeFeatherRange: ClosedRange<Double> = 0.04...0.35
     static let borderWidthRange: ClosedRange<CGFloat> = 0...8
     static let zoomRange: ClosedRange<Double> = 1.0...3.0
-    static let hoverOpacityRange: ClosedRange<Double> = 0.05...0.60
+    static let hoverOpacityRange: ClosedRange<Double> = 0.0...0.60
 
     var aspectRatio: CameraAspectRatio
     var shape: CameraShape
     var edgeStyle: CameraEdgeStyle
+    var backgroundMode: CameraBackgroundMode
     var width: CGFloat
     var cornerRadius: CGFloat
     var edgeFeatherAmount: Double
@@ -250,6 +353,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         aspectRatio: .ratio4x3,
         shape: .roundedRect,
         edgeStyle: .feathered,
+        backgroundMode: .off,
         width: 280,
         cornerRadius: 28,
         edgeFeatherAmount: 0.16,
@@ -266,6 +370,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         aspectRatio: CameraAspectRatio = .ratio4x3,
         shape: CameraShape = .roundedRect,
         edgeStyle: CameraEdgeStyle = .feathered,
+        backgroundMode: CameraBackgroundMode = .off,
         width: CGFloat = 280,
         cornerRadius: CGFloat = 28,
         edgeFeatherAmount: Double = 0.16,
@@ -280,6 +385,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.aspectRatio = aspectRatio
         self.shape = shape
         self.edgeStyle = edgeStyle
+        self.backgroundMode = backgroundMode
         self.width = width
         self.cornerRadius = cornerRadius
         self.edgeFeatherAmount = edgeFeatherAmount
@@ -293,7 +399,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case aspectRatio, shape, edgeStyle, width, cornerRadius, edgeFeatherAmount
+        case aspectRatio, shape, edgeStyle, backgroundMode, width, cornerRadius, edgeFeatherAmount
         case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity
     }
 
@@ -302,6 +408,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.aspectRatio = try c.decodeIfPresent(CameraAspectRatio.self, forKey: .aspectRatio) ?? .ratio4x3
         self.shape = try c.decodeIfPresent(CameraShape.self, forKey: .shape) ?? .roundedRect
         self.edgeStyle = try c.decodeIfPresent(CameraEdgeStyle.self, forKey: .edgeStyle) ?? .feathered
+        self.backgroundMode = try c.decodeIfPresent(CameraBackgroundMode.self, forKey: .backgroundMode) ?? .off
         self.width = try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? 280
         self.cornerRadius = try c.decodeIfPresent(CGFloat.self, forKey: .cornerRadius) ?? 28
         self.edgeFeatherAmount = try c.decodeIfPresent(Double.self, forKey: .edgeFeatherAmount) ?? 0.16
@@ -319,6 +426,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
             aspectRatio: aspectRatio,
             shape: shape,
             edgeStyle: edgeStyle,
+            backgroundMode: backgroundMode,
             width: min(max(width, Self.widthRange.lowerBound), Self.widthRange.upperBound),
             cornerRadius: min(max(cornerRadius, Self.cornerRadiusRange.lowerBound), Self.cornerRadiusRange.upperBound),
             edgeFeatherAmount: min(max(edgeFeatherAmount, Self.edgeFeatherRange.lowerBound), Self.edgeFeatherRange.upperBound),

@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// First-install Liquid Glass onboarding sheet/window that checks and requests all macOS permissions
-/// once up front (Input Monitoring + Accessibility) with one-click Restart support.
+/// First-install Liquid Glass onboarding sheet/window that checks and requests macOS Accessibility
+/// permission once up front with one-click Restart support.
 struct PermissionOnboardingView: View {
     @Bindable var state: SessionState
     @Bindable var keystrokeMonitor: KeystrokeMonitor
@@ -21,7 +21,7 @@ struct PermissionOnboardingView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Welcome to ScreenScribble")
                         .font(.title2.weight(.semibold))
-                    Text("Grant optional macOS permissions so live global keystrokes work across all apps.")
+                    Text("Grant optional Accessibility permission so live global keystrokes work across all apps.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -30,17 +30,8 @@ struct PermissionOnboardingView: View {
 
             VStack(spacing: 10) {
                 permissionRow(
-                    title: "Input Monitoring",
-                    subtitle: "Enables KeyCastr-style Show Keystrokes across all apps (password fields are automatically excluded).",
-                    granted: keystrokeMonitor.hasInputMonitoring,
-                    buttonTitle: "Open…"
-                ) {
-                    keystrokeMonitor.openInputMonitoringSettings()
-                }
-
-                permissionRow(
                     title: "Device Control & Data Access (Accessibility)",
-                    subtitle: "Enables zero-CPU backup keystroke capture when Input Monitoring is unavailable.",
+                    subtitle: "Enables KeyCastr-style Show Keystrokes across all apps (password fields are automatically excluded).",
                     granted: keystrokeMonitor.hasAccessibility,
                     buttonTitle: "Open…"
                 ) {
@@ -111,7 +102,7 @@ struct PermissionOnboardingView: View {
             keystrokeMonitor.requestPermissions()
         }
         .task {
-            while !Task.isCancelled && !(keystrokeMonitor.hasInputMonitoring && keystrokeMonitor.hasAccessibility) {
+            while !Task.isCancelled && !keystrokeMonitor.hasAccessibility {
                 try? await Task.sleep(for: .seconds(1.2))
                 keystrokeMonitor.refreshPermissionStatus()
             }

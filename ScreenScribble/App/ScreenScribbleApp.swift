@@ -7,6 +7,7 @@ final class AppController {
     let windowManager: OverlayWindowManager
     let updateManager: UpdateManager
     let onboardingController = PermissionOnboardingWindowController()
+    let updaterWindowController = UpdaterWindowController()
 
     init() {
         let session = SessionState()
@@ -36,14 +37,14 @@ final class AppController {
         let monitor = windowManager.keystrokeMonitor
         monitor.refreshPermissionStatus()
 
-        // After an in-app update, stale ad-hoc TCC entries were cleared during swap.
-        // Always register the new binary in Input Monitoring so it's ready to toggle ON cleanly;
+        // After an in-app update, stale ad-hoc Accessibility TCC entries were cleared during swap.
+        // Always register the new binary in Accessibility so it's ready to toggle ON cleanly;
         // if Show Keystrokes is enabled and permission isn't granted yet, also show the onboarding sheet.
         if updateManager.didJustUpdate && !monitor.hasPermission {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(350))
                 guard let self else { return }
-                self.windowManager.keystrokeMonitor.requestInputMonitoringAccess()
+                self.windowManager.keystrokeMonitor.requestAccessibilityAccess()
                 if self.state.showKeystrokes && !self.windowManager.keystrokeMonitor.hasPermission {
                     self.onboardingController.present(state: self.state, keystrokeMonitor: self.windowManager.keystrokeMonitor)
                 }
@@ -52,7 +53,7 @@ final class AppController {
         }
 
         guard !state.hasCompletedOnboarding else { return }
-        if monitor.hasInputMonitoring && monitor.hasAccessibility {
+        if monitor.hasAccessibility {
             state.hasCompletedOnboarding = true
             return
         }
@@ -371,13 +372,13 @@ struct ScreenScribbleApp: App {
             set: { state.pencilOnlyMode = $0 }
         ))
 
-        Toggle("Collect Diagnostic Logs", isOn: Binding(
+        Toggle("Debug Mode", isOn: Binding(
             get: { state.diagnosticLoggingEnabled },
             set: { state.diagnosticLoggingEnabled = $0 }
         ))
 
         if state.diagnosticLoggingEnabled {
-            Button("Reveal Diagnostic Log…") {
+            Button("Reveal Debug Log…") {
                 DiagnosticLogger.shared.revealLogInFinder()
             }
         }
@@ -385,8 +386,7 @@ struct ScreenScribbleApp: App {
         Divider()
 
         Button(controller.updateManager.menuItemTitle) {
-            wireSettingsAction()
-            state.onOpenSettings?()
+            controller.updaterWindowController.present(updateManager: controller.updateManager)
             if let release = controller.updateManager.availableRelease {
                 Task {
                     await controller.updateManager.installAndRelaunch(release)
