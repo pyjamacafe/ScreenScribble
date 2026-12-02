@@ -534,6 +534,8 @@ final class SessionState {
         static let selectedCameraID = "selectedCameraID"
         static let cameraProfiles = "cameraProfiles"
         static let hasCompletedOnboarding = "hasCompletedOnboarding"
+        static let virtualDisplayPreset = "virtualDisplayPreset"
+        static let virtualDisplayAutoMirror = "virtualDisplayAutoMirror"
     }
 
     private let defaults: UserDefaults
@@ -618,6 +620,14 @@ final class SessionState {
 
     var autoClearOnHide: Bool {
         didSet { defaults.set(autoClearOnHide, forKey: DefaultsKey.autoClearOnHide) }
+    }
+
+    var virtualDisplayPreset: VirtualDisplayPreset {
+        didSet { defaults.set(virtualDisplayPreset.rawValue, forKey: DefaultsKey.virtualDisplayPreset) }
+    }
+
+    var virtualDisplayAutoMirror: Bool {
+        didSet { defaults.set(virtualDisplayAutoMirror, forKey: DefaultsKey.virtualDisplayAutoMirror) }
     }
 
     /// When enabled, canvas drawing strictly accepts stylus/Apple Pencil (`.tabletPoint`) input
@@ -863,6 +873,13 @@ final class SessionState {
         }
 
         self.hasCompletedOnboarding = defaults.bool(forKey: DefaultsKey.hasCompletedOnboarding)
+        self.virtualDisplayPreset = defaults.string(forKey: DefaultsKey.virtualDisplayPreset)
+            .flatMap(VirtualDisplayPreset.init(rawValue:)) ?? .fhd1080
+        if defaults.object(forKey: DefaultsKey.virtualDisplayAutoMirror) != nil {
+            self.virtualDisplayAutoMirror = defaults.bool(forKey: DefaultsKey.virtualDisplayAutoMirror)
+        } else {
+            self.virtualDisplayAutoMirror = true
+        }
         self.connectedDisplays = DisplayInfo.connectedDisplays()
 
         var loadedShortcuts: [ShortcutAction: KeyShortcut] = [:]
