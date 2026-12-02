@@ -28,7 +28,7 @@ struct FloatingToolbarView: View {
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 8) {
                 switch activeDrawer {
-                case .pen where state.activeTool == .pen:
+                case .pen where state.activeTool == .pen || state.activeTool == .fill:
                     penOptionsDrawer
                         .glassEffectID("pen-drawer", in: glassNamespace)
                         .transition(drawerTransition)
@@ -132,6 +132,13 @@ struct FloatingToolbarView: View {
             case .eraser:
                 activeDrawer = .none
                 state.selectTool(.eraser)
+            case .fill:
+                if state.activeTool == .fill {
+                    activeDrawer = (activeDrawer == .pen) ? .none : .pen
+                } else {
+                    state.selectTool(.fill)
+                    activeDrawer = .none
+                }
             case .select:
                 activeDrawer = .none
                 state.selectTool(.select)
@@ -153,9 +160,9 @@ struct FloatingToolbarView: View {
                         }
                     }
 
-                if tool == .pen {
+                if tool == .pen || tool == .fill {
                     Circle()
-                        .fill(state.penColor.swiftUIColor)
+                        .fill(state.activePenSwiftUIColor)
                         .stroke(.primary.opacity(0.35), lineWidth: 0.75)
                         .frame(width: 8, height: 8)
                         .offset(x: -4, y: -4)
@@ -455,6 +462,66 @@ struct FloatingToolbarView: View {
                 }
             }
 
+            if state.boardMode != .transparent {
+                Divider().frame(height: 18)
+
+                let captureKey = "board-capture-scene"
+                Button {
+                    state.captureBoardScene()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bookmark.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Scene")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background {
+                        if hoveredID == captureKey {
+                            Capsule().fill(Color.primary.opacity(0.12))
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(ToolbarPressButtonStyle())
+                .onHover { updateHover(captureKey, isHovering: $0) }
+                .help("Capture Scene (\(state.shortcut(for: .captureScene).displayString))")
+
+                if !state.boardScenes.isEmpty {
+                    HStack(spacing: 3) {
+                        ForEach(Array(state.boardScenes.enumerated()), id: \.element.id) { index, scene in
+                            let sceneKey = "board-scene-\(scene.id.uuidString)"
+                            Button {
+                                state.navigateToBoardScene(id: scene.id)
+                            } label: {
+                                Text("S\(index + 1)")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background {
+                                        Capsule().fill(
+                                            hoveredID == sceneKey
+                                                ? Color.accentColor.opacity(0.28)
+                                                : Color.primary.opacity(0.10)
+                                        )
+                                    }
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                            .onHover { updateHover(sceneKey, isHovering: $0) }
+                            .help("Jump to \(scene.name) (right-click to delete)")
+                            .contextMenu {
+                                Button("Delete \(scene.name)", role: .destructive) {
+                                    state.deleteBoardScene(id: scene.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if state.hasBoardStrokes {
                 Divider().frame(height: 18)
 
@@ -521,6 +588,7 @@ struct FloatingToolbarView: View {
         case .pen: return state.activePenSwiftUIColor
         case .sharpie: return state.sharpieColor.swiftUIColor
         case .eraser: return .pink
+        case .fill: return state.activePenSwiftUIColor
         case .select: return .accentColor
         case .focus: return .indigo
         }
@@ -534,7 +602,9 @@ struct FloatingToolbarView: View {
         case .sharpie:
             return "Sharpie (\(key)) — Click again for color & persistent/timeout mode"
         case .eraser:
-            return "Eraser (\(key)) — Selectively erase Pen & Sharpie strokes"
+            return "Eraser (\(key)) — Selectively erase strokes & fills"
+        case .fill:
+            return "Flood Fill (\(key)) — Click inside a closed shape to fill (click again for color)"
         case .select:
             return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
         case .focus:

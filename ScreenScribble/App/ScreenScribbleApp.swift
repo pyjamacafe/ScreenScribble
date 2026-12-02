@@ -498,6 +498,34 @@ struct ScreenScribbleApp: App {
 
             Divider()
 
+            Button("Capture Scene") {
+                state.captureBoardScene()
+            }
+            .menuKeyboardShortcut(state.shortcut(for: .captureScene))
+            .disabled(state.boardMode == .transparent)
+
+            if !state.boardScenes.isEmpty {
+                Menu("Scenes (\(state.boardScenes.count))") {
+                    ForEach(state.boardScenes) { scene in
+                        Button(scene.name) {
+                            state.navigateToBoardScene(id: scene.id)
+                        }
+                    }
+
+                    Divider()
+
+                    Menu("Delete Scene") {
+                        ForEach(state.boardScenes) { scene in
+                            Button(scene.name, role: .destructive) {
+                                state.deleteBoardScene(id: scene.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
             Button("Save Whiteboard As (.wb)…") {
                 state.saveWhiteboardAsPDF()
             }

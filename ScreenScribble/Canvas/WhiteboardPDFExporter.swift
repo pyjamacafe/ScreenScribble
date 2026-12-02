@@ -33,52 +33,91 @@ enum WhiteboardWBExporter {
         let isSharpie: Bool
     }
 
+    struct WBFill: Codable, Equatable, Sendable {
+        let id: UUID
+        let contours: [[CGPoint]]
+        let color: WBCodableColor
+        let opacity: Double
+        let presetIndex: Int
+    }
+
+    struct WBScene: Codable, Equatable, Sendable {
+        let id: UUID
+        let name: String
+        let centerX: Double
+        let centerY: Double
+        let scale: Double
+    }
+
     struct WBEmptyRecord: Codable, Equatable, Sendable {}
 
     struct WBDocument: Codable, Equatable, Sendable {
         let strokes: [WBStroke]
         let placedImages: [WBEmptyRecord]
-        let fills: [WBEmptyRecord]
-        let scenes: [WBEmptyRecord]
+        let fills: [WBFill]
+        let scenes: [WBScene]
         let shapes: [WBEmptyRecord]
         let textLabels: [WBEmptyRecord]
     }
 
     static let originMargin: CGFloat = 100.0
 
-    /// Encodes committed board strokes into Tissue Box `.wb` JSON data with Y-down coordinates
-    /// normalized so even far-panned drawings open cleanly near `(100, 100)` in Tissue Box.
-    static func exportWBData(strokes: [CommittedStroke]) -> Data? {
-        let nonEmpty = strokes.filter { !$0.points.isEmpty }
-        guard !nonEmpty.isEmpty else { return nil }
+    /// Encodes committed board strokes, flood fills, and captured scenes into Tissue Box `.wb` JSON data
+    /// with Y-down coordinates normalized so even far-panned drawings open cleanly near `(100, 100)` in Tissue Box.
+    static func exportWBData(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill] = [],
+        scenes: [BoardScene] = []
+    ) -> Data? {
+        let nonEmptyStrokes = strokes.filter { !$0.points.isEmpty }
+        let nonEmptyFills = fills.filter { !$0.contours.isEmpty }
+        guard !nonEmptyStrokes.isEmpty || !nonEmptyFills.isEmpty || !scenes.isEmpty else { return nil }
 
         var minX = CGFloat.greatestFiniteMagnitude
         var maxY = -CGFloat.greatestFiniteMagnitude
-        for stroke in nonEmpty {
+        for stroke in nonEmptyStrokes {
             for p in stroke.points {
                 if p.x < minX { minX = p.x }
                 if p.y > maxY { maxY = p.y }
             }
         }
+        for fill in nonEmptyFills {
+            for loop in fill.contours {
+                for p in loop {
+                    if p.x < minX { minX = p.x }
+                    if p.y > maxY { maxY = p.y }
+                }
+            }
+        }
+        if !minX.isFinite || !maxY.isFinite {
+            for sc in scenes {
+                let x = CGFloat(sc.centerX)
+                let y = CGFloat(sc.centerY)
+                if x < minX { minX = x }
+                if y > maxY { maxY = y }
+            }
+        }
         guard minX.isFinite, maxY.isFinite else { return nil }
 
-        let wbStrokes: [WBStroke] = nonEmpty.map { stroke in
-            let nsColor = (NSColor(cgColor: stroke.color) ?? NSColor.black).usingColorSpace(.sRGB) ?? NSColor.black
+        func toWBPoint(_ p: CGPoint) -> CGPoint {
+            CGPoint(
+                x: (p.x - minX) + originMargin,
+                y: (maxY - p.y) + originMargin
+            )
+        }
+
+        func toWBCodableColor(_ cgColor: CGColor) -> WBCodableColor {
+            let nsColor = (NSColor(cgColor: cgColor) ?? NSColor.black).usingColorSpace(.sRGB) ?? NSColor.black
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
             nsColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+            return WBCodableColor(r: Double(r), g: Double(g), b: Double(b), a: Double(a))
+        }
 
-            // Flip AppKit Y-up coordinates into Tissue Box Y-down canvas coordinates
-            let flippedPoints = stroke.points.map { p in
-                CGPoint(
-                    x: (p.x - minX) + originMargin,
-                    y: (maxY - p.y) + originMargin
-                )
-            }
-
-            return WBStroke(
+        let wbStrokes: [WBStroke] = nonEmptyStrokes.map { stroke in
+            WBStroke(
                 id: stroke.id,
-                points: flippedPoints,
-                color: WBCodableColor(r: Double(r), g: Double(g), b: Double(b), a: Double(a)),
+                points: stroke.points.map(toWBPoint),
+                color: toWBCodableColor(stroke.color),
                 lineWidth: stroke.lineWidth,
                 isEraser: false,
                 presetIndex: -1,
@@ -87,11 +126,32 @@ enum WhiteboardWBExporter {
             )
         }
 
+        let wbFills: [WBFill] = nonEmptyFills.map { fill in
+            WBFill(
+                id: fill.id,
+                contours: fill.contours.map { loop in loop.map(toWBPoint) },
+                color: toWBCodableColor(fill.color),
+                opacity: fill.opacity,
+                presetIndex: -1
+            )
+        }
+
+        let wbScenes: [WBScene] = scenes.map { sc in
+            let pt = toWBPoint(CGPoint(x: sc.centerX, y: sc.centerY))
+            return WBScene(
+                id: sc.id,
+                name: sc.name,
+                centerX: Double(pt.x),
+                centerY: Double(pt.y),
+                scale: sc.scale
+            )
+        }
+
         let document = WBDocument(
             strokes: wbStrokes,
             placedImages: [],
-            fills: [],
-            scenes: [],
+            fills: wbFills,
+            scenes: wbScenes,
             shapes: [],
             textLabels: []
         )
@@ -107,8 +167,13 @@ enum WhiteboardWBExporter {
 
     /// Writes `.wb` JSON data atomically into `url`, creating parent directories automatically.
     @discardableResult
-    static func writeWBFile(strokes: [CommittedStroke], to url: URL) -> Bool {
-        guard let data = exportWBData(strokes: strokes) else { return false }
+    static func writeWBFile(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill] = [],
+        scenes: [BoardScene] = [],
+        to url: URL
+    ) -> Bool {
+        guard let data = exportWBData(strokes: strokes, fills: fills, scenes: scenes) else { return false }
         let directory = url.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -122,8 +187,12 @@ enum WhiteboardWBExporter {
     /// Presents a native macOS Save Panel to write the whiteboard as a Tissue Box `.wb` file.
     /// Returns `true` if the user saved the file, `false` if cancelled or failed.
     @discardableResult
-    static func presentSavePanel(strokes: [CommittedStroke]) -> Bool {
-        guard let data = exportWBData(strokes: strokes) else {
+    static func presentSavePanel(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill] = [],
+        scenes: [BoardScene] = []
+    ) -> Bool {
+        guard let data = exportWBData(strokes: strokes, fills: fills, scenes: scenes) else {
             return false
         }
 

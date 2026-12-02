@@ -1444,8 +1444,8 @@ private struct ShortcutsSettingsPane: View {
         .quit
     ]
     private let toolActions: [ShortcutAction] = [
-        .pen, .sharpie, .eraser, .select, .focus,
-        .toggleBoard, .toggleToolbar, .clearCanvas
+        .pen, .sharpie, .eraser, .fill, .select, .focus,
+        .toggleBoard, .captureScene, .toggleToolbar, .clearCanvas
     ]
 
     private var duplicateShortcuts: Set<KeyShortcut> {

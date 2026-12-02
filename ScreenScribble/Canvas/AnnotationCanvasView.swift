@@ -11,14 +11,18 @@ import QuartzCore
 final class AnnotationCanvasView: NSView {
     private enum UndoAction {
         case addStroke(CommittedStroke)
+        case addFill(CommittedFill)
         case eraseStrokes([(stroke: CommittedStroke, index: Int)])
+        case eraseFills([(fill: CommittedFill, index: Int)])
         case moveStrokes(strokeIDs: Set<UUID>, delta: CGPoint)
-        case clearAll([CommittedStroke])
+        case clearAll(strokes: [CommittedStroke], fills: [CommittedFill])
     }
 
     private final class SurfaceStorage {
+        let committedFillsLayer = CALayer()
         let committedStrokesLayer = CALayer()
         let fadingSharpiesLayer = CALayer()
+        var fills: [CommittedFill] = []
         var strokes: [CommittedStroke] = []
         var fadingSharpies: [CommittedStroke] = []
         var undoStack: [UndoAction] = []
@@ -136,9 +140,11 @@ final class AnnotationCanvasView: NSView {
 
     var onHistoryStateChanged: (() -> Void)?
 
-    var hasStrokes: Bool { !activeSurface.strokes.isEmpty || !activeSurface.fadingSharpies.isEmpty }
-    var hasBoardStrokes: Bool { !boardSurface.strokes.isEmpty }
+    var hasStrokes: Bool { !activeSurface.strokes.isEmpty || !activeSurface.fills.isEmpty || !activeSurface.fadingSharpies.isEmpty }
+    var hasBoardStrokes: Bool { !boardSurface.strokes.isEmpty || !boardSurface.fills.isEmpty }
     var boardStrokes: [CommittedStroke] { boardSurface.strokes }
+    var boardFills: [CommittedFill] { boardSurface.fills }
+    var boardFillCount: Int { boardSurface.fills.count }
     var canUndo: Bool { !activeSurface.undoStack.isEmpty }
     var canRedo: Bool { !activeSurface.redoStack.isEmpty }
     var screenStrokeCount: Int { screenSurface.strokes.count }
@@ -186,16 +192,20 @@ final class AnnotationCanvasView: NSView {
         root.addSublayer(boardGridLayer)
 
         // 2. Screen surface (Transparent overlay strokes — completely separate from Whiteboard/Blackboard)
+        screenSurface.committedFillsLayer.actions = noLayerActions
         screenSurface.committedStrokesLayer.actions = noLayerActions
         screenSurface.fadingSharpiesLayer.actions = noLayerActions
+        root.addSublayer(screenSurface.committedFillsLayer)
         root.addSublayer(screenSurface.committedStrokesLayer)
         root.addSublayer(screenSurface.fadingSharpiesLayer)
 
-        // 3. Board surface inside infinite pannable world container
+        // 3. Board surface inside infinite pannable world container (fills behind strokes)
         boardWorldLayer.actions = noLayerActions
         boardWorldLayer.isHidden = true
+        boardSurface.committedFillsLayer.actions = noLayerActions
         boardSurface.committedStrokesLayer.actions = noLayerActions
         boardSurface.fadingSharpiesLayer.actions = noLayerActions
+        boardWorldLayer.addSublayer(boardSurface.committedFillsLayer)
         boardWorldLayer.addSublayer(boardSurface.committedStrokesLayer)
         boardWorldLayer.addSublayer(boardSurface.fadingSharpiesLayer)
         root.addSublayer(boardWorldLayer)
@@ -260,9 +270,11 @@ final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         boardLayer.frame = bounds
+        screenSurface.committedFillsLayer.frame = bounds
         screenSurface.committedStrokesLayer.frame = bounds
         screenSurface.fadingSharpiesLayer.frame = bounds
         boardWorldLayer.frame = bounds
+        boardSurface.committedFillsLayer.frame = bounds
         boardSurface.committedStrokesLayer.frame = bounds
         boardSurface.fadingSharpiesLayer.frame = bounds
         activePenLayer.frame = bounds
@@ -298,6 +310,7 @@ final class AnnotationCanvasView: NSView {
             boardGridLayer.isHidden = (state.boardPattern == .none)
             updateBoardGridPatternIfNeeded()
         }
+        screenSurface.committedFillsLayer.isHidden = isBoard
         screenSurface.committedStrokesLayer.isHidden = isBoard
         screenSurface.fadingSharpiesLayer.isHidden = isBoard
         boardWorldLayer.isHidden = !isBoard
@@ -394,6 +407,26 @@ final class AnnotationCanvasView: NSView {
     func resetBoardPan() {
         guard boardPanOffset != .zero else { return }
         boardPanOffset = .zero
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyBoardPanTransform()
+        CATransaction.commit()
+    }
+
+    /// World-space center of the current viewport on the infinite whiteboard.
+    var currentBoardWorldCenter: CGPoint {
+        CGPoint(
+            x: bounds.midX - boardPanOffset.x,
+            y: bounds.midY - boardPanOffset.y
+        )
+    }
+
+    /// Smoothly pans the whiteboard so `worldCenter` sits at the center of this display.
+    func centerBoard(on worldCenter: CGPoint) {
+        boardPanOffset = CGPoint(
+            x: round(bounds.midX - worldCenter.x),
+            y: round(bounds.midY - worldCenter.y)
+        )
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         applyBoardPanTransform()
@@ -520,9 +553,9 @@ final class AnnotationCanvasView: NSView {
     }
 
     private func clearSurface(_ surface: SurfaceStorage, recordUndo: Bool) {
-        guard !surface.strokes.isEmpty || !surface.fadingSharpies.isEmpty else { return }
-        if recordUndo && !surface.strokes.isEmpty {
-            surface.undoStack.append(.clearAll(surface.strokes))
+        guard !surface.strokes.isEmpty || !surface.fills.isEmpty || !surface.fadingSharpies.isEmpty else { return }
+        if recordUndo && (!surface.strokes.isEmpty || !surface.fills.isEmpty) {
+            surface.undoStack.append(.clearAll(strokes: surface.strokes, fills: surface.fills))
             surface.redoStack.removeAll()
         } else if !recordUndo {
             surface.undoStack.removeAll()
@@ -531,6 +564,10 @@ final class AnnotationCanvasView: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        for fill in surface.fills {
+            fill.layer.removeFromSuperlayer()
+        }
+        surface.fills.removeAll(keepingCapacity: true)
         for stroke in surface.strokes {
             stroke.layer.removeFromSuperlayer()
         }
@@ -611,19 +648,34 @@ final class AnnotationCanvasView: NSView {
                 surface.strokes.remove(at: idx)
             }
             selectedStrokeIDs.remove(stroke.id)
+        case .addFill(let fill):
+            fill.layer.removeFromSuperlayer()
+            if let idx = surface.fills.lastIndex(where: { $0.id == fill.id }) {
+                surface.fills.remove(at: idx)
+            }
         case .eraseStrokes(let items):
             for item in items.sorted(by: { $0.index < $1.index }) {
                 let insertIdx = min(item.index, surface.strokes.count)
                 surface.strokes.insert(item.stroke, at: insertIdx)
                 surface.committedStrokesLayer.insertSublayer(item.stroke.layer, at: UInt32(insertIdx))
             }
+        case .eraseFills(let items):
+            for item in items.sorted(by: { $0.index < $1.index }) {
+                let insertIdx = min(item.index, surface.fills.count)
+                surface.fills.insert(item.fill, at: insertIdx)
+                surface.committedFillsLayer.insertSublayer(item.fill.layer, at: UInt32(insertIdx))
+            }
         case .moveStrokes(let ids, let delta):
             let reverse = CGPoint(x: -delta.x, y: -delta.y)
             for stroke in surface.strokes where ids.contains(stroke.id) {
                 stroke.translate(by: reverse)
             }
-        case .clearAll(let previous):
-            for stroke in previous {
+        case .clearAll(let previousStrokes, let previousFills):
+            for fill in previousFills {
+                surface.fills.append(fill)
+                surface.committedFillsLayer.addSublayer(fill.layer)
+            }
+            for stroke in previousStrokes {
                 surface.strokes.append(stroke)
                 surface.committedStrokesLayer.addSublayer(stroke.layer)
             }
@@ -644,6 +696,9 @@ final class AnnotationCanvasView: NSView {
         case .addStroke(let stroke):
             surface.strokes.append(stroke)
             surface.committedStrokesLayer.addSublayer(stroke.layer)
+        case .addFill(let fill):
+            surface.fills.append(fill)
+            surface.committedFillsLayer.addSublayer(fill.layer)
         case .eraseStrokes(let items):
             let ids = Set(items.map(\.stroke.id))
             for item in items {
@@ -651,11 +706,21 @@ final class AnnotationCanvasView: NSView {
             }
             surface.strokes.removeAll { ids.contains($0.id) }
             selectedStrokeIDs.subtract(ids)
+        case .eraseFills(let items):
+            let ids = Set(items.map(\.fill.id))
+            for item in items {
+                item.fill.layer.removeFromSuperlayer()
+            }
+            surface.fills.removeAll { ids.contains($0.id) }
         case .moveStrokes(let ids, let delta):
             for stroke in surface.strokes where ids.contains(stroke.id) {
                 stroke.translate(by: delta)
             }
         case .clearAll:
+            for fill in surface.fills {
+                fill.layer.removeFromSuperlayer()
+            }
+            surface.fills.removeAll(keepingCapacity: true)
             for stroke in surface.strokes {
                 stroke.layer.removeFromSuperlayer()
             }
@@ -1165,6 +1230,9 @@ final class AnnotationCanvasView: NSView {
             }
             armDroppedMouseUpWatchdogIfNeeded()
 
+        case .fill:
+            break
+
         case .eraser:
             if !isErasing {
                 beginStroke(at: pt, isStylus: isStylus, timestamp: timestamp)
@@ -1294,6 +1362,9 @@ final class AnnotationCanvasView: NSView {
             )
             activeSharpieLayer.setPath(strokeBuilder.path)
             CATransaction.commit()
+
+        case .fill:
+            performFloodFill(at: canvasPoint(from: pt), contentsScale: scale)
 
         case .eraser:
             isErasing = true
@@ -1579,7 +1650,40 @@ final class AnnotationCanvasView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Eraser selectively removes only Pen and Sharpie strokes on the active surface (never Board or Focus overlays).
+    /// Flood-fills an enclosed region at `worldPoint` behind existing strokes using `FloodFillEngine`.
+    private func performFloodFill(at worldPoint: CGPoint, contentsScale: CGFloat) {
+        let surface = activeSurface
+        let barriers = surface.strokes.map {
+            FloodFillEngine.BarrierStroke(
+                points: $0.points,
+                boundingBox: $0.boundingBox,
+                lineWidth: $0.lineWidth
+            )
+        }
+        guard let contours = FloodFillEngine.computeContours(at: worldPoint, strokes: barriers) else {
+            return
+        }
+
+        let fillOpacity: Double = isBoardSurfaceActive ? 0.85 : 0.45
+        let fill = CommittedFill(
+            contours: contours,
+            color: state.activePenCGColor,
+            opacity: fillOpacity,
+            contentsScale: contentsScale
+        )
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        surface.fills.append(fill)
+        surface.committedFillsLayer.addSublayer(fill.layer)
+        CATransaction.commit()
+
+        surface.undoStack.append(.addFill(fill))
+        surface.redoStack.removeAll()
+        onHistoryStateChanged?()
+    }
+
+    /// Eraser selectively removes Pen/Sharpie strokes, or a flood fill when tapping directly on one.
     private func eraseStrokes(from start: CGPoint, to end: CGPoint) {
         let surface = activeSurface
         let eraserRadius: CGFloat = 14.0
@@ -1616,7 +1720,20 @@ final class AnnotationCanvasView: NSView {
             }
         }
 
-        guard !hitIndices.isEmpty || !fadingHitIndices.isEmpty else { return }
+        if hitIndices.isEmpty && fadingHitIndices.isEmpty {
+            // If no stroke was hit, check if the eraser clicked/swept directly over a flood fill
+            if let fillIdx = surface.fills.lastIndex(where: { $0.contains(worldPoint: end) }) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let removedFill = surface.fills.remove(at: fillIdx)
+                removedFill.layer.removeFromSuperlayer()
+                CATransaction.commit()
+                surface.undoStack.append(.eraseFills([(fill: removedFill, index: fillIdx)]))
+                surface.redoStack.removeAll()
+                onHistoryStateChanged?()
+            }
+            return
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)

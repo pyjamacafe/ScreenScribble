@@ -32,6 +32,7 @@
 		A10000092C00000100000001 /* FocusSpotlightLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000092C00000100000001 /* FocusSpotlightLayer.swift */; };
 		A100000F2C00000100000001 /* ToolCursorFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000112C00000100000001 /* ToolCursorFactory.swift */; };
 		A10000212C00000100000001 /* WhiteboardPDFExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000212C00000100000001 /* WhiteboardPDFExporter.swift */; };
+		A10000222C00000100000001 /* FloodFillEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000222C00000100000001 /* FloodFillEngine.swift */; };
 		A100000B2C00000100000001 /* FloatingToolbarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000B2C00000100000001 /* FloatingToolbarView.swift */; };
 		A100000C2C00000100000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000C2C00000100000001 /* SettingsView.swift */; };
 		A100000D2C00000100000001 /* HotkeyRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000D2C00000100000001 /* HotkeyRecorderView.swift */; };
@@ -82,6 +83,7 @@
 		B10000092C00000100000001 /* FocusSpotlightLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSpotlightLayer.swift; sourceTree = "<group>"; };
 		B10000112C00000100000001 /* ToolCursorFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCursorFactory.swift; sourceTree = "<group>"; };
 		B10000212C00000100000001 /* WhiteboardPDFExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhiteboardPDFExporter.swift; sourceTree = "<group>"; };
+		B10000222C00000100000001 /* FloodFillEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloodFillEngine.swift; sourceTree = "<group>"; };
 		B100000B2C00000100000001 /* FloatingToolbarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingToolbarView.swift; sourceTree = "<group>"; };
 		B100000C2C00000100000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		B100000D2C00000100000001 /* HotkeyRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyRecorderView.swift; sourceTree = "<group>"; };
@@ -175,6 +177,7 @@
 				B10000092C00000100000001 /* FocusSpotlightLayer.swift */,
 				B10000112C00000100000001 /* ToolCursorFactory.swift */,
 				B10000212C00000100000001 /* WhiteboardPDFExporter.swift */,
+				B10000222C00000100000001 /* FloodFillEngine.swift */,
 			);
 			path = Canvas;
 			sourceTree = "<group>";
@@ -384,6 +387,7 @@
 				A10000092C00000100000001 /* FocusSpotlightLayer.swift in Sources */,
 				A100000F2C00000100000001 /* ToolCursorFactory.swift in Sources */,
 				A10000212C00000100000001 /* WhiteboardPDFExporter.swift in Sources */,
+				A10000222C00000100000001 /* FloodFillEngine.swift in Sources */,
 				A100000B2C00000100000001 /* FloatingToolbarView.swift in Sources */,
 				A100000C2C00000100000001 /* SettingsView.swift in Sources */,
 				A100000D2C00000100000001 /* HotkeyRecorderView.swift in Sources */,

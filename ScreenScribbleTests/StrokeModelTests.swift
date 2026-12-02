@@ -958,4 +958,115 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertEqual(reloaded.boardPattern, .ruled)
         XCTAssertEqual(reloaded.resolvedWhiteboardSaveDirectoryURL.path, tempDir.path)
     }
+
+    @MainActor
+    func testFloodFillFillsClosedShapeRejectsOpenShapeAndSupportsUndoAndEraser() {
+        let suiteName = "com.screenscribble.tests.floodfill.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Draw a closed square from (200, 200) to (360, 360)
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 360, y: 200), isStylus: false, timestamp: 1.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 360, y: 360), isStylus: false, timestamp: 1.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 360), isStylus: false, timestamp: 1.15)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.20)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.25)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+
+        // Tap inside the closed square with Fill tool
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        XCTAssertEqual(canvas.boardFillCount, 1, "Flood fill should fill a closed shape")
+        XCTAssertFalse(canvas.boardFills[0].contours.isEmpty)
+
+        // Tap outside the square (open space) — bleed guard should reject
+        canvas.handlePointerDown(at: CGPoint(x: 50, y: 50), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.05)
+        XCTAssertEqual(canvas.boardFillCount, 1, "Flood fill must reject unbounded open regions")
+
+        // Undo & Redo for fill
+        canvas.undo()
+        XCTAssertEqual(canvas.boardFillCount, 0)
+        canvas.redo()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        // Eraser removes fill when tapping inside it (away from border stroke)
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.05)
+        XCTAssertEqual(canvas.boardFillCount, 0)
+        XCTAssertEqual(canvas.boardStrokeCount, 1, "Erasing interior fill should leave border stroke intact")
+
+        // Undo restores erased fill
+        canvas.undo()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+    }
+
+    @MainActor
+    func testScenesCaptureNavigateAndExportFillsAndScenesToWB() {
+        let suiteName = "com.screenscribble.tests.sceneswb.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Draw a closed triangle and flood-fill it
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 400, y: 300), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 540, y: 300), isStylus: false, timestamp: 1.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 470, y: 440), isStylus: false, timestamp: 1.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 400, y: 300), isStylus: false, timestamp: 1.15)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.20)
+
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 470, y: 350), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        // Pan whiteboard and capture scene
+        canvas.panBoard(by: CGPoint(x: -300, y: 180))
+        let capturedCenter = canvas.currentBoardWorldCenter
+        let scene = BoardScene(name: "Scene 1", centerX: capturedCenter.x, centerY: capturedCenter.y)
+
+        // Pan elsewhere and navigate back to captured scene
+        canvas.panBoard(by: CGPoint(x: 900, y: -600))
+        XCTAssertNotEqual(canvas.currentBoardWorldCenter.x, capturedCenter.x)
+        canvas.centerBoard(on: CGPoint(x: scene.centerX, y: scene.centerY))
+        XCTAssertEqual(canvas.currentBoardWorldCenter.x, capturedCenter.x, accuracy: 0.5)
+        XCTAssertEqual(canvas.currentBoardWorldCenter.y, capturedCenter.y, accuracy: 0.5)
+
+        // Export strokes + fills + scenes to Tissue Box .wb format
+        let wbData = WhiteboardWBExporter.exportWBData(
+            strokes: canvas.boardStrokes,
+            fills: canvas.boardFills,
+            scenes: [scene]
+        )
+        XCTAssertNotNil(wbData)
+        if let wbData {
+            let decoded = try? JSONDecoder().decode(WhiteboardWBExporter.WBDocument.self, from: wbData)
+            XCTAssertNotNil(decoded)
+            XCTAssertEqual(decoded?.strokes.count, 1)
+            XCTAssertEqual(decoded?.fills.count, 1)
+            XCTAssertEqual(decoded?.fills.first?.presetIndex, -1)
+            XCTAssertFalse(decoded?.fills.first?.contours.isEmpty ?? true)
+            XCTAssertEqual(decoded?.scenes.count, 1)
+            XCTAssertEqual(decoded?.scenes.first?.name, "Scene 1")
+            XCTAssertEqual(decoded?.scenes.first?.scale, 1.0)
+        }
+    }
 }

@@ -9,6 +9,7 @@ import SwiftUI
 enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
     case pen
     case sharpie
+    case fill
     case eraser
     case select
     case focus
@@ -19,6 +20,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .pen: return "Pen"
         case .sharpie: return "Sharpie"
+        case .fill: return "Fill"
         case .eraser: return "Eraser"
         case .select: return "Select"
         case .focus: return "Focus"
@@ -31,6 +33,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .pen: return "pencil.tip"
         case .sharpie: return "highlighter"
+        case .fill: return "drop.fill"
         case .eraser: return "eraser.fill"
         case .select: return "rectangle.dashed"
         case .focus: return "circle.dashed.inset.filled"
@@ -41,10 +44,27 @@ enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .pen: return "1"
         case .sharpie: return "2"
-        case .eraser: return "3"
-        case .select: return "4"
-        case .focus: return "5"
+        case .fill: return "3"
+        case .eraser: return "4"
+        case .select: return "5"
+        case .focus: return "6"
         }
+    }
+}
+
+struct BoardScene: Identifiable, Codable, Equatable, Sendable {
+    var id: UUID
+    var name: String
+    var centerX: Double
+    var centerY: Double
+    var scale: Double
+
+    init(id: UUID = UUID(), name: String, centerX: Double, centerY: Double, scale: Double = 1.0) {
+        self.id = id
+        self.name = name
+        self.centerX = centerX
+        self.centerY = centerY
+        self.scale = scale
     }
 }
 
@@ -324,10 +344,12 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case cycleCameraPosition
     case pen
     case sharpie
+    case fill
     case eraser
     case select
     case focus
     case toggleBoard
+    case captureScene
     case toggleToolbar
     case clearCanvas
     case openSettings
@@ -343,10 +365,12 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cycleCameraPosition: return "Cycle Camera Corner (Global)"
         case .pen: return "Pen Tool"
         case .sharpie: return "Sharpie Tool"
+        case .fill: return "Flood Fill Tool"
         case .eraser: return "Eraser Tool"
         case .select: return "Selection Tool"
         case .focus: return "Toggle Focus Spotlight"
         case .toggleBoard: return "Toggle Whiteboard / Board"
+        case .captureScene: return "Capture Whiteboard Scene"
         case .toggleToolbar: return "Toggle Floating Toolbar"
         case .clearCanvas: return "Clear Canvas"
         case .openSettings: return "Settings…"
@@ -377,6 +401,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: 0)
         case .sharpie:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_S), carbonModifiers: 0)
+        case .fill:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_G), carbonModifiers: 0)
         case .eraser:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_E), carbonModifiers: 0)
         case .select:
@@ -385,6 +411,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_F), carbonModifiers: 0)
         case .toggleBoard:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_W), carbonModifiers: 0)
+        case .captureScene:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_B), carbonModifiers: 0)
         case .toggleToolbar:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: 0)
         case .clearCanvas:
@@ -400,6 +428,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         switch tool {
         case .pen: return .pen
         case .sharpie: return .sharpie
+        case .fill: return .fill
         case .eraser: return .eraser
         case .select: return .select
         case .focus: return .focus
@@ -676,6 +705,7 @@ final class SessionState {
     var canRedo: Bool = false
     var hasStrokes: Bool = false
     var hasBoardStrokes: Bool = false
+    var boardScenes: [BoardScene] = []
 
     /// Menu bar icon reflects the active tool while overlay is active, and reverts to `scribble` when hidden.
     var menuBarSymbolName: String {
@@ -1032,6 +1062,9 @@ final class SessionState {
     @ObservationIgnored var onClearCanvas: (() -> Void)?
     @ObservationIgnored var onClearWhiteboard: (() -> Void)?
     @ObservationIgnored var onSaveWhiteboardPDF: (() -> Void)?
+    @ObservationIgnored var onCaptureBoardScene: (() -> Void)?
+    @ObservationIgnored var onNavigateToBoardScene: ((UUID) -> Void)?
+    @ObservationIgnored var onDeleteBoardScene: ((UUID) -> Void)?
     @ObservationIgnored var onUndo: (() -> Void)?
     @ObservationIgnored var onRedo: (() -> Void)?
     @ObservationIgnored var onToolbarVisibilityChanged: (() -> Void)?
@@ -1279,6 +1312,18 @@ final class SessionState {
 
     func saveWhiteboardAsPDF() {
         onSaveWhiteboardPDF?()
+    }
+
+    func captureBoardScene() {
+        onCaptureBoardScene?()
+    }
+
+    func navigateToBoardScene(id: UUID) {
+        onNavigateToBoardScene?(id)
+    }
+
+    func deleteBoardScene(id: UUID) {
+        onDeleteBoardScene?(id)
     }
 
     func updateBoardPaletteColor(at index: Int, color: Color) {

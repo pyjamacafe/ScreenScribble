@@ -78,6 +78,9 @@ final class OverlayWindowManager {
         state.onClearCanvas = { [weak self] in self?.clearAllCanvases() }
         state.onClearWhiteboard = { [weak self] in self?.clearWhiteboard(recordUndo: false) }
         state.onSaveWhiteboardPDF = { [weak self] in _ = self?.saveWhiteboardAsPDF() }
+        state.onCaptureBoardScene = { [weak self] in self?.captureBoardScene() }
+        state.onNavigateToBoardScene = { [weak self] id in self?.navigateToBoardScene(id: id) }
+        state.onDeleteBoardScene = { [weak self] id in self?.deleteBoardScene(id: id) }
         state.onUndo = { [weak self] in self?.undoActiveCanvas() }
         state.onRedo = { [weak self] in self?.redoActiveCanvas() }
         state.onToolbarVisibilityChanged = { [weak self] in self?.syncToolbarVisibility() }
@@ -852,12 +855,54 @@ final class OverlayWindowManager {
         return canvasPanels.values.flatMap { $0.view.boardStrokes }
     }
 
+    func collectBoardFills() -> [CommittedFill] {
+        if let active = activeCanvasView(), active.hasBoardStrokes {
+            return active.boardFills
+        }
+        return canvasPanels.values.flatMap { $0.view.boardFills }
+    }
+
+    func captureBoardScene() {
+        guard let canvas = activeCanvasView() else { return }
+        if state.boardMode == .transparent {
+            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
+        }
+        let center = canvas.currentBoardWorldCenter
+        let scene = BoardScene(
+            name: "Scene \(state.boardScenes.count + 1)",
+            centerX: Double(center.x),
+            centerY: Double(center.y),
+            scale: 1.0
+        )
+        state.boardScenes.append(scene)
+        scheduleWhiteboardAutoSave()
+    }
+
+    func navigateToBoardScene(id: UUID) {
+        guard let scene = state.boardScenes.first(where: { $0.id == id }) else { return }
+        if state.boardMode == .transparent {
+            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
+        } else if !state.isOverlayVisible {
+            showOverlay()
+        }
+        let targetCenter = CGPoint(x: scene.centerX, y: scene.centerY)
+        for entry in canvasPanels.values {
+            entry.view.centerBoard(on: targetCenter)
+        }
+    }
+
+    func deleteBoardScene(id: UUID) {
+        state.boardScenes.removeAll { $0.id == id }
+        scheduleWhiteboardAutoSave()
+    }
+
     func clearWhiteboard(recordUndo: Bool = false, saveBeforeClearing: Bool = true) {
         if saveBeforeClearing {
             // Save the completed session into its existing .wb file before clearing,
             // then rotate so the next whiteboard session gets a fresh filename.
             flushWhiteboardAutoSave(rotateSession: true)
         }
+        state.boardScenes.removeAll()
         for entry in canvasPanels.values {
             entry.view.clearBoard(recordUndo: recordUndo)
         }
@@ -866,7 +911,7 @@ final class OverlayWindowManager {
 
     func scheduleWhiteboardAutoSave() {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        guard state.whiteboardAutoSaveEnabled, hasBoardStrokes else { return }
+        guard state.whiteboardAutoSaveEnabled, (hasBoardStrokes || !state.boardScenes.isEmpty) else { return }
 
         pendingWhiteboardAutoSave?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -887,7 +932,9 @@ final class OverlayWindowManager {
         }
 
         let strokes = collectBoardStrokes()
-        guard !strokes.isEmpty else {
+        let fills = collectBoardFills()
+        let scenes = state.boardScenes
+        guard !strokes.isEmpty || !fills.isEmpty || !scenes.isEmpty else {
             if rotateSession { currentWhiteboardSessionFileName = nil }
             return nil
         }
@@ -896,7 +943,7 @@ final class OverlayWindowManager {
         currentWhiteboardSessionFileName = fileName
 
         let fileURL = state.resolvedWhiteboardSaveDirectoryURL.appendingPathComponent(fileName)
-        let ok = WhiteboardWBExporter.writeWBFile(strokes: strokes, to: fileURL)
+        let ok = WhiteboardWBExporter.writeWBFile(strokes: strokes, fills: fills, scenes: scenes, to: fileURL)
 
         if rotateSession {
             currentWhiteboardSessionFileName = nil
@@ -912,14 +959,16 @@ final class OverlayWindowManager {
     @discardableResult
     func saveWhiteboardAsWB() -> Bool {
         let strokes = collectBoardStrokes()
-        guard !strokes.isEmpty else { return false }
+        let fills = collectBoardFills()
+        let scenes = state.boardScenes
+        guard !strokes.isEmpty || !fills.isEmpty || !scenes.isEmpty else { return false }
 
         let wasOverlayVisible = state.isOverlayVisible
         if wasOverlayVisible {
             hideOverlay(suppressAutoClear: true)
         }
 
-        let saved = WhiteboardWBExporter.presentSavePanel(strokes: strokes)
+        let saved = WhiteboardWBExporter.presentSavePanel(strokes: strokes, fills: fills, scenes: scenes)
 
         if wasOverlayVisible {
             showOverlay()
@@ -987,6 +1036,10 @@ final class OverlayWindowManager {
             state.selectTool(.sharpie)
             return true
         }
+        if state.shortcut(for: .fill).matches(event: event) {
+            state.selectTool(.fill)
+            return true
+        }
         if state.shortcut(for: .eraser).matches(event: event) {
             state.selectTool(.eraser)
             return true
@@ -1002,6 +1055,10 @@ final class OverlayWindowManager {
         }
         if state.shortcut(for: .toggleBoard).matches(event: event) {
             state.toggleBoardMode()
+            return true
+        }
+        if state.shortcut(for: .captureScene).matches(event: event) {
+            captureBoardScene()
             return true
         }
         if state.shortcut(for: .toggleToolbar).matches(event: event) {

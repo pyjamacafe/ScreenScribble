@@ -10,7 +10,7 @@ enum ToolCursorFactory {
 
     static func cursor(for state: SessionState) -> NSCursor {
         switch state.activeTool {
-        case .pen:
+        case .pen, .fill:
             return penCursor(nsColor: state.activePenNSColor)
         case .sharpie:
             return sharpieCursor(color: state.sharpieColor)
