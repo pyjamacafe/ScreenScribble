@@ -879,6 +879,21 @@ private struct CameraSettingsPane: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("macOS Video Effects")
+                        Text("Portrait, Studio Light, and Background Replacement in macOS Control Center (applies app-wide across active cameras).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open Video Effects…") {
+                        cameraCaptureManager.openSystemVideoEffects()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!state.showCameraOverlay)
+                }
             }
 
             Section("Active Cameras (Multi-Select)") {

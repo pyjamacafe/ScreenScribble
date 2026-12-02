@@ -170,5 +170,17 @@ final class CameraOverlayTests: XCTestCase {
         // Disabling one camera keeps the others enabled
         reloaded.setCameraEnabled(false, for: "cam-usb-desk")
         XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
+
+        // Global toggle hides all activated cameras without losing enabledCameraIDs or individual profiles,
+        // and toggling back on restores all activated cameras.
+        reloaded.toggleCameraOverlay()
+        XCTAssertFalse(reloaded.showCameraOverlay)
+        XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
+
+        reloaded.toggleCameraOverlay()
+        XCTAssertTrue(reloaded.showCameraOverlay)
+        XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
+        XCTAssertEqual(reloaded.profile(for: "cam-continuity-iphone").edgeStyle, .blurredEdge)
+        XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").edgeStyle, .liquidGlass)
     }
 }

@@ -276,6 +276,10 @@ final class CameraCaptureManager {
         }
     }
 
+    func openSystemVideoEffects() {
+        AVCaptureDevice.showSystemUserInterface(.videoEffects)
+    }
+
     private func startSessions(for deviceIDs: [String]) {
         lastErrorMessage = nil
         for deviceID in deviceIDs {

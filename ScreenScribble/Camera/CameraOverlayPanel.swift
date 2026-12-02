@@ -71,6 +71,10 @@ final class CameraOverlayPanel: NSPanel {
         }
     }
 
+    func updateSession(_ session: AVCaptureSession) {
+        overlayContentView.updateSession(session)
+    }
+
     func updateFrame(_ targetFrame: NSRect, animated: Bool) {
         guard frame != targetFrame else { return }
         if animated {
@@ -149,7 +153,7 @@ final class CameraOverlayContentView: NSView {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private let cameraName: String
-    private let session: AVCaptureSession
+    private var session: AVCaptureSession
     private var profile: CameraDeviceProfile
 
     // Frosted glass backdrop for Liquid Glass Rim style
@@ -245,6 +249,13 @@ final class CameraOverlayContentView: NSView {
     func apply(profile: CameraDeviceProfile) {
         self.profile = profile.clamped()
         layoutLayersAndMasks(forceMaskUpdate: true)
+    }
+
+    func updateSession(_ newSession: AVCaptureSession) {
+        guard session !== newSession else { return }
+        session = newSession
+        blurredPreviewLayer.session = newSession
+        sharpPreviewLayer.session = newSession
     }
 
     func setHoverBlurVisible(_ visible: Bool, animated: Bool) {

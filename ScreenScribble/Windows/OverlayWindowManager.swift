@@ -459,7 +459,9 @@ final class OverlayWindowManager {
             for panel in cameraOverlayPanels.values {
                 panel.resetHoverState()
                 panel.orderOut(nil)
+                panel.close()
             }
+            cameraOverlayPanels.removeAll()
             return
         }
 
@@ -487,7 +489,9 @@ final class OverlayWindowManager {
         // Create or update one floating panel per active camera
         for cameraID in activeIDs {
             let profile = state.profile(for: cameraID)
+            let liveSession = cameraCaptureManager.session(for: cameraID)
             if let existing = cameraOverlayPanels[cameraID] {
+                existing.updateSession(liveSession)
                 existing.apply(profile: profile)
                 existing.orderFrontRegardless()
             } else {
@@ -495,7 +499,7 @@ final class OverlayWindowManager {
                 let panel = CameraOverlayPanel(
                     cameraID: cameraID,
                     cameraName: deviceName,
-                    session: cameraCaptureManager.session(for: cameraID),
+                    session: liveSession,
                     profile: profile
                 )
                 panel.onPositionCommitted = { [weak self] origin, snapped in
@@ -804,6 +808,14 @@ final class OverlayWindowManager {
         }
         if state.shortcut(for: .clearCanvas).matches(event: event) {
             clearAllCanvases()
+            return true
+        }
+        if state.shortcut(for: .toggleCamera).matches(event: event) {
+            state.toggleCameraOverlay()
+            return true
+        }
+        if state.shortcut(for: .cycleCameraPosition).matches(event: event) {
+            state.cycleAllCameraPositions()
             return true
         }
 
