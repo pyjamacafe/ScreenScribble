@@ -324,6 +324,77 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
     }
 }
 
+/// Left/right screen edge where a floating camera overlay can be tucked (macOS PiP-style),
+/// leaving a clickable chevron handle peeking out from the edge to slide it back on-screen.
+enum CameraTuckEdge: String, Codable, Equatable, Sendable {
+    case left
+    case right
+
+    /// Width of the peeking handle tab left visible at the screen edge when tucked.
+    static let handlePeekWidth: CGFloat = 28
+
+    /// Detects whether a dragged camera frame was pushed far enough past an outer left/right
+    /// display edge to tuck. Avoids tucking on edges that border another connected display.
+    static func detectedTuckEdge(
+        for frame: NSRect,
+        in visibleFrame: NSRect,
+        allScreenFrames: [NSRect]
+    ) -> CameraTuckEdge? {
+        let threshold = min(frame.width * 0.28, 68)
+        let midY = frame.midY
+
+        let leftOverflow = visibleFrame.minX - frame.minX
+        if leftOverflow >= threshold {
+            let hasLeftNeighbor = allScreenFrames.contains { other in
+                abs(other.maxX - visibleFrame.minX) <= 4 && midY >= other.minY && midY <= other.maxY
+            }
+            if !hasLeftNeighbor {
+                return .left
+            }
+        }
+
+        let rightOverflow = frame.maxX - visibleFrame.maxX
+        if rightOverflow >= threshold {
+            let hasRightNeighbor = allScreenFrames.contains { other in
+                abs(other.minX - visibleFrame.maxX) <= 4 && midY >= other.minY && midY <= other.maxY
+            }
+            if !hasRightNeighbor {
+                return .right
+            }
+        }
+
+        return nil
+    }
+
+    func tuckedFrame(for size: CGSize, currentY: CGFloat, in visibleFrame: NSRect) -> NSRect {
+        let minY = visibleFrame.minY + 8
+        let maxY = max(minY, visibleFrame.maxY - size.height - 8)
+        let clampedY = round(min(max(currentY, minY), maxY))
+        let x: CGFloat
+        switch self {
+        case .left:
+            x = round(visibleFrame.minX - size.width + Self.handlePeekWidth)
+        case .right:
+            x = round(visibleFrame.maxX - Self.handlePeekWidth)
+        }
+        return NSRect(x: x, y: clampedY, width: round(size.width), height: round(size.height))
+    }
+
+    func untuckedFrame(for size: CGSize, currentY: CGFloat, in visibleFrame: NSRect, margin: CGFloat = 24) -> NSRect {
+        let minY = visibleFrame.minY + margin
+        let maxY = max(minY, visibleFrame.maxY - size.height - margin)
+        let clampedY = round(min(max(currentY, minY), maxY))
+        let x: CGFloat
+        switch self {
+        case .left:
+            x = round(visibleFrame.minX + margin)
+        case .right:
+            x = round(visibleFrame.maxX - size.width - margin)
+        }
+        return NSRect(x: x, y: clampedY, width: round(size.width), height: round(size.height))
+    }
+}
+
 // MARK: - Per-Camera Configuration Profile
 
 struct CameraDeviceProfile: Codable, Equatable, Sendable {

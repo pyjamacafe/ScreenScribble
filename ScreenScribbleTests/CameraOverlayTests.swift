@@ -254,5 +254,64 @@ final class CameraOverlayTests: XCTestCase {
             optionKeyHeld: false
         )
         XCTAssertEqual(boardFade, CanvasPanel.floatingOverlayLevel)
+
+        // Tucked camera handle stays at floatingOverlayLevel so it is always clickable
+        let boardOffTucked = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .whiteboard,
+            optionKeyHeld: false,
+            isTucked: true
+        )
+        XCTAssertEqual(boardOffTucked, CanvasPanel.floatingOverlayLevel)
+    }
+
+    func testCameraTuckEdgeDetectionAndFrameGeometry() {
+        let primary = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let secondaryRight = NSRect(x: 1440, y: 0, width: 1440, height: 900)
+        let size = CGSize(width: 280, height: 210)
+
+        // Dragged past outer left edge -> tucks left
+        let pastLeft = NSRect(x: -90, y: 300, width: size.width, height: size.height)
+        XCTAssertEqual(
+            CameraTuckEdge.detectedTuckEdge(for: pastLeft, in: primary, allScreenFrames: [primary]),
+            .left
+        )
+
+        // Dragged past outer right edge -> tucks right
+        let pastRight = NSRect(x: 1440 - size.width + 90, y: 300, width: size.width, height: size.height)
+        XCTAssertEqual(
+            CameraTuckEdge.detectedTuckEdge(for: pastRight, in: primary, allScreenFrames: [primary]),
+            .right
+        )
+
+        // Dragged across inner boundary between two adjacent displays -> does NOT tuck
+        XCTAssertNil(
+            CameraTuckEdge.detectedTuckEdge(for: pastRight, in: primary, allScreenFrames: [primary, secondaryRight])
+        )
+
+        // Centered on screen -> does NOT tuck
+        let centered = NSRect(x: 500, y: 300, width: size.width, height: size.height)
+        XCTAssertNil(
+            CameraTuckEdge.detectedTuckEdge(for: centered, in: primary, allScreenFrames: [primary])
+        )
+
+        // Tucked frame leaves exactly handlePeekWidth peeking out on the edge
+        let leftTucked = CameraTuckEdge.left.tuckedFrame(for: size, currentY: 320, in: primary)
+        XCTAssertEqual(leftTucked.maxX, primary.minX + CameraTuckEdge.handlePeekWidth)
+        XCTAssertEqual(leftTucked.minY, 320)
+
+        let rightTucked = CameraTuckEdge.right.tuckedFrame(for: size, currentY: 320, in: primary)
+        XCTAssertEqual(rightTucked.minX, primary.maxX - CameraTuckEdge.handlePeekWidth)
+        XCTAssertEqual(rightTucked.minY, 320)
+
+        // Untucking slides back cleanly onto the screen at the same Y
+        let leftUntucked = CameraTuckEdge.left.untuckedFrame(for: size, currentY: 320, in: primary, margin: 24)
+        XCTAssertEqual(leftUntucked.minX, 24)
+        XCTAssertEqual(leftUntucked.minY, 320)
+
+        let rightUntucked = CameraTuckEdge.right.untuckedFrame(for: size, currentY: 320, in: primary, margin: 24)
+        XCTAssertEqual(rightUntucked.maxX, primary.maxX - 24)
+        XCTAssertEqual(rightUntucked.minY, 320)
     }
 }

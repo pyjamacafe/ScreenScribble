@@ -102,7 +102,16 @@ final class OverlayWindowManager {
         state.onKeystrokesConfigChanged = { [weak self] in self?.syncKeystrokes(promptIfNeeded: true) }
         state.onCameraConfigChanged = { [weak self] in self?.syncCameraOverlay(promptIfNeeded: true) }
         state.onCameraPositionChanged = { [weak self] cameraID, animated in
-            self?.updateCameraPanelPlacement(for: cameraID, animated: animated)
+            guard let self else { return }
+            if let cameraID {
+                self.cameraOverlayPanels[cameraID]?.clearTuckState()
+            } else {
+                for panel in self.cameraOverlayPanels.values {
+                    panel.clearTuckState()
+                }
+            }
+            self.updateCameraPanelPlacement(for: cameraID, animated: animated)
+            self.evaluateCameraHoverState()
         }
         state.onAppEnabledChanged = { [weak self] enabled in
             guard let self else { return }
@@ -626,6 +635,9 @@ final class OverlayWindowManager {
                 created.onContextMenuAction = { [weak self] action in
                     self?.handleCameraContextMenuAction(action, for: cameraID)
                 }
+                created.onTuckStateChanged = { [weak self] _ in
+                    self?.evaluateCameraHoverState()
+                }
                 cameraOverlayPanels[cameraID] = created
                 created.orderFrontRegardless()
                 panel = created
@@ -678,6 +690,16 @@ final class OverlayWindowManager {
             }
 
             guard let screen = targetScreen else { continue }
+
+            if let tuckedEdge = panel.tuckedEdge {
+                let tuckedTarget = tuckedEdge.tuckedFrame(
+                    for: size,
+                    currentY: panel.frame.origin.y,
+                    in: screen.visibleFrame
+                )
+                panel.updateFrame(tuckedTarget, animated: animated)
+                continue
+            }
 
             let targetFrame: NSRect
             if let customOrigin = profile.customOrigin {
@@ -868,9 +890,19 @@ final class OverlayWindowManager {
     private func handleCameraContextMenuAction(_ action: CameraContextMenuAction, for cameraID: String) {
         switch action {
         case .cycleCorner:
+            cameraOverlayPanels[cameraID]?.clearTuckState()
             state.cycleCameraPosition(for: cameraID)
         case .snapTo(let position):
+            cameraOverlayPanels[cameraID]?.clearTuckState()
             state.snapCamera(cameraID, to: position)
+        case .tuck(let edge):
+            guard let panel = cameraOverlayPanels[cameraID] else { return }
+            let screen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
+            if let screen {
+                panel.tuck(to: edge, in: screen.visibleFrame, animated: true)
+            }
+        case .untuck:
+            cameraOverlayPanels[cameraID]?.untuck(animated: true)
         case .setEdgeStyle(let style):
             var profile = state.profile(for: cameraID)
             profile.edgeStyle = style

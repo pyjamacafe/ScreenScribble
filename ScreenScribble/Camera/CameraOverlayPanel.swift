@@ -20,6 +20,10 @@ final class CameraOverlayPanel: NSPanel {
         set { overlayContentView.onContextMenuAction = newValue }
     }
 
+    var onTuckStateChanged: ((CameraTuckEdge?) -> Void)?
+    private(set) var tuckedEdge: CameraTuckEdge? = nil
+    var isTucked: Bool { tuckedEdge != nil }
+
     private var isCurrentlyHovered = false
     private var lastHoverBehavior: CameraHoverBehavior = .fade
     private var lastHoverOpacity: Double = 0.18
@@ -69,9 +73,10 @@ final class CameraOverlayPanel: NSPanel {
         hoverBehavior: CameraHoverBehavior,
         isOverlayVisible: Bool,
         boardMode: BoardMode,
-        optionKeyHeld: Bool
+        optionKeyHeld: Bool,
+        isTucked: Bool = false
     ) -> NSWindow.Level {
-        if optionKeyHeld || hoverBehavior != .off || !isOverlayVisible {
+        if isTucked || optionKeyHeld || hoverBehavior != .off || !isOverlayVisible {
             return CanvasPanel.floatingOverlayLevel
         }
         return (boardMode == .transparent)
@@ -89,12 +94,54 @@ final class CameraOverlayPanel: NSPanel {
             hoverBehavior: hoverBehavior,
             isOverlayVisible: isOverlayVisible,
             boardMode: boardMode,
-            optionKeyHeld: optionKeyHeld
+            optionKeyHeld: optionKeyHeld,
+            isTucked: isTucked
         )
         if level != target {
             level = target
             orderFrontRegardless()
         }
+    }
+
+    func tuck(to edge: CameraTuckEdge, in visibleFrame: NSRect, animated: Bool) {
+        tuckedEdge = edge
+        ignoresMouseEvents = false
+        alphaValue = 1.0
+        isCurrentlyHovered = false
+        hasShadow = false
+        level = CanvasPanel.floatingOverlayLevel
+        overlayContentView.setHoverBlurVisible(false, animated: false)
+        overlayContentView.setTuckedEdge(edge, animated: animated)
+
+        let target = edge.tuckedFrame(for: frame.size, currentY: frame.origin.y, in: visibleFrame)
+        updateFrame(target, animated: animated)
+        orderFrontRegardless()
+        onTuckStateChanged?(edge)
+    }
+
+    func untuck(in visibleFrame: NSRect? = nil, animated: Bool) {
+        guard let edge = tuckedEdge else { return }
+        tuckedEdge = nil
+        overlayContentView.setTuckedEdge(nil, animated: animated)
+        hasShadow = overlayContentView.wantsWindowShadow
+
+        let screenFrame = visibleFrame
+            ?? screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSScreen.screens.first?.visibleFrame
+        if let screenFrame {
+            let target = edge.untuckedFrame(for: frame.size, currentY: frame.origin.y, in: screenFrame)
+            updateFrame(target, animated: animated)
+            onPositionCommitted?(target.origin, nil)
+        }
+        onTuckStateChanged?(nil)
+    }
+
+    func clearTuckState() {
+        guard tuckedEdge != nil else { return }
+        tuckedEdge = nil
+        overlayContentView.setTuckedEdge(nil, animated: false)
+        hasShadow = overlayContentView.wantsWindowShadow
     }
 
     func apply(profile: CameraDeviceProfile, animated: Bool = false) {
@@ -138,6 +185,13 @@ final class CameraOverlayPanel: NSPanel {
         hoverOpacity: Double,
         optionKeyHeld: Bool
     ) {
+        if isTucked {
+            ignoresMouseEvents = false
+            alphaValue = 1.0
+            overlayContentView.setHoverBlurVisible(false, animated: false)
+            return
+        }
+
         // Never allow dragging or intercepting clicks without ⌥ Option held.
         let shouldIgnoreMouse = !optionKeyHeld
         if ignoresMouseEvents != shouldIgnoreMouse {
@@ -171,7 +225,7 @@ final class CameraOverlayPanel: NSPanel {
     func resetHoverState(optionKeyHeld: Bool = false) {
         isCurrentlyHovered = false
         lastOptionHeld = optionKeyHeld
-        ignoresMouseEvents = !optionKeyHeld
+        ignoresMouseEvents = isTucked ? false : !optionKeyHeld
         alphaValue = 1.0
         overlayContentView.setHoverBlurVisible(false, animated: false)
     }
@@ -180,6 +234,8 @@ final class CameraOverlayPanel: NSPanel {
 enum CameraContextMenuAction: Sendable {
     case cycleCorner
     case snapTo(CameraSmartPosition)
+    case tuck(CameraTuckEdge)
+    case untuck
     case setEdgeStyle(CameraEdgeStyle)
     case setBackgroundMode(CameraBackgroundMode)
     case setShape(CameraShape)
@@ -210,12 +266,22 @@ final class CameraOverlayContentView: NSView {
     // Hover blur overlay (for Fade & Blur cursor hover behavior)
     private let hoverBlurView: NSVisualEffectView
 
+    // PiP-style edge tuck handle (shown when tucked to the left or right screen edge)
+    private let tuckHandleView: NSVisualEffectView
+    private let tuckChevronView: NSImageView
+    private var tuckedEdge: CameraTuckEdge? = nil
+
     // Drag tracking state
     private var dragStartMouseScreen: NSPoint?
     private var dragStartWindowOrigin: NSPoint?
+    private var dragStartedWhileTucked: Bool = false
 
     // Cached mask signature to avoid redundant CGImage regeneration
     private var lastMaskSignature: String = ""
+
+    var wantsWindowShadow: Bool {
+        profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout
+    }
 
     var onPositionCommitted: ((NSPoint, CameraSmartPosition?) -> Void)?
     var onContextMenuAction: ((CameraContextMenuAction) -> Void)?
@@ -246,6 +312,22 @@ final class CameraOverlayContentView: NSView {
         self.hoverBlurView.alphaValue = 0
         self.hoverBlurView.isHidden = true
 
+        self.tuckHandleView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
+        self.tuckHandleView.material = .hudWindow
+        self.tuckHandleView.blendingMode = .behindWindow
+        self.tuckHandleView.state = .active
+        self.tuckHandleView.wantsLayer = true
+        self.tuckHandleView.layer?.cornerRadius = 11
+        self.tuckHandleView.layer?.borderWidth = 1.0
+        self.tuckHandleView.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        self.tuckHandleView.isHidden = true
+        self.tuckHandleView.alphaValue = 0
+
+        self.tuckChevronView = NSImageView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
+        self.tuckChevronView.imageScaling = .scaleNone
+        self.tuckChevronView.contentTintColor = .white
+        self.tuckHandleView.addSubview(self.tuckChevronView)
+
         super.init(frame: frame)
 
         wantsLayer = true
@@ -253,6 +335,7 @@ final class CameraOverlayContentView: NSView {
 
         addSubview(sharpVideoHostView)
         addSubview(hoverBlurView)
+        addSubview(tuckHandleView)
 
         sharpVideoHostView.layer?.addSublayer(sharpPreviewLayer)
         sharpVideoHostView.layer?.addSublayer(segmentedLayer)
@@ -271,6 +354,55 @@ final class CameraOverlayContentView: NSView {
     override func layout() {
         super.layout()
         layoutLayersAndMasks(forceMaskUpdate: false)
+        layoutTuckHandle()
+    }
+
+    func setTuckedEdge(_ edge: CameraTuckEdge?, animated: Bool) {
+        tuckedEdge = edge
+        let isTucked = (edge != nil)
+        if let edge {
+            let symbolName = (edge == .left) ? "chevron.right" : "chevron.left"
+            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
+            tuckChevronView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Show Camera")?
+                .withSymbolConfiguration(config)
+            tuckHandleView.isHidden = false
+            layoutTuckHandle()
+        }
+
+        let targetVideoAlpha: CGFloat = isTucked ? 0.0 : 1.0
+        let targetHandleAlpha: CGFloat = isTucked ? 1.0 : 0.0
+        borderLayer.isHidden = isTucked || !(profile.edgeStyle == .clean && profile.borderWidth > 0.1 && profile.backgroundMode != .transparentCutout)
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.sharpVideoHostView.animator().alphaValue = targetVideoAlpha
+                self.tuckHandleView.animator().alphaValue = targetHandleAlpha
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.tuckedEdge == nil else { return }
+                    self.tuckHandleView.isHidden = true
+                }
+            })
+        } else {
+            sharpVideoHostView.alphaValue = targetVideoAlpha
+            tuckHandleView.alphaValue = targetHandleAlpha
+            tuckHandleView.isHidden = !isTucked
+        }
+    }
+
+    private func layoutTuckHandle() {
+        guard let edge = tuckedEdge else { return }
+        let handleW = CameraTuckEdge.handlePeekWidth
+        let handleH = min(64, max(44, bounds.height * 0.36))
+        let y = round((bounds.height - handleH) * 0.5)
+        let x: CGFloat = (edge == .left) ? (bounds.width - handleW) : 0
+        tuckHandleView.frame = NSRect(x: x, y: y, width: handleW, height: handleH)
+        tuckChevronView.frame = tuckHandleView.bounds
+        tuckHandleView.layer?.maskedCorners = (edge == .left)
+            ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMinYCorner, .layerMinXMaxYCorner]
     }
 
     func apply(profile: CameraDeviceProfile) {
@@ -475,10 +607,18 @@ final class CameraOverlayContentView: NSView {
         return maskLayer
     }
 
-    // MARK: - Free Drag + Magnetic Corner Snap
+    // MARK: - Free Drag, PiP Edge Tuck & Magnetic Corner Snap
 
     override func mouseDown(with event: NSEvent) {
-        guard let window, event.modifierFlags.contains(.option) else { return }
+        guard let window else { return }
+        if tuckedEdge != nil {
+            dragStartedWhileTucked = true
+            dragStartMouseScreen = NSEvent.mouseLocation
+            dragStartWindowOrigin = window.frame.origin
+            return
+        }
+        guard event.modifierFlags.contains(.option) else { return }
+        dragStartedWhileTucked = false
         dragStartMouseScreen = NSEvent.mouseLocation
         dragStartWindowOrigin = window.frame.origin
     }
@@ -491,22 +631,51 @@ final class CameraOverlayContentView: NSView {
         let currentMouse = NSEvent.mouseLocation
         let dx = currentMouse.x - startMouse.x
         let dy = currentMouse.y - startMouse.y
+
+        // If user starts dragging a tucked handle back onto screen, reveal the live video immediately
+        if dragStartedWhileTucked, tuckedEdge != nil, hypot(dx, dy) > 6 {
+            if let panel = window as? CameraOverlayPanel {
+                panel.clearTuckState()
+            }
+        }
+
         window.setFrameOrigin(NSPoint(x: round(startOrigin.x + dx), y: round(startOrigin.y + dy)))
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let window, dragStartMouseScreen != nil else { return }
+        guard let window, let startMouse = dragStartMouseScreen else { return }
+        let wasStartedWhileTucked = dragStartedWhileTucked
         dragStartMouseScreen = nil
         dragStartWindowOrigin = nil
+        dragStartedWhileTucked = false
+
+        let currentMouse = NSEvent.mouseLocation
+        let dragDistance = hypot(currentMouse.x - startMouse.x, currentMouse.y - startMouse.y)
+
+        // Simple click on a tucked PiP handle smoothly slides the camera back on-screen
+        if wasStartedWhileTucked && dragDistance <= 6, let panel = window as? CameraOverlayPanel {
+            panel.untuck(animated: true)
+            return
+        }
 
         let currentFrame = window.frame
-        let center = NSPoint(x: currentFrame.midX, y: currentFrame.midY)
-        let targetScreen = NSScreen.screens.first { NSMouseInRect(center, $0.frame, false) }
+        let targetScreen = NSScreen.screens.first { $0.frame.intersects(currentFrame) }
             ?? window.screen
             ?? NSScreen.main
             ?? NSScreen.screens.first
 
         guard let targetScreen else { return }
+
+        // Check if the camera was dragged past an outer left/right edge to tuck (macOS PiP style)
+        let allScreenFrames = NSScreen.screens.map(\.frame)
+        if let tuckEdge = CameraTuckEdge.detectedTuckEdge(
+            for: currentFrame,
+            in: targetScreen.visibleFrame,
+            allScreenFrames: allScreenFrames
+        ), let panel = window as? CameraOverlayPanel {
+            panel.tuck(to: tuckEdge, in: targetScreen.visibleFrame, animated: true)
+            return
+        }
 
         let result = CameraSmartPosition.snappedFrame(
             from: currentFrame.origin,
@@ -548,6 +717,20 @@ final class CameraOverlayContentView: NSView {
         let snapRoot = NSMenuItem(title: "Snap To", action: nil, keyEquivalent: "")
         snapRoot.submenu = snapMenu
         menu.addItem(snapRoot)
+
+        if tuckedEdge != nil {
+            let untuckItem = NSMenuItem(title: "Untuck Camera", action: #selector(handleUntuck), keyEquivalent: "")
+            untuckItem.target = self
+            menu.addItem(untuckItem)
+        } else {
+            let tuckLeftItem = NSMenuItem(title: "Tuck to Left Edge", action: #selector(handleTuckLeft), keyEquivalent: "")
+            tuckLeftItem.target = self
+            menu.addItem(tuckLeftItem)
+
+            let tuckRightItem = NSMenuItem(title: "Tuck to Right Edge", action: #selector(handleTuckRight), keyEquivalent: "")
+            tuckRightItem.target = self
+            menu.addItem(tuckRightItem)
+        }
 
         menu.addItem(.separator())
 
@@ -637,6 +820,18 @@ final class CameraOverlayContentView: NSView {
         guard let raw = sender.representedObject as? String,
               let pos = CameraSmartPosition(rawValue: raw) else { return }
         onContextMenuAction?(.snapTo(pos))
+    }
+
+    @objc private func handleTuckLeft() {
+        onContextMenuAction?(.tuck(.left))
+    }
+
+    @objc private func handleTuckRight() {
+        onContextMenuAction?(.tuck(.right))
+    }
+
+    @objc private func handleUntuck() {
+        onContextMenuAction?(.untuck)
     }
 
     @objc private func handleSetEdgeStyle(_ sender: NSMenuItem) {
