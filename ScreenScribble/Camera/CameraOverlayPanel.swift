@@ -61,6 +61,42 @@ final class CameraOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    /// Computes the window level for a camera overlay:
+    /// - When cursor hover/pass-through is `.off` (and `⌥ Option` is not held while overlay is visible),
+    ///   sits below `CanvasPanel` strokes (and above `BoardBackdropPanel` in whiteboard mode) so strokes draw ON TOP of the camera.
+    /// - Otherwise floats above strokes at `CanvasPanel.floatingOverlayLevel`.
+    nonisolated static func targetWindowLevel(
+        hoverBehavior: CameraHoverBehavior,
+        isOverlayVisible: Bool,
+        boardMode: BoardMode,
+        optionKeyHeld: Bool
+    ) -> NSWindow.Level {
+        if optionKeyHeld || hoverBehavior != .off || !isOverlayVisible {
+            return CanvasPanel.floatingOverlayLevel
+        }
+        return (boardMode == .transparent)
+            ? CanvasPanel.transparentCameraUnderStrokesLevel
+            : CanvasPanel.boardCameraUnderStrokesLevel
+    }
+
+    func updateWindowLevel(
+        hoverBehavior: CameraHoverBehavior,
+        isOverlayVisible: Bool,
+        boardMode: BoardMode,
+        optionKeyHeld: Bool
+    ) {
+        let target = Self.targetWindowLevel(
+            hoverBehavior: hoverBehavior,
+            isOverlayVisible: isOverlayVisible,
+            boardMode: boardMode,
+            optionKeyHeld: optionKeyHeld
+        )
+        if level != target {
+            level = target
+            orderFrontRegardless()
+        }
+    }
+
     func apply(profile: CameraDeviceProfile, animated: Bool = false) {
         let wantsShadow = (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
         if hasShadow != wantsShadow {

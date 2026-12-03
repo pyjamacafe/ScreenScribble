@@ -734,6 +734,7 @@ final class SessionState {
         static let keystrokeDuration = "keystrokeDuration"
         static let keystrokePosition = "keystrokePosition"
         static let keystrokeIgnoredApps = "keystrokeIgnoredApps"
+        static let keystrokeIgnoredShortcuts = "keystrokeIgnoredShortcuts"
         static let showCameraOverlay = "showCameraOverlay"
         static let enabledCameraIDs = "enabledCameraIDs"
         static let selectedCameraID = "selectedCameraID"
@@ -1075,6 +1076,20 @@ final class SessionState {
         Set(keystrokeIgnoredApps.map(\.bundleIdentifier))
     }
 
+    /// Individual keys or modifier combinations that are never displayed by the Keystroke HUD.
+    var keystrokeIgnoredShortcuts: [KeyShortcut] {
+        didSet {
+            if let data = try? JSONEncoder().encode(keystrokeIgnoredShortcuts) {
+                defaults.set(data, forKey: DefaultsKey.keystrokeIgnoredShortcuts)
+            }
+            onKeystrokesConfigChanged?()
+        }
+    }
+
+    var ignoredKeystrokeShortcuts: Set<KeyShortcut> {
+        Set(keystrokeIgnoredShortcuts)
+    }
+
     // MARK: - Camera Overlay Preferences
 
     /// Master toggle for floating camera overlays (draws above annotations).
@@ -1288,6 +1303,12 @@ final class SessionState {
             self.keystrokeIgnoredApps = decodedIgnored
         } else {
             self.keystrokeIgnoredApps = []
+        }
+        if let ignoredKeysData = defaults.data(forKey: DefaultsKey.keystrokeIgnoredShortcuts),
+           let decodedIgnoredKeys = try? JSONDecoder().decode([KeyShortcut].self, from: ignoredKeysData) {
+            self.keystrokeIgnoredShortcuts = decodedIgnoredKeys
+        } else {
+            self.keystrokeIgnoredShortcuts = []
         }
 
         self.showCameraOverlay = defaults.bool(forKey: DefaultsKey.showCameraOverlay)
@@ -1693,6 +1714,19 @@ final class SessionState {
 
     func clearIgnoredKeystrokeApps() {
         keystrokeIgnoredApps.removeAll()
+    }
+
+    func addIgnoredKeystroke(_ shortcut: KeyShortcut) {
+        guard !keystrokeIgnoredShortcuts.contains(shortcut) else { return }
+        keystrokeIgnoredShortcuts.append(shortcut)
+    }
+
+    func removeIgnoredKeystroke(_ shortcut: KeyShortcut) {
+        keystrokeIgnoredShortcuts.removeAll { $0 == shortcut }
+    }
+
+    func clearIgnoredKeystrokes() {
+        keystrokeIgnoredShortcuts.removeAll()
     }
 
     // MARK: - Camera Overlay Helpers

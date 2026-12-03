@@ -48,11 +48,15 @@ final class AnnotationCanvasView: NSView {
 
     // Infinite whiteboard pan state
     /// Grid spacing chosen as an exact multiple of the `[3, 6]` dash period (9 pt) so Tissue Box dashed grid lines tile seamlessly.
-    private static let boardGridSpacing: CGFloat = 27.0
+    static let boardGridSpacing: CGFloat = 27.0
     private(set) var boardPanOffset: CGPoint = .zero
     private var lastGridSignature: String = ""
     private var isPanningBoard: Bool = false
     private var lastPanViewPoint: CGPoint?
+    /// When `true`, an external `BoardBackdropPanel` renders the opaque whiteboard/blackboard backdrop
+    /// underneath `CanvasPanel` so cameras with `hoverBehavior == .off` can sit between the board and strokes.
+    var usesExternalBoardBackdrop: Bool = false
+    var onBoardBackdropChanged: ((CGPoint) -> Void)?
 
     // Selection tool state (world-space coordinates on active surface — selects pen, sharpie, and fill)
     private(set) var selectedStrokeIDs: Set<UUID> = []
@@ -155,6 +159,7 @@ final class AnnotationCanvasView: NSView {
     var boardStrokeCount: Int { boardSurface.strokes.count }
     var isFocusSpotlightVisible: Bool { !focusSpotlightLayer.isHidden }
     var currentFocusTileFrame: CGRect { focusSpotlightLayer.currentTileFrame }
+    var currentActivePenLayerFrame: CGRect { activePenLayer.frame }
 
     init(frame: NSRect, state: SessionState, displayPersistentID: String = "") {
         self.state = state
@@ -281,10 +286,18 @@ final class AnnotationCanvasView: NSView {
         boardSurface.committedFillsLayer.frame = bounds
         boardSurface.committedStrokesLayer.frame = bounds
         boardSurface.fadingSharpiesLayer.frame = bounds
-        activePenLayer.frame = bounds
-        activeSharpieLayer.frame = bounds
-        selectionOverlayLayer.frame = bounds
-        selectionMarqueeLayer.frame = bounds
+        // NEVER assign `.frame` to layers that carry a non-identity `transform` (`applyBoardPanTransform()`),
+        // because CALayer recalculates `position` to cancel the transform — causing live strokes & marquees
+        // to render at an offset from the cursor after panning or relayout. Always set `bounds` + `position`.
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        activePenLayer.bounds = bounds
+        activePenLayer.position = center
+        activeSharpieLayer.bounds = bounds
+        activeSharpieLayer.position = center
+        selectionOverlayLayer.bounds = bounds
+        selectionOverlayLayer.position = center
+        selectionMarqueeLayer.bounds = bounds
+        selectionMarqueeLayer.position = center
         focusSpotlightLayer.frame = bounds
         focusSpotlightLayer.relayoutIfActive()
         applyBoardPanTransform()
@@ -304,11 +317,10 @@ final class AnnotationCanvasView: NSView {
         let isBoard = isBoardSurfaceActive
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        switch state.boardMode {
-        case .transparent:
+        if usesExternalBoardBackdrop || !isBoard {
             boardLayer.opacity = 0
             boardGridLayer.isHidden = true
-        case .whiteboard, .blackboard:
+        } else {
             boardLayer.backgroundColor = state.boardMode.cgColor
             boardLayer.opacity = 1
             boardGridLayer.isHidden = (state.boardPattern == .none)
@@ -320,6 +332,7 @@ final class AnnotationCanvasView: NSView {
         boardWorldLayer.isHidden = !isBoard
         applyBoardPanTransform()
         CATransaction.commit()
+        onBoardBackdropChanged?(boardPanOffset)
         onHistoryStateChanged?()
     }
 
@@ -420,6 +433,7 @@ final class AnnotationCanvasView: NSView {
         CATransaction.setDisableActions(true)
         applyBoardPanTransform()
         CATransaction.commit()
+        onBoardBackdropChanged?(boardPanOffset)
     }
 
     func resetBoardPan() {
@@ -429,6 +443,7 @@ final class AnnotationCanvasView: NSView {
         CATransaction.setDisableActions(true)
         applyBoardPanTransform()
         CATransaction.commit()
+        onBoardBackdropChanged?(boardPanOffset)
     }
 
     /// World-space center of the current viewport on the infinite whiteboard.
@@ -449,6 +464,7 @@ final class AnnotationCanvasView: NSView {
         CATransaction.setDisableActions(true)
         applyBoardPanTransform()
         CATransaction.commit()
+        onBoardBackdropChanged?(boardPanOffset)
     }
 
     private func canvasPoint(from viewPoint: CGPoint) -> CGPoint {

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -1015,6 +1016,8 @@ private struct KeystrokesSettingsPane: View {
     @Bindable var keystrokeMonitor: KeystrokeMonitor
     @State private var isResettingPermissions = false
     @State private var didCopyResetCommand = false
+    @State private var isRecordingIgnoredKey = false
+    @State private var ignoredKeyMonitor: Any?
 
     private let previewTokens = ["⌘⇧P", "g", "↩"]
 
@@ -1213,6 +1216,109 @@ private struct KeystrokesSettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("Ignored Keystrokes") {
+                if state.keystrokeIgnoredShortcuts.isEmpty {
+                    Text("No ignored keystrokes. Add any key or shortcut combo below to hide it from the on-screen Keystroke HUD.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 76), spacing: 8)],
+                        alignment: .leading,
+                        spacing: 8
+                    ) {
+                        ForEach(state.keystrokeIgnoredShortcuts, id: \.self) { shortcut in
+                            HStack(spacing: 5) {
+                                Text(shortcut.displayString)
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .monospaced()
+                                    .lineLimit(1)
+
+                                Button {
+                                    state.removeIgnoredKeystroke(shortcut)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Stop ignoring \(shortcut.displayString)")
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .glassEffect(.regular, in: Capsule())
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        if isRecordingIgnoredKey {
+                            stopRecordingIgnoredKeystroke()
+                        } else {
+                            startRecordingIgnoredKeystroke()
+                        }
+                    } label: {
+                        Label(
+                            isRecordingIgnoredKey ? "Press Any Key…" : "Record Keystroke…",
+                            systemImage: isRecordingIgnoredKey ? "record.circle.fill" : "plus.circle"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(isRecordingIgnoredKey ? .accentColor : nil)
+
+                    Menu {
+                        Button("Space (␣)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_Space), carbonModifiers: 0))
+                        }
+                        Button("Delete (⌫)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_Delete), carbonModifiers: 0))
+                        }
+                        Button("Return (↩)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_Return), carbonModifiers: 0))
+                        }
+                        Button("Tab (⇥)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_Tab), carbonModifiers: 0))
+                        }
+                        Button("Escape (⎋)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_Escape), carbonModifiers: 0))
+                        }
+                        Divider()
+                        Button("Arrow Keys (← ↑ ↓ →)") {
+                            for code in [kVK_LeftArrow, kVK_UpArrow, kVK_DownArrow, kVK_RightArrow] {
+                                state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(code), carbonModifiers: 0))
+                            }
+                        }
+                        Divider()
+                        Button("Copy (⌘C)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: UInt32(cmdKey)))
+                        }
+                        Button("Paste (⌘V)") {
+                            state.addIgnoredKeystroke(KeyShortcut(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(cmdKey)))
+                        }
+                    } label: {
+                        Label("Add Common", systemImage: "keyboard.badge.ellipsis")
+                    }
+                    .fixedSize()
+
+                    Spacer()
+
+                    if !state.keystrokeIgnoredShortcuts.isEmpty {
+                        Button {
+                            state.clearIgnoredKeystrokes()
+                        } label: {
+                            Label("Clear All", systemImage: "trash")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Text("Pressed keys or modifier chords listed here will never appear in the Keystroke HUD.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Live Preview") {
                 HStack {
                     Spacer()
@@ -1232,6 +1338,9 @@ private struct KeystrokesSettingsPane: View {
         .onAppear {
             keystrokeMonitor.refreshPermissionStatus()
         }
+        .onDisappear {
+            stopRecordingIgnoredKeystroke()
+        }
         .task {
             // While this Settings tab is open and awaiting permission, re-check every 1.5s
             // so the badge flips to granted automatically (cancelled on disappear -> 0% idle CPU).
@@ -1249,6 +1358,27 @@ private struct KeystrokesSettingsPane: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .glassEffect(.regular, in: Capsule())
+    }
+
+    private func startRecordingIgnoredKeystroke() {
+        stopRecordingIgnoredKeystroke()
+        isRecordingIgnoredKey = true
+        ignoredKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let carbonMods = KeyShortcut.carbonModifiers(from: flags)
+            let shortcut = KeyShortcut(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
+            state.addIgnoredKeystroke(shortcut)
+            stopRecordingIgnoredKeystroke()
+            return nil
+        }
+    }
+
+    private func stopRecordingIgnoredKeystroke() {
+        if let monitor = ignoredKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            ignoredKeyMonitor = nil
+        }
+        isRecordingIgnoredKey = false
     }
 
     private func iconForIgnoredApp(_ app: IgnoredKeystrokeApp) -> NSImage {

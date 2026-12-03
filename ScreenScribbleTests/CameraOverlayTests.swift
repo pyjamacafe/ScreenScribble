@@ -216,4 +216,43 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertEqual(legacyBlurred, .feathered)
         XCTAssertEqual(legacyGlass, .clean)
     }
+
+    func testCameraWindowLevelAllowsStrokesOnTopWhenHoverBehaviorIsOff() {
+        // Transparent mode + hover OFF: camera sits below CanvasPanel strokes
+        let transparentOff = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .transparent,
+            optionKeyHeld: false
+        )
+        XCTAssertLessThan(transparentOff.rawValue, CanvasPanel.transparentLevel.rawValue)
+
+        // Whiteboard mode + hover OFF: camera sits ABOVE opaque board backdrop and BELOW CanvasPanel strokes
+        let boardOff = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .whiteboard,
+            optionKeyHeld: false
+        )
+        XCTAssertGreaterThan(boardOff.rawValue, CanvasPanel.boardBackdropLevel.rawValue)
+        XCTAssertLessThan(boardOff.rawValue, CanvasPanel.boardLevel.rawValue)
+
+        // Holding Option temporarily promotes camera above strokes so dragging/right-click works
+        let boardOffOption = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .whiteboard,
+            optionKeyHeld: true
+        )
+        XCTAssertEqual(boardOffOption, CanvasPanel.floatingOverlayLevel)
+
+        // Hover enabled (Fade / Fade & Blur / Click-Through): camera stays on top of strokes
+        let boardFade = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .fade,
+            isOverlayVisible: true,
+            boardMode: .whiteboard,
+            optionKeyHeld: false
+        )
+        XCTAssertEqual(boardFade, CanvasPanel.floatingOverlayLevel)
+    }
 }

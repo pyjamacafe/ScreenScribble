@@ -21,6 +21,7 @@ final class OverlayWindowManager {
     private let hotkeyManager = HotkeyManager()
 
     private var canvasPanels: [CGDirectDisplayID: (panel: CanvasPanel, view: AnnotationCanvasView)] = [:]
+    private var boardBackdropPanels: [CGDirectDisplayID: BoardBackdropPanel] = [:]
     private var toolbarPanel: ToolbarPanel?
     private var keystrokeHUDPanel: KeystrokeHUDPanel?
     private var cameraOverlayPanels: [String: CameraOverlayPanel] = [:]
@@ -267,7 +268,11 @@ final class OverlayWindowManager {
             entry.view.prepareForHide(autoClear: shouldClear)
             entry.panel.orderOut(nil)
         }
+        for backdrop in boardBackdropPanels.values {
+            backdrop.orderOut(nil)
+        }
         toolbarPanel?.orderOut(nil)
+        syncCameraWindowLevels()
         refreshHistoryState()
     }
 
@@ -290,6 +295,7 @@ final class OverlayWindowManager {
         let cursorLocation = NSEvent.mouseLocation
 
         for (displayID, entry) in canvasPanels {
+            syncBoardBackdropPanel(for: displayID, panOffset: entry.view.boardPanOffset)
             entry.panel.ignoresMouseEvents = false
             entry.panel.updateLevel(for: state.boardMode)
             entry.view.syncBoardMode()
@@ -309,12 +315,7 @@ final class OverlayWindowManager {
 
         syncFocusGlobalMouseMonitor()
         applyActiveCursorNowAndNextTick()
-        // Keep Camera Overlays ordered above CanvasPanel so annotations draw underneath the camera feeds.
-        if state.showCameraOverlay {
-            for panel in cameraOverlayPanels.values {
-                panel.orderFrontRegardless()
-            }
-        }
+        syncCameraWindowLevels()
     }
 
     /// Global `.mouseMoved` monitor active ONLY while Focus spotlight is visible & interactive.
@@ -420,13 +421,23 @@ final class OverlayWindowManager {
                 if existing.panel.frame != screen.frame {
                     existing.panel.setFrame(screen.frame, display: state.isOverlayVisible)
                 }
+                if let backdrop = boardBackdropPanels[id], backdrop.frame != screen.frame {
+                    backdrop.setFrame(screen.frame, display: state.isOverlayVisible && state.boardMode != .transparent)
+                }
             } else {
+                let backdropPanel = BoardBackdropPanel(screenFrame: screen.frame)
+                boardBackdropPanels[id] = backdropPanel
+
                 let panel = CanvasPanel(screenFrame: screen.frame)
                 let canvasView = AnnotationCanvasView(
                     frame: NSRect(origin: .zero, size: screen.frame.size),
                     state: state,
                     displayPersistentID: DisplayInfo.persistentIdentifier(for: id)
                 )
+                canvasView.usesExternalBoardBackdrop = true
+                canvasView.onBoardBackdropChanged = { [weak self] panOffset in
+                    self?.syncBoardBackdropPanel(for: id, panOffset: panOffset)
+                }
                 canvasView.autoresizingMask = [.width, .height]
                 canvasView.onHistoryStateChanged = { [weak self] in
                     self?.lastActiveDisplayID = id
@@ -447,6 +458,11 @@ final class OverlayWindowManager {
             entry.panel.contentView = nil
             entry.panel.close()
             canvasPanels.removeValue(forKey: id)
+            if let backdrop = boardBackdropPanels.removeValue(forKey: id) {
+                backdrop.orderOut(nil)
+                backdrop.contentView = nil
+                backdrop.close()
+            }
         }
         refreshHistoryState()
     }
@@ -464,11 +480,18 @@ final class OverlayWindowManager {
         keystrokeMonitor.ignoredBundlePaths = Set(state.keystrokeIgnoredApps.compactMap(\.bundlePath))
         keystrokeMonitor.shouldIgnoreEvent = { [weak self] event in
             guard let self else { return false }
-            return KeystrokeMonitor.isScreenScribbleShortcut(
+            if KeystrokeMonitor.isScreenScribbleShortcut(
                 keyCode: event.keyCode,
                 modifiers: event.modifierFlags,
                 isOverlayVisible: self.state.isOverlayVisible,
                 shortcuts: self.state.shortcuts
+            ) {
+                return true
+            }
+            return KeystrokeMonitor.isIgnoredKeystroke(
+                keyCode: event.keyCode,
+                modifiers: event.modifierFlags,
+                ignoredShortcuts: self.state.ignoredKeystrokeShortcuts
             )
         }
 
@@ -608,6 +631,12 @@ final class OverlayWindowManager {
                 panel = created
             }
 
+            panel.updateWindowLevel(
+                hoverBehavior: profile.hoverBehavior,
+                isOverlayVisible: state.isOverlayVisible,
+                boardMode: state.boardMode,
+                optionKeyHeld: NSEvent.modifierFlags.contains(.option)
+            )
             cameraCaptureManager.setBackgroundMode(profile.backgroundMode, for: cameraID) { [weak panel] cgImage in
                 DispatchQueue.main.async { [weak panel] in
                     panel?.updateSegmentedFrame(cgImage)
@@ -789,6 +818,12 @@ final class OverlayWindowManager {
 
         for (cameraID, panel) in cameraOverlayPanels {
             let profile = state.profile(for: cameraID)
+            panel.updateWindowLevel(
+                hoverBehavior: profile.hoverBehavior,
+                isOverlayVisible: state.isOverlayVisible,
+                boardMode: state.boardMode,
+                optionKeyHeld: optionHeld
+            )
             guard profile.hoverBehavior != .off else {
                 panel.resetHoverState(optionKeyHeld: optionHeld)
                 continue
@@ -803,6 +838,30 @@ final class OverlayWindowManager {
                 hoverOpacity: profile.hoverOpacity,
                 optionKeyHeld: optionHeld
             )
+        }
+    }
+
+    private func syncBoardBackdropPanel(for displayID: CGDirectDisplayID, panOffset: CGPoint) {
+        guard let backdrop = boardBackdropPanels[displayID] else { return }
+        if state.isOverlayVisible && state.boardMode != .transparent {
+            backdrop.sync(boardMode: state.boardMode, pattern: state.boardPattern, panOffset: panOffset)
+            backdrop.orderFrontRegardless()
+        } else {
+            backdrop.orderOut(nil)
+        }
+    }
+
+    private func syncCameraWindowLevels(optionKeyHeld: Bool = NSEvent.modifierFlags.contains(.option)) {
+        guard state.showCameraOverlay else { return }
+        for (cameraID, panel) in cameraOverlayPanels {
+            let profile = state.profile(for: cameraID)
+            panel.updateWindowLevel(
+                hoverBehavior: profile.hoverBehavior,
+                isOverlayVisible: state.isOverlayVisible,
+                boardMode: state.boardMode,
+                optionKeyHeld: optionKeyHeld
+            )
+            panel.orderFrontRegardless()
         }
     }
 
@@ -866,7 +925,8 @@ final class OverlayWindowManager {
 
     private func syncAllCanvases() {
         let cursorLocation = NSEvent.mouseLocation
-        for entry in canvasPanels.values {
+        for (displayID, entry) in canvasPanels {
+            syncBoardBackdropPanel(for: displayID, panOffset: entry.view.boardPanOffset)
             entry.panel.updateLevel(for: state.boardMode)
             entry.view.syncBoardMode()
             entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
@@ -874,11 +934,7 @@ final class OverlayWindowManager {
         if state.isOverlayVisible && state.isToolbarVisible {
             toolbarPanel?.orderFrontRegardless()
         }
-        if state.showCameraOverlay {
-            for panel in cameraOverlayPanels.values {
-                panel.orderFrontRegardless()
-            }
-        }
+        syncCameraWindowLevels()
         syncFocusGlobalMouseMonitor()
         if state.isOverlayVisible {
             applyActiveCursorNowAndNextTick()

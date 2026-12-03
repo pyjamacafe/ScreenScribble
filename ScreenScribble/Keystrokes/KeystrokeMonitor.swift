@@ -86,6 +86,23 @@ final class KeystrokeMonitor {
         return false
     }
 
+    /// Returns `true` if the pressed key + modifier combination is in the user's Ignored Keystrokes list.
+    nonisolated static func isIgnoredKeystroke(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        ignoredShortcuts: Set<KeyShortcut>
+    ) -> Bool {
+        guard !ignoredShortcuts.isEmpty else { return false }
+        let relevantFlags = modifiers.intersection([.command, .shift, .option, .control])
+        var carbonMods: UInt32 = 0
+        if relevantFlags.contains(.command) { carbonMods |= UInt32(cmdKey) }
+        if relevantFlags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
+        if relevantFlags.contains(.option) { carbonMods |= UInt32(optionKey) }
+        if relevantFlags.contains(.control) { carbonMods |= UInt32(controlKey) }
+        let pressed = KeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonMods)
+        return ignoredShortcuts.contains(pressed)
+    }
+
     func refreshPermissionStatus() {
         hasAccessibility = AXIsProcessTrusted()
 

@@ -1298,4 +1298,32 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertTrue(canvas.handleBoardScroll(deltaX: 45, deltaY: -25, hasPreciseDeltas: true, timestamp: 1.60))
         XCTAssertEqual(canvas.boardPanOffset, CGPoint(x: 45, y: 25))
     }
+
+    @MainActor
+    func testActivePenLayerStaysAlignedWithCursorAfterPanningAndRelayout() {
+        let suiteName = "com.screenscribble.tests.panrelayout.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Pan the whiteboard and trigger relayout (previously setting `.frame` on transformed layers
+        // corrupted `position`, offsetting live strokes from the cursor).
+        canvas.panBoard(by: CGPoint(x: -320, y: 180))
+        canvas.layout()
+        XCTAssertEqual(canvas.currentActivePenLayerFrame.origin.x, -320, accuracy: 0.5)
+        XCTAssertEqual(canvas.currentActivePenLayerFrame.origin.y, 180, accuracy: 0.5)
+
+        // Switching back to transparent screen mode must restore zero offset cleanly.
+        state.boardMode = .transparent
+        canvas.syncBoardMode()
+        canvas.layout()
+        XCTAssertEqual(canvas.currentActivePenLayerFrame.origin.x, 0, accuracy: 0.5)
+        XCTAssertEqual(canvas.currentActivePenLayerFrame.origin.y, 0, accuracy: 0.5)
+    }
 }

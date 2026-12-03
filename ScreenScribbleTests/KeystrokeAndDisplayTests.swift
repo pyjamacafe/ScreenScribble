@@ -283,4 +283,64 @@ final class KeystrokeAndDisplayTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testIgnoredKeystrokesPersistAndFilterExactKeyCombos() {
+        let suiteName = "com.screenscribble.tests.ignoredKeystrokes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        XCTAssertTrue(state.keystrokeIgnoredShortcuts.isEmpty)
+
+        let space = KeyShortcut(keyCode: UInt32(kVK_Space), carbonModifiers: 0)
+        let cmdC = KeyShortcut(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: UInt32(cmdKey))
+        state.addIgnoredKeystroke(space)
+        state.addIgnoredKeystroke(cmdC)
+        state.addIgnoredKeystroke(cmdC) // duplicate ignored
+
+        XCTAssertEqual(state.keystrokeIgnoredShortcuts, [space, cmdC])
+
+        // Exact matches are ignored
+        XCTAssertTrue(
+            KeystrokeMonitor.isIgnoredKeystroke(
+                keyCode: UInt16(kVK_Space),
+                modifiers: [],
+                ignoredShortcuts: state.ignoredKeystrokeShortcuts
+            )
+        )
+        XCTAssertTrue(
+            KeystrokeMonitor.isIgnoredKeystroke(
+                keyCode: UInt16(kVK_ANSI_C),
+                modifiers: [.command],
+                ignoredShortcuts: state.ignoredKeystrokeShortcuts
+            )
+        )
+
+        // Different modifier combinations still pass through
+        XCTAssertFalse(
+            KeystrokeMonitor.isIgnoredKeystroke(
+                keyCode: UInt16(kVK_ANSI_C),
+                modifiers: [],
+                ignoredShortcuts: state.ignoredKeystrokeShortcuts
+            )
+        )
+        XCTAssertFalse(
+            KeystrokeMonitor.isIgnoredKeystroke(
+                keyCode: UInt16(kVK_Space),
+                modifiers: [.command],
+                ignoredShortcuts: state.ignoredKeystrokeShortcuts
+            )
+        )
+
+        // Persists across reload, and supports remove & clear
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.keystrokeIgnoredShortcuts, [space, cmdC])
+
+        reloaded.removeIgnoredKeystroke(space)
+        XCTAssertEqual(reloaded.keystrokeIgnoredShortcuts, [cmdC])
+
+        reloaded.clearIgnoredKeystrokes()
+        XCTAssertTrue(reloaded.keystrokeIgnoredShortcuts.isEmpty)
+    }
 }
