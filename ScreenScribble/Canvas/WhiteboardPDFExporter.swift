@@ -11,7 +11,9 @@ import UniformTypeIdentifiers
 /// Key format details matched to Tissue Box (`BoardStore.swift` / `DrawingModel.swift` / `wbCodec.ts`):
 /// - `CGPoint` encodes as `[x, y]` in **Y-down** canvas coordinates (ScreenScribble is Y-up, so Y is flipped).
 /// - `CodableColor` encodes as `{ "r": ..., "g": ..., "b": ..., "a": ... }` in sRGB.
-/// - `presetIndex = -1` ensures Tissue Box renders our exact custom pen color instead of substituting a preset.
+/// - `presetIndex >= 0` (0…8) maps to Tissue Box's theme-adaptive Light/Dark preset slots so a white stroke
+///   drawn on Blackboard (`presetIndex = 0`) renders as Ink Black on Tissue Box's Light whiteboard and Chalk White on Dark.
+///   Custom (non-default) colors export `presetIndex = -1` so Tissue Box renders their exact RGB.
 /// - `isSharpie = true` preserves Sharpie strokes natively in Tissue Box.
 @MainActor
 enum WhiteboardWBExporter {
@@ -113,26 +115,43 @@ enum WhiteboardWBExporter {
             return WBCodableColor(r: Double(r), g: Double(g), b: Double(b), a: Double(a))
         }
 
+        func resolveWBColorAndPreset(
+            for cgColor: CGColor,
+            presetIndex: Int
+        ) -> (color: WBCodableColor, presetIndex: Int) {
+            if presetIndex >= 0,
+               BoardPaletteColor.matchesDefaultPreset(cgColor, at: presetIndex) {
+                let lightPreset = BoardPaletteColor.defaultLightPalette[presetIndex]
+                return (
+                    color: WBCodableColor(r: lightPreset.red, g: lightPreset.green, b: lightPreset.blue, a: lightPreset.alpha),
+                    presetIndex: presetIndex
+                )
+            }
+            return (color: toWBCodableColor(cgColor), presetIndex: -1)
+        }
+
         let wbStrokes: [WBStroke] = nonEmptyStrokes.map { stroke in
-            WBStroke(
+            let resolved = resolveWBColorAndPreset(for: stroke.color, presetIndex: stroke.presetIndex)
+            return WBStroke(
                 id: stroke.id,
                 points: stroke.points.map(toWBPoint),
-                color: toWBCodableColor(stroke.color),
+                color: resolved.color,
                 lineWidth: stroke.lineWidth,
                 isEraser: false,
-                presetIndex: -1,
+                presetIndex: resolved.presetIndex,
                 isCatmullRom: false,
                 isSharpie: stroke.kind == .sharpie
             )
         }
 
         let wbFills: [WBFill] = nonEmptyFills.map { fill in
-            WBFill(
+            let resolved = resolveWBColorAndPreset(for: fill.color, presetIndex: fill.presetIndex)
+            return WBFill(
                 id: fill.id,
                 contours: fill.contours.map { loop in loop.map(toWBPoint) },
-                color: toWBCodableColor(fill.color),
+                color: resolved.color,
                 opacity: fill.opacity,
-                presetIndex: -1
+                presetIndex: resolved.presetIndex
             )
         }
 
@@ -288,25 +307,35 @@ enum WhiteboardPDFExporter {
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
+        let resolvedPalette = BoardPaletteColor.defaultPalette(for: boardMode)
         for stroke in strokes {
+            let strokeColor: CGColor
+            if stroke.presetIndex >= 0,
+               BoardPaletteColor.matchesDefaultPreset(stroke.color, at: stroke.presetIndex),
+               resolvedPalette.indices.contains(stroke.presetIndex) {
+                strokeColor = resolvedPalette[stroke.presetIndex].cgColor
+            } else {
+                strokeColor = stroke.color
+            }
+
             let path = StrokeGeometry.buildSmoothedPath(from: stroke.points, offset: offset)
             switch stroke.kind {
             case .pen:
                 ctx.addPath(path)
-                ctx.setStrokeColor(stroke.color)
+                ctx.setStrokeColor(strokeColor)
                 ctx.setLineWidth(stroke.lineWidth)
                 ctx.strokePath()
 
             case .sharpie:
                 // Outer soft halo
                 ctx.addPath(path)
-                ctx.setStrokeColor(stroke.color.copy(alpha: 0.35) ?? stroke.color)
+                ctx.setStrokeColor(strokeColor.copy(alpha: 0.35) ?? strokeColor)
                 ctx.setLineWidth(stroke.lineWidth * 2.2)
                 ctx.strokePath()
 
                 // Main beam
                 ctx.addPath(path)
-                ctx.setStrokeColor(stroke.color.copy(alpha: 0.92) ?? stroke.color)
+                ctx.setStrokeColor(strokeColor.copy(alpha: 0.92) ?? strokeColor)
                 ctx.setLineWidth(stroke.lineWidth)
                 ctx.strokePath()
 

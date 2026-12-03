@@ -219,20 +219,20 @@ struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
         String(format: "%.3f_%.3f_%.3f_%.3f", red, green, blue, alpha)
     }
 
-    /// Tissue-Box–inspired light-background palette (crisp ink + rich saturated tones on white).
+    /// Exact Tissue Box default light-background palette (`PenSettings.lightPresets`).
     static let defaultLightPalette: [BoardPaletteColor] = [
         BoardPaletteColor(name: "Ink Black", red: 0.05, green: 0.05, blue: 0.05),
-        BoardPaletteColor(name: "Vermilion", red: 1.0, green: 0.149, blue: 0.0),
-        BoardPaletteColor(name: "Tangerine", red: 1.0, green: 0.486, blue: 0.0),
+        BoardPaletteColor(name: "Vermilion", red: 1.0, green: 0.1491, blue: 0.0),
+        BoardPaletteColor(name: "Tangerine", red: 1.0, green: 0.4863, blue: 0.0),
         BoardPaletteColor(name: "Solar Gold", red: 1.0, green: 0.80, blue: 0.0),
-        BoardPaletteColor(name: "Emerald", red: 0.191, green: 0.980, blue: 0.475),
-        BoardPaletteColor(name: "Cobalt", red: 0.255, green: 0.502, blue: 1.0),
-        BoardPaletteColor(name: "Violet", red: 0.672, green: 0.337, blue: 1.0),
-        BoardPaletteColor(name: "Ochre", red: 0.844, green: 0.479, blue: 0.0),
+        BoardPaletteColor(name: "Emerald", red: 0.1907, green: 0.9801, blue: 0.4746),
+        BoardPaletteColor(name: "Cobalt", red: 0.2547, green: 0.5019, blue: 1.0),
+        BoardPaletteColor(name: "Violet", red: 0.6716, green: 0.3365, blue: 1.0),
+        BoardPaletteColor(name: "Ochre", red: 0.8439, green: 0.4791, blue: 0.0),
         BoardPaletteColor(name: "Teal", red: 0.0, green: 0.65, blue: 0.72)
     ]
 
-    /// Tissue-Box–inspired dark-background palette (chalk white + luminous high-contrast tones on charcoal).
+    /// Exact Tissue Box default dark-background palette (`PenSettings.darkPresets`).
     static let defaultDarkPalette: [BoardPaletteColor] = [
         BoardPaletteColor(name: "Chalk White", red: 1.0, green: 1.0, blue: 1.0),
         BoardPaletteColor(name: "Coral Red", red: 1.0, green: 0.30, blue: 0.30),
@@ -249,6 +249,27 @@ struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
 
     static func defaultPalette(for mode: BoardMode) -> [BoardPaletteColor] {
         mode == .blackboard ? defaultDarkPalette : defaultLightPalette
+    }
+
+    func matches(red r: Double, green g: Double, blue b: Double, tolerance: Double = 0.02) -> Bool {
+        abs(red - r) <= tolerance && abs(green - g) <= tolerance && abs(blue - b) <= tolerance
+    }
+
+    func matches(_ cgColor: CGColor, tolerance: Double = 0.02) -> Bool {
+        let ns = (NSColor(cgColor: cgColor) ?? NSColor.black).usingColorSpace(.sRGB) ?? NSColor.black
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        ns.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return matches(red: Double(r), green: Double(g), blue: Double(b), tolerance: tolerance)
+    }
+
+    /// Returns `true` if `cgColor` matches either the Light or Dark Tissue Box default preset at `presetIndex`.
+    static func matchesDefaultPreset(_ cgColor: CGColor, at presetIndex: Int, tolerance: Double = 0.02) -> Bool {
+        guard defaultLightPalette.indices.contains(presetIndex),
+              defaultDarkPalette.indices.contains(presetIndex) else {
+            return false
+        }
+        return defaultLightPalette[presetIndex].matches(cgColor, tolerance: tolerance)
+            || defaultDarkPalette[presetIndex].matches(cgColor, tolerance: tolerance)
     }
 
     static func fromSwiftUIColor(_ color: Color, id: UUID = UUID(), name: String = "Custom") -> BoardPaletteColor {
@@ -863,6 +884,18 @@ final class SessionState {
 
     var activePenSwiftUIColor: Color {
         boardMode == .transparent ? penColor.swiftUIColor : activeBoardPenColor.swiftUIColor
+    }
+
+    var activeSharpieNSColor: NSColor {
+        boardMode == .transparent ? sharpieColor.nsColor : activeBoardPenColor.nsColor
+    }
+
+    var activeSharpieCGColor: CGColor {
+        activeSharpieNSColor.cgColor
+    }
+
+    var activeSharpieSwiftUIColor: Color {
+        boardMode == .transparent ? sharpieColor.swiftUIColor : activeBoardPenColor.swiftUIColor
     }
 
     var penWidth: PenWidth {
@@ -1616,22 +1649,22 @@ final class SessionState {
         focusRadius = min(max(focusRadius + delta, Self.focusRadiusRange.lowerBound), Self.focusRadiusRange.upperBound)
     }
 
-    /// Selects a color by 1-based number key (1–5 for Pen, 1–4 for Sharpie when Sharpie is active).
+    /// Selects a color by 1-based number key (1–9 on Whiteboard/Blackboard; 1–5 for Pen and 1–4 for Sharpie on screen).
     @discardableResult
     func selectColor(numberKey: Int) -> Bool {
         let index = numberKey - 1
         guard index >= 0 else { return false }
 
+        if boardMode != .transparent {
+            guard index < boardPalette.count else { return false }
+            selectedBoardPaletteIndex = index
+            return true
+        }
+
         if activeTool == .sharpie {
             let sharpieColors = SharpieColor.allCases
             guard index < sharpieColors.count else { return false }
             sharpieColor = sharpieColors[index]
-            return true
-        }
-
-        if boardMode != .transparent {
-            guard index < boardPalette.count else { return false }
-            selectedBoardPaletteIndex = index
             return true
         }
 

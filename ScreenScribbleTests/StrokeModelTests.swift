@@ -846,7 +846,7 @@ final class StrokeModelTests: XCTestCase {
             XCTAssertEqual(decoded?.shapes.count, 0)
             XCTAssertEqual(decoded?.textLabels.count, 0)
             if let firstStroke = decoded?.strokes.first {
-                XCTAssertEqual(firstStroke.presetIndex, -1)
+                XCTAssertEqual(firstStroke.presetIndex, 0)
                 XCTAssertFalse(firstStroke.isEraser)
                 XCTAssertFalse(firstStroke.isSharpie)
                 // Y-up (200 -> 260) flips to Y-down in Tissue Box coordinates (first point y > last point y)
@@ -1087,7 +1087,7 @@ final class StrokeModelTests: XCTestCase {
             XCTAssertNotNil(decoded)
             XCTAssertEqual(decoded?.strokes.count, 1)
             XCTAssertEqual(decoded?.fills.count, 1)
-            XCTAssertEqual(decoded?.fills.first?.presetIndex, -1)
+            XCTAssertEqual(decoded?.fills.first?.presetIndex, 0)
             XCTAssertFalse(decoded?.fills.first?.contours.isEmpty ?? true)
             XCTAssertEqual(decoded?.scenes.count, 1)
             XCTAssertEqual(decoded?.scenes.first?.name, "Scene 1")
@@ -1325,5 +1325,84 @@ final class StrokeModelTests: XCTestCase {
         canvas.layout()
         XCTAssertEqual(canvas.currentActivePenLayerFrame.origin.x, 0, accuracy: 0.5)
         XCTAssertEqual(canvas.currentActivePenLayerFrame.origin.y, 0, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testDarkBoardWhitePenExportsAsTissueBoxPresetZeroWithBlackLightFallback() {
+        let suiteName = "com.screenscribble.tests.darkwbexport.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .blackboard
+        state.selectedBoardPaletteIndex = 0 // Chalk White on dark theme (Tissue Box preset 0)
+        state.activeTool = .pen
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700), state: state)
+        canvas.syncBoardMode()
+
+        // 1. Draw in Chalk White on Blackboard (Dark)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 240, y: 160), isStylus: false, timestamp: 1.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+
+        // 2. Also draw a Sharpie stroke on Blackboard using preset 5 (Sky Blue / Cobalt)
+        state.activeTool = .sharpie
+        state.sharpiePersistent = true
+        XCTAssertTrue(state.selectColor(numberKey: 6)) // index 5
+        canvas.handlePointerDown(at: CGPoint(x: 120, y: 260), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 280, y: 260), isStylus: false, timestamp: 2.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.2)
+
+        // 3. Customize slot 8 to a non-Tissue-Box custom color and draw a stroke
+        state.activeTool = .pen
+        state.updateBoardPaletteColor(at: 8, color: Color(.sRGB, red: 0.42, green: 0.13, blue: 0.57, opacity: 1.0), for: .blackboard)
+        state.selectedBoardPaletteIndex = 8
+        canvas.handlePointerDown(at: CGPoint(x: 140, y: 360), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 260, y: 360), isStylus: false, timestamp: 3.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.2)
+
+        XCTAssertEqual(canvas.boardStrokeCount, 3)
+
+        // Verify .wb export maps default Dark preset 0 (Chalk White) -> presetIndex 0 with Light Ink Black fallback
+        let wbData = WhiteboardWBExporter.exportWBData(strokes: canvas.boardStrokes)
+        XCTAssertNotNil(wbData)
+        if let wbData, let decoded = try? JSONDecoder().decode(WhiteboardWBExporter.WBDocument.self, from: wbData) {
+            XCTAssertEqual(decoded.strokes.count, 3)
+
+            // Stroke 0: Chalk White -> Tissue Box presetIndex 0, light fallback Ink Black (0.05, 0.05, 0.05)
+            let whitePen = decoded.strokes[0]
+            XCTAssertEqual(whitePen.presetIndex, 0)
+            XCTAssertFalse(whitePen.isSharpie)
+            XCTAssertEqual(whitePen.color.r, 0.05, accuracy: 0.005)
+            XCTAssertEqual(whitePen.color.g, 0.05, accuracy: 0.005)
+            XCTAssertEqual(whitePen.color.b, 0.05, accuracy: 0.005)
+
+            // Stroke 1: Sharpie preset 5 -> Tissue Box presetIndex 5, light fallback Cobalt
+            let sharpie = decoded.strokes[1]
+            XCTAssertEqual(sharpie.presetIndex, 5)
+            XCTAssertTrue(sharpie.isSharpie)
+            XCTAssertEqual(sharpie.color.r, 0.2547, accuracy: 0.005)
+            XCTAssertEqual(sharpie.color.g, 0.5019, accuracy: 0.005)
+            XCTAssertEqual(sharpie.color.b, 1.0, accuracy: 0.005)
+
+            // Stroke 2: Custom non-default color -> presetIndex -1 with exact custom RGB preserved
+            let custom = decoded.strokes[2]
+            XCTAssertEqual(custom.presetIndex, -1)
+            XCTAssertEqual(custom.color.r, 0.42, accuracy: 0.02)
+            XCTAssertEqual(custom.color.g, 0.13, accuracy: 0.02)
+            XCTAssertEqual(custom.color.b, 0.57, accuracy: 0.02)
+        } else {
+            XCTFail("Failed to decode exported .wb document")
+        }
+
+        // Switching from Blackboard (Dark) to Whiteboard (Light) live-adapts preset 0 stroke to Ink Black
+        state.boardMode = .whiteboard
+        canvas.syncBoardMode()
+        let adaptedNS = (NSColor(cgColor: canvas.boardStrokes[0].color) ?? .clear).usingColorSpace(.sRGB)!
+        XCTAssertEqual(adaptedNS.redComponent, 0.05, accuracy: 0.01)
+        XCTAssertEqual(adaptedNS.greenComponent, 0.05, accuracy: 0.01)
+        XCTAssertEqual(adaptedNS.blueComponent, 0.05, accuracy: 0.01)
     }
 }

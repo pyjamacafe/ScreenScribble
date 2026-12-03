@@ -308,14 +308,23 @@ final class CommittedStroke {
     private(set) var points: [CGPoint]
     private(set) var boundingBox: CGRect
     let lineWidth: CGFloat
-    let color: CGColor
+    private(set) var color: CGColor
+    let presetIndex: Int
     let layer: CALayer
 
-    init(kind: StrokeKind, points: [CGPoint], lineWidth: CGFloat, color: CGColor, contentsScale: CGFloat) {
+    init(
+        kind: StrokeKind,
+        points: [CGPoint],
+        lineWidth: CGFloat,
+        color: CGColor,
+        presetIndex: Int = -1,
+        contentsScale: CGFloat
+    ) {
         self.kind = kind
         self.points = points
         self.lineWidth = lineWidth
         self.color = color
+        self.presetIndex = presetIndex
 
         let extraPad: CGFloat = (kind == .sharpie) ? SharpieStrokeLayer.glowPadding : 0
         let bounds = StrokeGeometry.boundingBox(for: points, lineWidth: lineWidth, extraPadding: extraPad)
@@ -356,5 +365,16 @@ final class CommittedStroke {
         points = points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) }
         boundingBox = boundingBox.offsetBy(dx: delta.x, dy: delta.y)
         layer.frame = boundingBox
+    }
+
+    /// Updates the rendered stroke color in place (used for live Light/Dark board palette adaptation).
+    func updateColor(_ newColor: CGColor, contentsScale: CGFloat) {
+        color = newColor
+        switch kind {
+        case .pen:
+            (layer as? CAShapeLayer)?.strokeColor = newColor
+        case .sharpie:
+            (layer as? SharpieStrokeLayer)?.configure(color: newColor, lineWidth: lineWidth, contentsScale: contentsScale)
+        }
     }
 }

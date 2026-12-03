@@ -330,10 +330,29 @@ final class AnnotationCanvasView: NSView {
         screenSurface.committedStrokesLayer.isHidden = isBoard
         screenSurface.fadingSharpiesLayer.isHidden = isBoard
         boardWorldLayer.isHidden = !isBoard
+        if isBoard {
+            refreshBoardElementColors()
+        }
         applyBoardPanTransform()
         CATransaction.commit()
         onBoardBackdropChanged?(boardPanOffset)
         onHistoryStateChanged?()
+    }
+
+    /// Re-resolves committed board strokes & fills with `presetIndex >= 0` against the active Light/Dark board palette
+    /// so drawing in Chalk White on Blackboard automatically renders as Ink Black on Whiteboard (and vice versa).
+    private func refreshBoardElementColors() {
+        let palette = state.boardPalette
+        let scale = window?.backingScaleFactor ?? 2.0
+        for stroke in boardSurface.strokes where stroke.presetIndex >= 0 && palette.indices.contains(stroke.presetIndex) {
+            stroke.updateColor(palette[stroke.presetIndex].cgColor, contentsScale: scale)
+        }
+        for stroke in boardSurface.fadingSharpies where stroke.presetIndex >= 0 && palette.indices.contains(stroke.presetIndex) {
+            stroke.updateColor(palette[stroke.presetIndex].cgColor, contentsScale: scale)
+        }
+        for fill in boardSurface.fills where fill.presetIndex >= 0 && palette.indices.contains(fill.presetIndex) {
+            fill.updateColor(palette[fill.presetIndex].cgColor)
+        }
     }
 
     private func updateBoardGridPatternIfNeeded() {
@@ -482,6 +501,12 @@ final class AnnotationCanvasView: NSView {
             dimOpacity: state.focusDimOpacity,
             scale: scale
         )
+        if isBoardSurfaceActive {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            refreshBoardElementColors()
+            CATransaction.commit()
+        }
         applyCursorIfPointerInside()
     }
 
@@ -895,6 +920,7 @@ final class AnnotationCanvasView: NSView {
                 points: strokeBuilder.points,
                 lineWidth: state.penWidth.points,
                 color: state.activePenCGColor,
+                presetIndex: isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1,
                 contentsScale: scale
             )
             CATransaction.begin()
@@ -922,7 +948,8 @@ final class AnnotationCanvasView: NSView {
                 kind: .sharpie,
                 points: strokeBuilder.points,
                 lineWidth: SharpieStrokeLayer.baseLineWidth,
-                color: state.sharpieColor.cgColor,
+                color: state.activeSharpieCGColor,
+                presetIndex: isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1,
                 contentsScale: scale
             )
             if state.sharpiePersistent {
@@ -1464,7 +1491,7 @@ final class AnnotationCanvasView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             activeSharpieLayer.configure(
-                color: state.sharpieColor.cgColor,
+                color: state.activeSharpieCGColor,
                 lineWidth: SharpieStrokeLayer.baseLineWidth,
                 contentsScale: scale
             )
@@ -1803,6 +1830,7 @@ final class AnnotationCanvasView: NSView {
             contours: contours,
             color: state.activePenCGColor,
             opacity: fillOpacity,
+            presetIndex: isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1,
             contentsScale: contentsScale
         )
 

@@ -13,7 +13,7 @@ enum ToolCursorFactory {
         case .pen, .fill:
             return penCursor(nsColor: state.activePenNSColor)
         case .sharpie:
-            return sharpieCursor(color: state.sharpieColor)
+            return sharpieCursor(nsColor: state.activeSharpieNSColor)
         case .eraser:
             return .disappearingItem
         case .select:
@@ -121,7 +121,12 @@ enum ToolCursorFactory {
     }
 
     static func sharpieCursor(color: SharpieColor) -> NSCursor {
-        let key = color.rawValue
+        sharpieCursor(nsColor: color.nsColor)
+    }
+
+    static func sharpieCursor(nsColor: NSColor) -> NSCursor {
+        let srgb = nsColor.usingColorSpace(.sRGB) ?? nsColor
+        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent)
         if let cached = sharpieCache[key] {
             return cached
         }
@@ -135,7 +140,7 @@ enum ToolCursorFactory {
         let image = NSImage(size: NSSize(width: canvasSide, height: canvasSide), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             let colorSpace = CGColorSpaceCreateDeviceRGB()
-            let baseColor = color.cgColor
+            let baseColor = srgb.cgColor
 
             // 1. Soft radial outer glow matching Sharpie's luminous shadow halo.
             let glowStart = baseColor.copy(alpha: 0.60) ?? baseColor

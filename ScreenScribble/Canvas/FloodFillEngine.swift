@@ -9,8 +9,9 @@ final class CommittedFill {
     let id: UUID
     private(set) var contours: [[CGPoint]]
     private(set) var boundingBox: CGRect
-    let color: CGColor
+    private(set) var color: CGColor
     let opacity: Double
+    let presetIndex: Int
     let layer: CAShapeLayer
 
     init(
@@ -18,12 +19,14 @@ final class CommittedFill {
         contours: [[CGPoint]],
         color: CGColor,
         opacity: Double = 0.85,
+        presetIndex: Int = -1,
         contentsScale: CGFloat
     ) {
         self.id = id
         self.contours = contours
         self.color = color
         self.opacity = opacity
+        self.presetIndex = presetIndex
 
         let bounds = Self.computeBoundingBox(for: contours)
         self.boundingBox = bounds
@@ -53,6 +56,12 @@ final class CommittedFill {
         }
         boundingBox = boundingBox.offsetBy(dx: delta.x, dy: delta.y)
         layer.frame = boundingBox
+    }
+
+    /// Updates the rendered fill color in place (used for live Light/Dark board palette adaptation).
+    func updateColor(_ newColor: CGColor) {
+        color = newColor
+        layer.fillColor = newColor.copy(alpha: CGFloat(opacity)) ?? newColor
     }
 
     func contains(worldPoint: CGPoint) -> Bool {

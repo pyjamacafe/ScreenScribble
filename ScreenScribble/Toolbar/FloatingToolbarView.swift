@@ -179,7 +179,7 @@ struct FloatingToolbarView: View {
                         .offset(x: -4, y: -4)
                 } else if tool == .sharpie {
                     Circle()
-                        .fill(state.sharpieColor.swiftUIColor)
+                        .fill(state.activeSharpieSwiftUIColor)
                         .stroke(.primary.opacity(0.35), lineWidth: 0.75)
                         .frame(width: 8, height: 8)
                         .offset(x: -4, y: -4)
@@ -474,34 +474,38 @@ struct FloatingToolbarView: View {
 
     private var sharpieOptionsDrawer: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                ForEach(SharpieColor.allCases) { color in
-                    let hoverKey = "sharpie-color-\(color.id)"
-                    let isHovered = hoveredID == hoverKey
-                    Button {
-                        state.sharpieColor = color
-                    } label: {
-                        Circle()
-                            .fill(color.swiftUIColor)
-                            .frame(width: 18, height: 18)
-                            .overlay {
-                                Circle()
-                                    .strokeBorder(
-                                        state.sharpieColor == color ? Color.primary : Color.primary.opacity(0.22),
-                                        lineWidth: state.sharpieColor == color ? 2.2 : 0.75
-                                    )
-                            }
-                            .frame(width: 24, height: 24)
-                            .background {
-                                if isHovered {
-                                    Circle().fill(Color.primary.opacity(0.10))
+            if state.boardMode != .transparent {
+                colorSwatchesRow
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(SharpieColor.allCases) { color in
+                        let hoverKey = "sharpie-color-\(color.id)"
+                        let isHovered = hoveredID == hoverKey
+                        Button {
+                            state.sharpieColor = color
+                        } label: {
+                            Circle()
+                                .fill(color.swiftUIColor)
+                                .frame(width: 18, height: 18)
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(
+                                            state.sharpieColor == color ? Color.primary : Color.primary.opacity(0.22),
+                                            lineWidth: state.sharpieColor == color ? 2.2 : 0.75
+                                        )
                                 }
-                            }
-                            .contentShape(Circle())
+                                .frame(width: 24, height: 24)
+                                .background {
+                                    if isHovered {
+                                        Circle().fill(Color.primary.opacity(0.10))
+                                    }
+                                }
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                        .onHover { updateHover(hoverKey, isHovering: $0) }
+                        .help(color.title)
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(hoverKey, isHovering: $0) }
-                    .help(color.title)
                 }
             }
 
@@ -523,7 +527,7 @@ struct FloatingToolbarView: View {
                 .background {
                     Capsule().fill(
                         state.sharpiePersistent
-                            ? state.sharpieColor.swiftUIColor.opacity(isModeHovered ? 0.28 : 0.18)
+                            ? state.activeSharpieSwiftUIColor.opacity(isModeHovered ? 0.28 : 0.18)
                             : Color.primary.opacity(isModeHovered ? 0.16 : 0.08)
                     )
                 }
@@ -719,7 +723,7 @@ struct FloatingToolbarView: View {
     private func toolAccent(for tool: AnnotationTool) -> Color {
         switch tool {
         case .pen: return state.activePenSwiftUIColor
-        case .sharpie: return state.sharpieColor.swiftUIColor
+        case .sharpie: return state.activeSharpieSwiftUIColor
         case .eraser: return .pink
         case .fill: return state.activePenSwiftUIColor
         case .select: return .accentColor
