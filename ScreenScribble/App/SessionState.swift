@@ -219,14 +219,37 @@ struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
         String(format: "%.3f_%.3f_%.3f_%.3f", red, green, blue, alpha)
     }
 
-    static let defaultPalette: [BoardPaletteColor] = [
-        BoardPaletteColor(name: "Ink Black", red: 0.11, green: 0.13, blue: 0.16),
-        BoardPaletteColor(name: "Crimson", red: 0.90, green: 0.22, blue: 0.27),
-        BoardPaletteColor(name: "Cobalt", red: 0.11, green: 0.44, blue: 0.91),
-        BoardPaletteColor(name: "Emerald", red: 0.12, green: 0.62, blue: 0.35),
-        BoardPaletteColor(name: "Amber", red: 0.91, green: 0.57, blue: 0.05),
-        BoardPaletteColor(name: "Violet", red: 0.48, green: 0.25, blue: 0.89)
+    /// Tissue-Box–inspired light-background palette (crisp ink + rich saturated tones on white).
+    static let defaultLightPalette: [BoardPaletteColor] = [
+        BoardPaletteColor(name: "Ink Black", red: 0.05, green: 0.05, blue: 0.05),
+        BoardPaletteColor(name: "Vermilion", red: 1.0, green: 0.149, blue: 0.0),
+        BoardPaletteColor(name: "Tangerine", red: 1.0, green: 0.486, blue: 0.0),
+        BoardPaletteColor(name: "Solar Gold", red: 1.0, green: 0.80, blue: 0.0),
+        BoardPaletteColor(name: "Emerald", red: 0.191, green: 0.980, blue: 0.475),
+        BoardPaletteColor(name: "Cobalt", red: 0.255, green: 0.502, blue: 1.0),
+        BoardPaletteColor(name: "Violet", red: 0.672, green: 0.337, blue: 1.0),
+        BoardPaletteColor(name: "Ochre", red: 0.844, green: 0.479, blue: 0.0),
+        BoardPaletteColor(name: "Teal", red: 0.0, green: 0.65, blue: 0.72)
     ]
+
+    /// Tissue-Box–inspired dark-background palette (chalk white + luminous high-contrast tones on charcoal).
+    static let defaultDarkPalette: [BoardPaletteColor] = [
+        BoardPaletteColor(name: "Chalk White", red: 1.0, green: 1.0, blue: 1.0),
+        BoardPaletteColor(name: "Coral Red", red: 1.0, green: 0.30, blue: 0.30),
+        BoardPaletteColor(name: "Warm Orange", red: 1.0, green: 0.60, blue: 0.15),
+        BoardPaletteColor(name: "Lemon", red: 1.0, green: 0.90, blue: 0.25),
+        BoardPaletteColor(name: "Mint", red: 0.30, green: 1.0, blue: 0.45),
+        BoardPaletteColor(name: "Sky Blue", red: 0.30, green: 0.60, blue: 1.0),
+        BoardPaletteColor(name: "Lavender", red: 0.70, green: 0.40, blue: 1.0),
+        BoardPaletteColor(name: "Rose Pink", red: 1.0, green: 0.40, blue: 0.70),
+        BoardPaletteColor(name: "Cyan", red: 0.25, green: 0.85, blue: 0.92)
+    ]
+
+    static let defaultPalette: [BoardPaletteColor] = defaultLightPalette
+
+    static func defaultPalette(for mode: BoardMode) -> [BoardPaletteColor] {
+        mode == .blackboard ? defaultDarkPalette : defaultLightPalette
+    }
 
     static func fromSwiftUIColor(_ color: Color, id: UUID = UUID(), name: String = "Custom") -> BoardPaletteColor {
         let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.black
@@ -662,16 +685,32 @@ struct IgnoredKeystrokeApp: Codable, Equatable, Hashable, Identifiable, Sendable
     let bundlePath: String?
 }
 
+enum FillOverlapMode: String, CaseIterable, Identifiable, Sendable {
+    case replace
+    case blend
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .replace: return "Replace"
+        case .blend: return "Blend"
+        }
+    }
+}
+
 // MARK: - SessionState
 
 @MainActor
 @Observable
 final class SessionState {
     static let focusRadiusRange: ClosedRange<CGFloat> = 40...500
+    static let fillOpacityPresets: [Double] = [0.25, 0.50, 0.75, 1.0]
 
     private enum DefaultsKey {
         static let penColor = "penColor"
-        static let boardPalette = "boardPalette"
+        static let lightBoardPalette = "lightBoardPalette"
+        static let darkBoardPalette = "darkBoardPalette"
         static let selectedBoardPaletteIndex = "selectedBoardPaletteIndex"
         static let penWidth = "penWidth"
         static let sharpieColor = "sharpieColor"
@@ -705,6 +744,8 @@ final class SessionState {
         static let isAppEnabled = "isAppEnabled"
         static let savedSubControlState = "savedSubControlState"
         static let fillOpacity = "fillOpacity"
+        static let fillGapTolerance = "fillGapTolerance"
+        static let fillOverlapMode = "fillOverlapMode"
     }
 
     private let defaults: UserDefaults
@@ -741,26 +782,62 @@ final class SessionState {
         }
     }
 
-    /// Separate customizable pen color palette used on Whiteboard / Blackboard surfaces.
-    var boardPalette: [BoardPaletteColor] {
+    /// Separate customizable pen/fill color palette for Whiteboard (Light) background.
+    var lightBoardPalette: [BoardPaletteColor] {
         didSet {
-            if boardPalette.isEmpty {
-                boardPalette = BoardPaletteColor.defaultPalette
+            if lightBoardPalette.isEmpty {
+                lightBoardPalette = BoardPaletteColor.defaultLightPalette
                 return
             }
-            if selectedBoardPaletteIndex >= boardPalette.count {
-                selectedBoardPaletteIndex = max(0, boardPalette.count - 1)
+            if boardMode != .blackboard && selectedBoardPaletteIndex >= lightBoardPalette.count {
+                selectedBoardPaletteIndex = max(0, lightBoardPalette.count - 1)
             }
-            if let data = try? JSONEncoder().encode(boardPalette) {
-                defaults.set(data, forKey: DefaultsKey.boardPalette)
+            if let data = try? JSONEncoder().encode(lightBoardPalette) {
+                defaults.set(data, forKey: DefaultsKey.lightBoardPalette)
             }
             onVisualConfigChanged?()
         }
     }
 
+    /// Separate customizable pen/fill color palette for Blackboard (Dark) background.
+    var darkBoardPalette: [BoardPaletteColor] {
+        didSet {
+            if darkBoardPalette.isEmpty {
+                darkBoardPalette = BoardPaletteColor.defaultDarkPalette
+                return
+            }
+            if boardMode == .blackboard && selectedBoardPaletteIndex >= darkBoardPalette.count {
+                selectedBoardPaletteIndex = max(0, darkBoardPalette.count - 1)
+            }
+            if let data = try? JSONEncoder().encode(darkBoardPalette) {
+                defaults.set(data, forKey: DefaultsKey.darkBoardPalette)
+            }
+            onVisualConfigChanged?()
+        }
+    }
+
+    /// Active board color palette for the current board backdrop (Light for Whiteboard, Dark for Blackboard).
+    var boardPalette: [BoardPaletteColor] {
+        get {
+            boardMode == .blackboard ? darkBoardPalette : lightBoardPalette
+        }
+        set {
+            if boardMode == .blackboard {
+                darkBoardPalette = newValue
+            } else {
+                lightBoardPalette = newValue
+            }
+        }
+    }
+
+    func palette(for mode: BoardMode) -> [BoardPaletteColor] {
+        mode == .blackboard ? darkBoardPalette : lightBoardPalette
+    }
+
     var selectedBoardPaletteIndex: Int {
         didSet {
-            let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, boardPalette.count - 1))
+            let activePalette = boardPalette
+            let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, activePalette.count - 1))
             if clamped != selectedBoardPaletteIndex { selectedBoardPaletteIndex = clamped; return }
             defaults.set(selectedBoardPaletteIndex, forKey: DefaultsKey.selectedBoardPaletteIndex)
             onVisualConfigChanged?()
@@ -768,8 +845,11 @@ final class SessionState {
     }
 
     var activeBoardPenColor: BoardPaletteColor {
-        let idx = min(max(selectedBoardPaletteIndex, 0), max(0, boardPalette.count - 1))
-        return boardPalette.indices.contains(idx) ? boardPalette[idx] : BoardPaletteColor.defaultPalette[0]
+        let activePalette = boardPalette
+        let idx = min(max(selectedBoardPaletteIndex, 0), max(0, activePalette.count - 1))
+        return activePalette.indices.contains(idx)
+            ? activePalette[idx]
+            : BoardPaletteColor.defaultPalette(for: boardMode)[0]
     }
 
     var activePenNSColor: NSColor {
@@ -791,12 +871,28 @@ final class SessionState {
         }
     }
 
-    /// Fill opacity for the Flood Fill tool (0.15...1.0).
+    /// Fill opacity for the Flood Fill tool (0.15...1.0; cycles 25% / 50% / 75% / 100% from the toolbar).
     var fillOpacity: Double {
         didSet {
             let clamped = min(max(fillOpacity, 0.15), 1.0)
             if clamped != fillOpacity { fillOpacity = clamped; return }
             defaults.set(fillOpacity, forKey: DefaultsKey.fillOpacity)
+        }
+    }
+
+    /// Gap closing tolerance in points for Flood Fill: Strict (0), Auto (2.5), Wide (5.0).
+    var fillGapTolerance: CGFloat {
+        didSet {
+            let clamped = min(max(fillGapTolerance, 0), 8.0)
+            if clamped != fillGapTolerance { fillGapTolerance = clamped; return }
+            defaults.set(Double(fillGapTolerance), forKey: DefaultsKey.fillGapTolerance)
+        }
+    }
+
+    /// Whether refilling an already-filled region replaces the existing fill or blends on top of it.
+    var fillOverlapMode: FillOverlapMode {
+        didSet {
+            defaults.set(fillOverlapMode.rawValue, forKey: DefaultsKey.fillOverlapMode)
         }
     }
 
@@ -902,9 +998,7 @@ final class SessionState {
     }
 
     static var defaultWhiteboardSaveDirectoryURL: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true)
-        return docs.appendingPathComponent("ScreenScribble Whiteboards", isDirectory: true)
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("screenScribble", isDirectory: true)
     }
 
     var resolvedWhiteboardSaveDirectoryURL: URL {
@@ -1115,20 +1209,37 @@ final class SessionState {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.penColor = defaults.string(forKey: DefaultsKey.penColor).flatMap(PenColor.init(rawValue:)) ?? .red
-        let loadedPalette: [BoardPaletteColor]
-        if let paletteData = defaults.data(forKey: DefaultsKey.boardPalette),
+        let loadedLightPalette: [BoardPaletteColor]
+        if let paletteData = defaults.data(forKey: DefaultsKey.lightBoardPalette),
            let decodedPalette = try? JSONDecoder().decode([BoardPaletteColor].self, from: paletteData),
            !decodedPalette.isEmpty {
-            loadedPalette = decodedPalette
+            loadedLightPalette = decodedPalette
         } else {
-            loadedPalette = BoardPaletteColor.defaultPalette
+            loadedLightPalette = BoardPaletteColor.defaultLightPalette
         }
-        self.boardPalette = loadedPalette
+        self.lightBoardPalette = loadedLightPalette
+
+        let loadedDarkPalette: [BoardPaletteColor]
+        if let paletteData = defaults.data(forKey: DefaultsKey.darkBoardPalette),
+           let decodedPalette = try? JSONDecoder().decode([BoardPaletteColor].self, from: paletteData),
+           !decodedPalette.isEmpty {
+            loadedDarkPalette = decodedPalette
+        } else {
+            loadedDarkPalette = BoardPaletteColor.defaultDarkPalette
+        }
+        self.darkBoardPalette = loadedDarkPalette
+
         let savedPaletteIdx = defaults.integer(forKey: DefaultsKey.selectedBoardPaletteIndex)
-        self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, loadedPalette.count - 1))
+        self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, loadedLightPalette.count - 1))
         self.penWidth = defaults.string(forKey: DefaultsKey.penWidth).flatMap(PenWidth.init(rawValue:)) ?? .medium
         let savedFillOpacity = defaults.double(forKey: DefaultsKey.fillOpacity)
-        self.fillOpacity = savedFillOpacity > 0 ? min(max(savedFillOpacity, 0.15), 1.0) : 0.75
+        self.fillOpacity = savedFillOpacity > 0 ? min(max(savedFillOpacity, 0.15), 1.0) : 0.25
+        if defaults.object(forKey: DefaultsKey.fillGapTolerance) != nil {
+            self.fillGapTolerance = CGFloat(min(max(defaults.double(forKey: DefaultsKey.fillGapTolerance), 0), 8.0))
+        } else {
+            self.fillGapTolerance = 2.5
+        }
+        self.fillOverlapMode = defaults.string(forKey: DefaultsKey.fillOverlapMode).flatMap(FillOverlapMode.init(rawValue:)) ?? .replace
         self.sharpieColor = defaults.string(forKey: DefaultsKey.sharpieColor).flatMap(SharpieColor.init(rawValue:)) ?? .red
 
         if defaults.object(forKey: DefaultsKey.sharpiePersistent) != nil {
@@ -1322,6 +1433,10 @@ final class SessionState {
         boardMode = mode
         if mode != .transparent {
             preferredBoardStyle = mode
+            let maxIdx = max(0, palette(for: mode).count - 1)
+            if selectedBoardPaletteIndex > maxIdx {
+                selectedBoardPaletteIndex = maxIdx
+            }
             if activeTool == .focus {
                 activeTool = lastNonFocusTool
             }
@@ -1369,31 +1484,103 @@ final class SessionState {
         onDeleteBoardScene?(id)
     }
 
-    func updateBoardPaletteColor(at index: Int, color: Color) {
-        guard boardPalette.indices.contains(index) else { return }
-        let existing = boardPalette[index]
-        boardPalette[index] = BoardPaletteColor.fromSwiftUIColor(color, id: existing.id, name: existing.name)
-    }
-
-    func addBoardPaletteColor(_ color: Color = Color(red: 0.08, green: 0.65, blue: 0.72), name: String? = nil) {
-        guard boardPalette.count < 9 else { return }
-        let label = name ?? "Color \(boardPalette.count + 1)"
-        let entry = BoardPaletteColor.fromSwiftUIColor(color, name: label)
-        boardPalette.append(entry)
-        selectedBoardPaletteIndex = boardPalette.count - 1
-    }
-
-    func removeBoardPaletteColor(at index: Int) {
-        guard boardPalette.count > 1, boardPalette.indices.contains(index) else { return }
-        boardPalette.remove(at: index)
-        if selectedBoardPaletteIndex >= boardPalette.count {
-            selectedBoardPaletteIndex = boardPalette.count - 1
+    func updateBoardPaletteColor(at index: Int, color: Color, for mode: BoardMode? = nil) {
+        let targetMode = mode ?? boardMode
+        if targetMode == .blackboard {
+            guard darkBoardPalette.indices.contains(index) else { return }
+            let existing = darkBoardPalette[index]
+            darkBoardPalette[index] = BoardPaletteColor.fromSwiftUIColor(color, id: existing.id, name: existing.name)
+        } else {
+            guard lightBoardPalette.indices.contains(index) else { return }
+            let existing = lightBoardPalette[index]
+            lightBoardPalette[index] = BoardPaletteColor.fromSwiftUIColor(color, id: existing.id, name: existing.name)
         }
     }
 
-    func resetBoardPalette() {
-        boardPalette = BoardPaletteColor.defaultPalette
-        selectedBoardPaletteIndex = 0
+    func addBoardPaletteColor(_ color: Color = Color(red: 0.08, green: 0.65, blue: 0.72), name: String? = nil, for mode: BoardMode? = nil) {
+        let targetMode = mode ?? boardMode
+        if targetMode == .blackboard {
+            guard darkBoardPalette.count < 9 else { return }
+            let label = name ?? "Color \(darkBoardPalette.count + 1)"
+            let entry = BoardPaletteColor.fromSwiftUIColor(color, name: label)
+            darkBoardPalette.append(entry)
+            if boardMode == .blackboard {
+                selectedBoardPaletteIndex = darkBoardPalette.count - 1
+            }
+        } else {
+            guard lightBoardPalette.count < 9 else { return }
+            let label = name ?? "Color \(lightBoardPalette.count + 1)"
+            let entry = BoardPaletteColor.fromSwiftUIColor(color, name: label)
+            lightBoardPalette.append(entry)
+            if boardMode != .blackboard {
+                selectedBoardPaletteIndex = lightBoardPalette.count - 1
+            }
+        }
+    }
+
+    func removeBoardPaletteColor(at index: Int, for mode: BoardMode? = nil) {
+        let targetMode = mode ?? boardMode
+        if targetMode == .blackboard {
+            guard darkBoardPalette.count > 1, darkBoardPalette.indices.contains(index) else { return }
+            darkBoardPalette.remove(at: index)
+            if boardMode == .blackboard && selectedBoardPaletteIndex >= darkBoardPalette.count {
+                selectedBoardPaletteIndex = darkBoardPalette.count - 1
+            }
+        } else {
+            guard lightBoardPalette.count > 1, lightBoardPalette.indices.contains(index) else { return }
+            lightBoardPalette.remove(at: index)
+            if boardMode != .blackboard && selectedBoardPaletteIndex >= lightBoardPalette.count {
+                selectedBoardPaletteIndex = lightBoardPalette.count - 1
+            }
+        }
+    }
+
+    func resetBoardPalette(for mode: BoardMode? = nil) {
+        let targetMode = mode ?? boardMode
+        if targetMode == .blackboard {
+            darkBoardPalette = BoardPaletteColor.defaultDarkPalette
+            if boardMode == .blackboard {
+                selectedBoardPaletteIndex = 0
+            }
+        } else {
+            lightBoardPalette = BoardPaletteColor.defaultLightPalette
+            if boardMode != .blackboard {
+                selectedBoardPaletteIndex = 0
+            }
+        }
+    }
+
+    /// Cycles fill opacity through Tissue-Box presets: 25% → 50% → 75% → 100% → 25%.
+    func cycleFillOpacity() {
+        let options = Self.fillOpacityPresets
+        if let idx = options.firstIndex(where: { abs($0 - fillOpacity) < 0.01 }) {
+            fillOpacity = options[(idx + 1) % options.count]
+        } else {
+            fillOpacity = options[0]
+        }
+    }
+
+    /// Cycles flood-fill gap closing: Strict (0) → Auto (2.5) → Wide (5.0) → Strict (0).
+    func cycleFillGapTolerance() {
+        if fillGapTolerance < 1.0 {
+            fillGapTolerance = 2.5
+        } else if fillGapTolerance < 4.0 {
+            fillGapTolerance = 5.0
+        } else {
+            fillGapTolerance = 0
+        }
+    }
+
+    var fillGapLabel: String {
+        if fillGapTolerance < 1.0 { return "Strict" }
+        if fillGapTolerance < 4.0 { return "Auto" }
+        return "Wide"
+    }
+
+    var fillGapSymbolName: String {
+        if fillGapTolerance < 1.0 { return "lock.fill" }
+        if fillGapTolerance < 4.0 { return "wand.and.stars" }
+        return "arrow.left.and.right"
     }
 
     func undo() {

@@ -870,29 +870,43 @@ final class StrokeModelTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let state = SessionState(defaults: defaults)
-        let initialCount = state.boardPalette.count
-        XCTAssertEqual(initialCount, BoardPaletteColor.defaultPalette.count)
+        let initialCount = state.lightBoardPalette.count
+        XCTAssertEqual(initialCount, BoardPaletteColor.defaultLightPalette.count)
+        XCTAssertEqual(state.darkBoardPalette.count, BoardPaletteColor.defaultDarkPalette.count)
 
-        // Customize board palette and select number keys independently per mode
+        // Light and Dark whiteboard backgrounds have distinct Tissue-Box–inspired default palettes
+        state.boardMode = .whiteboard
+        let lightFirst = state.activeBoardPenColor
+        state.boardMode = .blackboard
+        let darkFirst = state.activeBoardPenColor
+        XCTAssertNotEqual(lightFirst.name, darkFirst.name)
+        XCTAssertLessThan(lightFirst.red, 0.2, "Light board default ink should be dark")
+        XCTAssertGreaterThan(darkFirst.red, 0.9, "Dark board default ink should be bright chalk white")
+
+        // Customize light palette and select number keys independently per mode
         state.penColor = .red
         state.boardMode = .whiteboard
         XCTAssertTrue(state.selectColor(numberKey: 2))
         XCTAssertEqual(state.selectedBoardPaletteIndex, 1)
         XCTAssertEqual(state.penColor, .red, "Selecting a whiteboard palette color must not mutate screen penColor")
 
-        state.addBoardPaletteColor(Color(red: 0.2, green: 0.7, blue: 0.8), name: "Teal")
-        XCTAssertEqual(state.boardPalette.count, initialCount + 1)
-        XCTAssertEqual(state.activeBoardPenColor.name, "Teal")
+        // Remove last light swatch, add a custom swatch, verify dark palette stays untouched
+        state.removeBoardPaletteColor(at: state.boardPalette.count - 1)
+        XCTAssertEqual(state.lightBoardPalette.count, initialCount - 1)
+        XCTAssertEqual(state.darkBoardPalette.count, BoardPaletteColor.defaultDarkPalette.count)
+
+        state.addBoardPaletteColor(Color(red: 0.2, green: 0.7, blue: 0.8), name: "Ocean")
+        XCTAssertEqual(state.lightBoardPalette.count, initialCount)
+        XCTAssertEqual(state.activeBoardPenColor.name, "Ocean")
 
         let reloaded = SessionState(defaults: defaults)
-        XCTAssertEqual(reloaded.boardPalette.count, initialCount + 1)
-        XCTAssertEqual(reloaded.activeBoardPenColor.name, "Teal")
+        reloaded.boardMode = .whiteboard
+        XCTAssertEqual(reloaded.lightBoardPalette.count, initialCount)
+        XCTAssertEqual(reloaded.activeBoardPenColor.name, "Ocean")
 
-        reloaded.removeBoardPaletteColor(at: reloaded.boardPalette.count - 1)
-        XCTAssertEqual(reloaded.boardPalette.count, initialCount)
-
-        reloaded.resetBoardPalette()
+        reloaded.resetBoardPalette(for: .whiteboard)
         XCTAssertEqual(reloaded.selectedBoardPaletteIndex, 0)
+        XCTAssertEqual(reloaded.activeBoardPenColor.name, BoardPaletteColor.defaultLightPalette[0].name)
     }
 
     @MainActor
@@ -957,6 +971,15 @@ final class StrokeModelTests: XCTestCase {
         let reloaded = SessionState(defaults: defaults)
         XCTAssertEqual(reloaded.boardPattern, .ruled)
         XCTAssertEqual(reloaded.resolvedWhiteboardSaveDirectoryURL.path, tempDir.path)
+
+        // Default whiteboard directory is ~/screenScribble and default filename is <yyyy-MM-dd-HHmmss>.wb
+        let expectedDefaultDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("screenScribble", isDirectory: true)
+        XCTAssertEqual(SessionState.defaultWhiteboardSaveDirectoryURL.path, expectedDefaultDir.path)
+
+        let sampleFileName = WhiteboardWBExporter.defaultFileName()
+        XCTAssertTrue(sampleFileName.hasSuffix(".wb"))
+        XCTAssertEqual(sampleFileName.count, "yyyy-MM-dd-HHmmss.wb".count)
     }
 
     @MainActor
@@ -1098,5 +1121,181 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertNotEqual(state.activeTool, .focus)
         state.selectTool(.focus)
         XCTAssertNotEqual(state.activeTool, .focus)
+    }
+
+    @MainActor
+    func testSelectionToolSelectsMovesAndDeletesPenSharpieAndFillTogether() {
+        let suiteName = "com.screenscribble.tests.selectallelements.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+        state.sharpiePersistent = true
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // 1. Draw a closed pen square from (200, 200) to (340, 340)
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 200), isStylus: false, timestamp: 1.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 340), isStylus: false, timestamp: 1.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 340), isStylus: false, timestamp: 1.15)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.20)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.25)
+
+        // 2. Flood-fill inside the pen square
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 270, y: 270), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+
+        // 3. Draw a persistent sharpie stroke across the square
+        state.selectTool(.sharpie)
+        canvas.handlePointerDown(at: CGPoint(x: 220, y: 270), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 320, y: 270), isStylus: false, timestamp: 3.05)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.10)
+
+        XCTAssertEqual(canvas.boardStrokeCount, 2, "Expected 1 pen stroke + 1 sharpie stroke")
+        XCTAssertEqual(canvas.boardFillCount, 1, "Expected 1 flood fill")
+
+        let origPenMinX = canvas.boardStrokes[0].boundingBox.minX
+        let origSharpieMinX = canvas.boardStrokes[1].boundingBox.minX
+        let origFillMinX = canvas.boardFills[0].boundingBox.minX
+
+        // 4. Marquee-select the entire region covering pen, sharpie, and fill
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 180, y: 180), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 360, y: 360), isStylus: false, timestamp: 4.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.2)
+
+        XCTAssertTrue(canvas.hasSelection)
+        XCTAssertEqual(canvas.selectedStrokeIDs.count, 2, "Both pen and sharpie strokes should be selected")
+        XCTAssertEqual(canvas.selectedFillIDs.count, 1, "Fill inside the selection region should also be selected")
+
+        // 5. Drag selection by (+120, +80) — pen, sharpie, AND fill must all move together
+        canvas.handlePointerDown(at: CGPoint(x: 270, y: 270), isStylus: false, timestamp: 5.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 390, y: 350), isStylus: false, timestamp: 5.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.2)
+
+        XCTAssertEqual(canvas.boardStrokes[0].boundingBox.minX, origPenMinX + 120, accuracy: 0.5)
+        XCTAssertEqual(canvas.boardStrokes[1].boundingBox.minX, origSharpieMinX + 120, accuracy: 0.5)
+        XCTAssertEqual(canvas.boardFills[0].boundingBox.minX, origFillMinX + 120, accuracy: 0.5)
+
+        // 6. Single Undo moves pen, sharpie, AND fill back together
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes[0].boundingBox.minX, origPenMinX, accuracy: 0.5)
+        XCTAssertEqual(canvas.boardStrokes[1].boundingBox.minX, origSharpieMinX, accuracy: 0.5)
+        XCTAssertEqual(canvas.boardFills[0].boundingBox.minX, origFillMinX, accuracy: 0.5)
+
+        // 7. Delete removes pen, sharpie, AND fill together, and Undo restores all three
+        XCTAssertTrue(canvas.deleteSelectedStrokes())
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.boardFillCount, 0)
+        XCTAssertFalse(canvas.hasSelection)
+
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokeCount, 2)
+        XCTAssertEqual(canvas.boardFillCount, 1)
+    }
+
+    @MainActor
+    func testFillSubToolbarCyclesOpacityGapClosingAndReplaceVsBlendModes() {
+        let suiteName = "com.screenscribble.tests.filloptions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+
+        // Opacity cycles 25% -> 50% -> 75% -> 100% -> 25%
+        XCTAssertEqual(state.fillOpacity, 0.25, accuracy: 0.001)
+        state.cycleFillOpacity()
+        XCTAssertEqual(state.fillOpacity, 0.50, accuracy: 0.001)
+        state.cycleFillOpacity()
+        XCTAssertEqual(state.fillOpacity, 0.75, accuracy: 0.001)
+        state.cycleFillOpacity()
+        XCTAssertEqual(state.fillOpacity, 1.0, accuracy: 0.001)
+        state.cycleFillOpacity()
+        XCTAssertEqual(state.fillOpacity, 0.25, accuracy: 0.001)
+
+        // Gap closing cycles Auto (2.5) -> Wide (5.0) -> Strict (0.0) -> Auto (2.5)
+        XCTAssertEqual(state.fillGapTolerance, 2.5, accuracy: 0.01)
+        state.cycleFillGapTolerance()
+        XCTAssertEqual(state.fillGapTolerance, 5.0, accuracy: 0.01)
+        state.cycleFillGapTolerance()
+        XCTAssertEqual(state.fillGapTolerance, 0.0, accuracy: 0.01)
+        state.cycleFillGapTolerance()
+        XCTAssertEqual(state.fillGapTolerance, 2.5, accuracy: 0.01)
+
+        // Replace vs Blend mode behavior on canvas
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 360, y: 200), isStylus: false, timestamp: 1.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 360, y: 360), isStylus: false, timestamp: 1.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 360), isStylus: false, timestamp: 1.15)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.20)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.25)
+
+        // Fill twice in Replace mode -> still 1 fill (replaced cleanly), Undo restores original fill
+        state.fillOverlapMode = .replace
+        state.selectTool(.fill)
+        state.fillOpacity = 0.25
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        state.fillOpacity = 0.75
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.5)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.55)
+        XCTAssertEqual(canvas.boardFillCount, 1, "Replace mode must replace existing overlapping fill")
+        XCTAssertEqual(canvas.boardFills[0].opacity, 0.75, accuracy: 0.001)
+
+        canvas.undo()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+        XCTAssertEqual(canvas.boardFills[0].opacity, 0.25, accuracy: 0.001, "Undo must restore replaced fill")
+
+        // Fill again in Blend mode -> stacks to 2 fills
+        state.fillOverlapMode = .blend
+        state.fillOpacity = 0.50
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.05)
+        XCTAssertEqual(canvas.boardFillCount, 2, "Blend mode must layer new fill on top of existing fill")
+    }
+
+    @MainActor
+    func testTwoFingerBoardPanningWorksAfterApplePencilDrawingAndInPencilOnlyMode() {
+        let suiteName = "com.screenscribble.tests.boardpan.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+        state.pencilOnlyMode = true
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Draw a stroke with Apple Pencil (engages sticky Pencil Lock)
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: true, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 280, y: 240), isStylus: true, timestamp: 1.05)
+
+        // While actively mid-stroke, stray palm scroll is rejected
+        XCTAssertFalse(canvas.handleBoardScroll(deltaX: 30, deltaY: -20, hasPreciseDeltas: true, timestamp: 1.06))
+        XCTAssertEqual(canvas.boardPanOffset, .zero)
+
+        canvas.handlePointerUp(isStylus: true, timestamp: 1.10)
+        XCTAssertTrue(canvas.isStickyPencilLockEngaged)
+
+        // Two-finger pan shortly after lifting Pencil (> 0.35s) must work even with sticky Pencil Lock & Pencil-Only mode
+        XCTAssertTrue(canvas.handleBoardScroll(deltaX: 45, deltaY: -25, hasPreciseDeltas: true, timestamp: 1.60))
+        XCTAssertEqual(canvas.boardPanOffset, CGPoint(x: 45, y: 25))
     }
 }

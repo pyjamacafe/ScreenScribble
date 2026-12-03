@@ -1038,7 +1038,12 @@ final class OverlayWindowManager {
             hideOverlay(suppressAutoClear: true)
         }
 
-        let saved = WhiteboardWBExporter.presentSavePanel(strokes: strokes, fills: fills, scenes: scenes)
+        let saved = WhiteboardWBExporter.presentSavePanel(
+            strokes: strokes,
+            fills: fills,
+            scenes: scenes,
+            directoryURL: state.resolvedWhiteboardSaveDirectoryURL
+        )
 
         if wasOverlayVisible {
             showOverlay()

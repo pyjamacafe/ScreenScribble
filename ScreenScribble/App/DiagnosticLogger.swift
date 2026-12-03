@@ -109,6 +109,37 @@ final class DiagnosticLogger {
         NSPasteboard.general.setString(logFileURL.path, forType: .string)
     }
 
+    /// Opens a pre-filled GitHub Issue template in the default browser with app version and macOS details.
+    static func openNewGitHubIssue() {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = info?["CFBundleVersion"] as? String ?? "unknown"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let body = """
+        **Describe the issue**
+        <!-- What happened and what did you expect? -->
+
+        **Steps to reproduce**
+        1. 
+        2. 
+
+        **Environment**
+        - ScreenScribble: v\(version) (build \(build))
+        - macOS: \(osVersion)
+
+        **Debug Log**
+        <!-- Please attach ~/ScreenScribble-diagnostics.log (enable "Debug Mode" in Settings -> General -> Debug Mode or the menu bar, reproduce the issue, then click Reveal Debug Log). -->
+        """
+
+        var components = URLComponents(string: "https://github.com/pyjamacafe/ScreenScribble/issues/new")
+        components?.queryItems = [
+            URLQueryItem(name: "body", value: body)
+        ]
+        if let url = components?.url {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     var currentLogFileSizeString: String {
         flush()
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: logFileURL.path),

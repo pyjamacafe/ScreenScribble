@@ -161,8 +161,9 @@ enum WhiteboardWBExporter {
 
     static func defaultFileName(date: Date = Date()) -> String {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        return "ScreenScribble-Whiteboard-\(formatter.string(from: date)).wb"
+        return "\(formatter.string(from: date)).wb"
     }
 
     /// Writes `.wb` JSON data atomically into `url`, creating parent directories automatically.
@@ -190,7 +191,8 @@ enum WhiteboardWBExporter {
     static func presentSavePanel(
         strokes: [CommittedStroke],
         fills: [CommittedFill] = [],
-        scenes: [BoardScene] = []
+        scenes: [BoardScene] = [],
+        directoryURL: URL? = nil
     ) -> Bool {
         guard let data = exportWBData(strokes: strokes, fills: fills, scenes: scenes) else {
             return false
@@ -203,6 +205,9 @@ enum WhiteboardWBExporter {
         panel.allowedContentTypes = [wbType]
         panel.allowsOtherFileTypes = true
         panel.canCreateDirectories = true
+        let targetDir = directoryURL ?? SessionState.defaultWhiteboardSaveDirectoryURL
+        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        panel.directoryURL = targetDir
         panel.nameFieldStringValue = defaultFileName()
 
         let previousPolicy = NSApplication.shared.activationPolicy()

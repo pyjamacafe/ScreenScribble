@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Native macOS 27 Liquid Glass Settings / Preferences window with horizontal icon+text tabs on top.
-/// Unloaded completely when closed so idle memory and CPU remain minimal.
+/// Native macOS Settings / Preferences window with a left sidebar, centered app identity header,
+/// and bottom-left update controls. Unloaded completely when closed so idle memory and CPU remain minimal.
 struct SettingsView: View {
     private enum SettingsTab: String, CaseIterable, Identifiable {
         case general
@@ -46,49 +46,228 @@ struct SettingsView: View {
     @State private var hoveredTab: SettingsTab? = nil
 
     var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+                .ignoresSafeArea(.container, edges: .top)
+            detailPane
+        }
+        .frame(width: 780, height: 620)
+        .background(SettingsWindowConfigurator())
+        .onAppear {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate()
+        }
+        .onDisappear {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
+    }
+
+    private var sidebar: some View {
         VStack(spacing: 0) {
-            // Horizontal icon + text-on-right Liquid Glass tab bar
-            GlassEffectContainer(spacing: 6) {
-                HStack(spacing: 4) {
-                    ForEach(SettingsTab.allCases) { tab in
-                        let isSelected = (selectedTab == tab)
-                        let isHovered = (hoveredTab == tab)
-                        Button {
-                            selectedTab = tab
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tab.symbolName)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                Text(tab.title)
-                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+            // Centered App Icon + App Name header
+            VStack(spacing: 7) {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 48, height: 48)
+                    .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
+
+                Text("ScreenScribble")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
+            .padding(.bottom, 16)
+
+            // Vertical tab list
+            VStack(spacing: 3) {
+                ForEach(SettingsTab.allCases) { tab in
+                    let isSelected = (selectedTab == tab)
+                    let isHovered = (hoveredTab == tab)
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: tab.symbolName)
+                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                .frame(width: 18, alignment: .center)
+                            Text(tab.title)
+                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                            Spacer(minLength: 0)
+                            if tab == .about && updateManager.availableRelease != nil {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .frame(width: 6, height: 6)
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(Color.accentColor.opacity(0.16))
-                                } else if isHovered {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(0.08))
-                                }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.15))
+                            } else if isHovered {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.primary.opacity(0.06))
                             }
-                            .contentShape(Capsule())
                         }
-                        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
-                        .onHover { hovering in
-                            hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
-                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.98))
+                    .onHover { hovering in
+                        hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .glassEffect(.regular, in: Capsule())
             }
             .animation(.easeOut(duration: 0.12), value: hoveredTab)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 10)
+
+            Spacer(minLength: 8)
+
+            // Bottom update action & version footer
+            sidebarFooter
+        }
+        .frame(width: 204)
+        .frame(maxHeight: .infinity)
+        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+    }
+
+    private var sidebarFooter: some View {
+        VStack(spacing: 8) {
+            Divider()
+                .padding(.bottom, 2)
+
+            sidebarUpdateButton
+
+            sidebarVersionLabel
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 14)
+    }
+
+    @ViewBuilder
+    private var sidebarUpdateButton: some View {
+        if let release = updateManager.availableRelease {
+            Button {
+                Task {
+                    await updateManager.installAndRelaunch(release)
+                }
+            } label: {
+                Label("Update to \(release.tagName)", systemImage: "arrow.down.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(updateManager.isBusy)
+        } else if case .installing(let step) = updateManager.status {
+            Button {} label: {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(step)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(true)
+        } else if updateManager.isChecking {
+            Button {} label: {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Checking…")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(true)
+        } else if case .failed(let message) = updateManager.status {
+            Button {
+                Task {
+                    await updateManager.checkForUpdates(userInitiated: true)
+                }
+            } label: {
+                Label("Retry Update", systemImage: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help(message)
+        } else {
+            Button {
+                Task {
+                    await updateManager.checkForUpdates(userInitiated: true)
+                }
+            } label: {
+                Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarVersionLabel: some View {
+        switch updateManager.status {
+        case .upToDate, .justUpdated:
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.green)
+                Text("v\(updateManager.currentVersionString) · Up to date")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .frame(maxWidth: .infinity)
+        case .failed(let message):
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                Text("v\(updateManager.currentVersionString)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .frame(maxWidth: .infinity)
+            .help(message)
+        default:
+            Text("v\(updateManager.currentVersionString)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var detailPane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                SettingsIconBadge(symbol: selectedTab.symbolName, color: .accentColor)
+                Text(selectedTab.title)
+                    .font(.system(size: 16, weight: .semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
 
             Divider()
 
@@ -110,21 +289,11 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 650, height: 610)
-        .background(SettingsWindowConfigurator())
-        .onAppear {
-            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-            NSApplication.shared.setActivationPolicy(.regular)
-            NSApplication.shared.activate()
-        }
-        .onDisappear {
-            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-            NSApplication.shared.setActivationPolicy(.accessory)
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-/// Ensures the Settings window floats cleanly on top while open without stealing focus on re-renders.
+/// Ensures the Settings window floats cleanly on top with a full-size transparent titlebar for the sidebar.
 private struct SettingsWindowConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
@@ -146,6 +315,9 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
             window.level = .floating
         }
         window.collectionBehavior.insert(.moveToActiveSpace)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
         if bringToFront {
             window.makeKeyAndOrderFront(nil)
         }
@@ -164,6 +336,44 @@ private struct SettingsPressButtonStyle: ButtonStyle {
     }
 }
 
+/// Compact rounded-square SF Symbol badge matching native macOS System Settings row iconography.
+private struct SettingsIconBadge: View {
+    let symbol: String
+    var color: Color = .accentColor
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: 22, height: 22)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}
+
+/// Reusable label for Settings rows combining an icon badge with title and optional subtitle.
+private struct SettingsRowLabel: View {
+    let title: String
+    var subtitle: String? = nil
+    let symbol: String
+    var color: Color = .accentColor
+
+    var body: some View {
+        HStack(alignment: subtitle == nil ? .center : .top, spacing: 10) {
+            SettingsIconBadge(symbol: symbol, color: color)
+                .padding(.top, subtitle == nil ? 0 : 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - General Pane
 
 private struct GeneralSettingsPane: View {
@@ -176,23 +386,23 @@ private struct GeneralSettingsPane: View {
         Form {
             Section("Activation") {
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Global Toggle Shortcut")
-                        Text("Show or hide the annotation overlay from any app or Space.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Global Toggle Shortcut",
+                        subtitle: "Show or hide the annotation overlay from any app or Space.",
+                        symbol: "command",
+                        color: .blue
+                    )
                     Spacer()
                     HotkeyRecorderView(shortcut: $state.globalHotkey)
                 }
 
                 Toggle(isOn: $launchAtLogin) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Launch at Login")
-                        Text("Keep ScreenScribble ready in the menu bar when you sign in.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Launch at Login",
+                        subtitle: "Keep ScreenScribble ready in the menu bar when you sign in.",
+                        symbol: "power.circle",
+                        color: .green
+                    )
                 }
                 .onChange(of: launchAtLogin) { _, newValue in
                     state.launchAtLogin = newValue
@@ -203,17 +413,19 @@ private struct GeneralSettingsPane: View {
                 ForEach(state.connectedDisplays) { display in
                     let isEnabled = state.isDisplayEnabled(display.id)
                     let isDisplayPencilOnly = state.isDisplayPencilOnly(display.id)
+                    let isSidecar = display.name.localizedCaseInsensitiveContains("ipad")
+                        || display.name.localizedCaseInsensitiveContains("sidecar")
                     HStack(spacing: 10) {
                         Toggle(isOn: Binding(
                             get: { isEnabled },
                             set: { state.setDisplayEnabled($0, for: display.id) }
                         )) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(display.name)
-                                Text(display.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                            SettingsRowLabel(
+                                title: display.name,
+                                subtitle: display.subtitle,
+                                symbol: isSidecar ? "ipad.landscape" : "display",
+                                color: isSidecar ? .purple : .indigo
+                            )
                         }
 
                         if isEnabled {
@@ -258,108 +470,119 @@ private struct GeneralSettingsPane: View {
 
             Section("Canvas & Toolbar") {
                 Toggle(isOn: $state.autoClearOnHide) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Auto-Clear on Hide")
-                        Text(
-                            state.autoClearOnHide
-                                ? "Drawings clear automatically whenever the overlay is hidden."
-                                : "Drawings are retained across hide/show until you click Clear."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Auto-Clear on Hide",
+                        subtitle: state.autoClearOnHide
+                            ? "Drawings clear automatically whenever the overlay is hidden."
+                            : "Drawings are retained across hide/show until you click Clear.",
+                        symbol: "eraser",
+                        color: .orange
+                    )
                 }
 
                 Toggle(isOn: $state.pencilOnlyMode) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Apple Pencil / Stylus Only (All Displays)")
-                        Text(
-                            state.pencilOnlyMode
-                                ? "All displays strictly accept Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored."
-                                : "Automatic Sticky Pencil Lock stays engaged per-display after Pencil use (even when lifted outside hover) until you glide your Mac mouse/trackpad."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Apple Pencil / Stylus Only (All Displays)",
+                        subtitle: state.pencilOnlyMode
+                            ? "All displays strictly accept Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored."
+                            : "Automatic Sticky Pencil Lock stays engaged per-display after Pencil use (even when lifted outside hover) until you glide your Mac mouse/trackpad.",
+                        symbol: "applepencil.and.scribble",
+                        color: .purple
+                    )
                 }
 
                 Toggle(isOn: Binding(
                     get: { state.isToolbarVisible },
                     set: { state.setToolbarVisible($0) }
                 )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show Floating Toolbar")
-                        Text("Off by default on activation. Toggle anytime with \(state.shortcut(for: .toggleToolbar).displayString) or the menu bar.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Show Floating Toolbar",
+                        subtitle: "Off by default on activation. Toggle anytime with \(state.shortcut(for: .toggleToolbar).displayString) or the menu bar.",
+                        symbol: "dock.rectangle",
+                        color: .teal
+                    )
                 }
             }
 
             Section("Debug Mode") {
                 Toggle(isOn: $state.diagnosticLoggingEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Debug Mode")
-                        Text(
-                            state.diagnosticLoggingEnabled
-                                ? "Recording pointer, stylus, touch, focus, and overlay events locally to ~/ScreenScribble-diagnostics.log."
-                                : "Off by default (zero overhead). Enable to capture input & overlay events for troubleshooting issues like Sidecar touch."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Debug Mode",
+                        subtitle: state.diagnosticLoggingEnabled
+                            ? "Recording pointer, stylus, touch, focus, and overlay events locally to ~/ScreenScribble-diagnostics.log."
+                            : "Off by default (zero overhead). Enable to capture input & overlay events for troubleshooting issues like Sidecar touch.",
+                        symbol: "ladybug",
+                        color: .red
+                    )
                 }
                 .onChange(of: state.diagnosticLoggingEnabled) { _, _ in
                     logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
                 }
 
                 HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Log File: \(logFileSizeText)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(DiagnosticLogger.shared.logFileURL.path)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    HStack(alignment: .top, spacing: 10) {
+                        SettingsIconBadge(symbol: "doc.text", color: .secondary)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Log File: \(logFileSizeText)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(DiagnosticLogger.shared.logFileURL.path)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
                     Spacer()
 
-                    Button("Reveal Log") {
+                    Button {
                         DiagnosticLogger.shared.revealLogInFinder()
+                    } label: {
+                        Label("Reveal", systemImage: "folder")
                     }
                     .buttonStyle(.bordered)
+                    .help("Reveal log file in Finder")
 
-                    Button(copiedLogPath ? "Copied" : "Copy Path") {
+                    Button {
                         DiagnosticLogger.shared.copyLogPathToPasteboard()
                         copiedLogPath = true
                         Task {
                             try? await Task.sleep(for: .seconds(1.5))
                             copiedLogPath = false
                         }
+                    } label: {
+                        Label(copiedLogPath ? "Copied" : "Copy Path", systemImage: copiedLogPath ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
 
-                    Button("Clear") {
+                    Button {
                         DiagnosticLogger.shared.clearLog()
                         logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
+                    } label: {
+                        Label("Clear", systemImage: "trash")
                     }
                     .buttonStyle(.bordered)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Report an Issue")
-                            Text("Tip: Turn on **Debug Mode**, reproduce the problem, then click **Reveal Log** and attach `~/ScreenScribble-diagnostics.log` to your GitHub issue.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .top, spacing: 10) {
+                            SettingsIconBadge(symbol: "exclamationmark.bubble", color: .blue)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Report an Issue")
+                                Text("Tip: Turn on **Debug Mode**, reproduce the problem, then click **Reveal** and attach `~/ScreenScribble-diagnostics.log` to your GitHub issue.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer()
-                        Button("New GitHub Issue…") {
-                            openNewGitHubIssue()
+                        Button {
+                            DiagnosticLogger.openNewGitHubIssue()
+                        } label: {
+                            Label("New GitHub Issue…", systemImage: "arrow.up.right.square")
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -373,36 +596,6 @@ private struct GeneralSettingsPane: View {
             logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
         }
     }
-
-    private func openNewGitHubIssue() {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "unknown"
-        let build = info?["CFBundleVersion"] as? String ?? "unknown"
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        let body = """
-        **Describe the issue**
-        <!-- What happened and what did you expect? -->
-
-        **Steps to reproduce**
-        1. 
-        2. 
-
-        **Environment**
-        - ScreenScribble: v\(version) (build \(build))
-        - macOS: \(osVersion)
-
-        **Debug Log**
-        <!-- Please attach ~/ScreenScribble-diagnostics.log (enable "Debug Mode" in Settings -> General -> Debug Mode, reproduce the issue, then click Reveal Log). -->
-        """
-
-        var components = URLComponents(string: "https://github.com/pyjamacafe/ScreenScribble/issues/new")
-        components?.queryItems = [
-            URLQueryItem(name: "body", value: body)
-        ]
-        if let url = components?.url {
-            NSWorkspace.shared.open(url)
-        }
-    }
 }
 
 // MARK: - Tools & Board Pane
@@ -411,12 +604,13 @@ private struct ToolsSettingsPane: View {
     @Bindable var state: SessionState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringStrokePreview = false
+    @State private var editingPaletteMode: BoardMode = .whiteboard
 
     var body: some View {
         Form {
             Section("Pen") {
                 HStack {
-                    Text("Default Color")
+                    SettingsRowLabel(title: "Default Color", symbol: "paintpalette", color: .pink)
                     Spacer()
                     HStack(spacing: 8) {
                         ForEach(PenColor.allCases) { color in
@@ -441,12 +635,12 @@ private struct ToolsSettingsPane: View {
                 }
 
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Stroke Width")
-                        Text("\(state.penWidth.title) (\(state.penWidth.displayPoints))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Stroke Width",
+                        subtitle: "\(state.penWidth.title) (\(state.penWidth.displayPoints))",
+                        symbol: "scribble.variable",
+                        color: .blue
+                    )
                     Spacer()
                     Button {
                         let cycleWidth = {
@@ -496,7 +690,7 @@ private struct ToolsSettingsPane: View {
 
             Section("Flood Fill") {
                 HStack {
-                    Text("Fill Opacity")
+                    SettingsRowLabel(title: "Fill Opacity", symbol: "drop.halffull", color: .cyan)
                     Slider(value: $state.fillOpacity, in: 0.15...1.0, step: 0.05)
                     Text("\(Int((state.fillOpacity * 100).rounded()))%")
                         .monospacedDigit()
@@ -504,27 +698,60 @@ private struct ToolsSettingsPane: View {
                         .frame(width: 44, alignment: .trailing)
                 }
 
-                Text("Click inside any closed stroke with the Fill tool to color it. You can also adjust opacity from the floating toolbar.")
+                Picker(selection: Binding(
+                    get: {
+                        if state.fillGapTolerance < 1.0 { return 0 }
+                        if state.fillGapTolerance < 4.0 { return 1 }
+                        return 2
+                    },
+                    set: { idx in
+                        switch idx {
+                        case 0: state.fillGapTolerance = 0
+                        case 2: state.fillGapTolerance = 5.0
+                        default: state.fillGapTolerance = 2.5
+                        }
+                    }
+                )) {
+                    Text("Strict").tag(0)
+                    Text("Auto").tag(1)
+                    Text("Wide").tag(2)
+                } label: {
+                    SettingsRowLabel(title: "Gap Closing", symbol: state.fillGapSymbolName, color: .teal)
+                }
+                .pickerStyle(.segmented)
+
+                Picker(selection: $state.fillOverlapMode) {
+                    ForEach(FillOverlapMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Overlap Mode",
+                        symbol: state.fillOverlapMode == .blend ? "square.on.square" : "square.filled.on.square",
+                        color: .indigo
+                    )
+                }
+                .pickerStyle(.segmented)
+
+                Text("Click inside any closed stroke with the Fill tool to color it. You can also cycle opacity, gap closing, and Replace/Blend directly from the floating toolbar.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("Sharpie") {
                 Toggle(isOn: $state.sharpiePersistent) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Persistent Strokes")
-                        Text(
-                            state.sharpiePersistent
-                                ? "Sharpie strokes remain on screen and can be selectively removed with the Eraser."
-                                : "Sharpie strokes smoothly fade away after the timeout below."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Persistent Strokes",
+                        subtitle: state.sharpiePersistent
+                            ? "Sharpie strokes remain on screen and can be selectively removed with the Eraser."
+                            : "Sharpie strokes smoothly fade away after the timeout below.",
+                        symbol: "highlighter",
+                        color: .orange
+                    )
                 }
 
                 HStack {
-                    Text("Glow Color")
+                    SettingsRowLabel(title: "Glow Color", symbol: "sparkles", color: .purple)
                     Spacer()
                     HStack(spacing: 8) {
                         ForEach(SharpieColor.allCases) { color in
@@ -551,7 +778,7 @@ private struct ToolsSettingsPane: View {
 
                 if !state.sharpiePersistent {
                     HStack {
-                        Text("Fade Timeout")
+                        SettingsRowLabel(title: "Fade Timeout", symbol: "timer", color: .orange)
                         Slider(value: $state.sharpieFadeDuration, in: 0.4...3.0, step: 0.1)
                         Text("\(state.sharpieFadeDuration, specifier: "%.1f")s")
                             .monospacedDigit()
@@ -563,7 +790,7 @@ private struct ToolsSettingsPane: View {
 
             Section("Focus Spotlight") {
                 HStack {
-                    Text("Circle Radius")
+                    SettingsRowLabel(title: "Circle Radius", symbol: "scope", color: .indigo)
                     Slider(
                         value: Binding(
                             get: { Double(state.focusRadius) },
@@ -579,7 +806,7 @@ private struct ToolsSettingsPane: View {
                 }
 
                 HStack {
-                    Text("Dim Outside")
+                    SettingsRowLabel(title: "Dim Outside", symbol: "sun.min", color: .secondary)
                     Slider(value: $state.focusDimOpacity, in: 0.25...0.85, step: 0.05)
                     Text("\(Int(state.focusDimOpacity * 100))%")
                         .monospacedDigit()
@@ -594,12 +821,12 @@ private struct ToolsSettingsPane: View {
 
             Section("Board") {
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Default Board Backdrop")
-                        Text(state.preferredBoardStyle == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Default Board Backdrop",
+                        subtitle: state.preferredBoardStyle == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)",
+                        symbol: "rectangle.on.rectangle",
+                        color: .blue
+                    )
                     Spacer()
                     HStack(spacing: 8) {
                         ForEach([BoardMode.whiteboard, BoardMode.blackboard], id: \.self) { mode in
@@ -624,33 +851,39 @@ private struct ToolsSettingsPane: View {
                     }
                 }
 
-                Picker("Background Pattern", selection: $state.boardPattern) {
+                Picker(selection: $state.boardPattern) {
                     ForEach(BoardPattern.allCases) { pattern in
                         Text(pattern.title).tag(pattern)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Background Pattern", symbol: "grid", color: .teal)
                 }
                 .pickerStyle(.segmented)
 
                 Toggle(isOn: $state.whiteboardAutoSaveEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Auto-Save Whiteboards (.wb)")
-                        Text("Automatically preserves every whiteboard session as a Tissue Box .wb file with no prompts.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Auto-Save Whiteboards (.wb)",
+                        subtitle: "Automatically preserves every whiteboard session as a Tissue Box .wb file with no prompts.",
+                        symbol: "externaldrive.badge.checkmark",
+                        color: .green
+                    )
                 }
 
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Whiteboards Folder")
-                        Text(state.resolvedWhiteboardSaveDirectoryURL.path)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    HStack(alignment: .top, spacing: 10) {
+                        SettingsIconBadge(symbol: "folder", color: .blue)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Whiteboards Folder")
+                            Text(state.resolvedWhiteboardSaveDirectoryURL.path)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
                     Spacer()
-                    Button("Choose…") {
+                    Button {
                         let panel = NSOpenPanel()
                         panel.title = "Choose Whiteboards Auto-Save Folder"
                         panel.prompt = "Select Folder"
@@ -662,40 +895,55 @@ private struct ToolsSettingsPane: View {
                         if panel.runModal() == .OK, let url = panel.url {
                             state.whiteboardSaveDirectoryPath = url.path
                         }
+                    } label: {
+                        Label("Choose…", systemImage: "folder.badge.gearshape")
                     }
                     .buttonStyle(.bordered)
 
-                    Button("Reveal") {
+                    Button {
                         let dir = state.resolvedWhiteboardSaveDirectoryURL
                         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(dir)
+                    } label: {
+                        Label("Reveal", systemImage: "arrow.up.forward.app")
                     }
                     .buttonStyle(.bordered)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
+                    let palette = state.palette(for: editingPaletteMode)
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Whiteboard Pen Palette")
-                            Text("Separate customizable colors used on Whiteboard and Blackboard (keys 1–\(state.boardPalette.count)).")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        SettingsRowLabel(
+                            title: "Board Color Palettes",
+                            subtitle: "Separate Tissue-Box–inspired palettes for Light & Dark boards (keys 1–\(palette.count)).",
+                            symbol: "swatchpalette",
+                            color: .pink
+                        )
                         Spacer()
-                        Button("Reset") {
-                            state.resetBoardPalette()
+                        Picker("", selection: $editingPaletteMode) {
+                            Text("Light").tag(BoardMode.whiteboard)
+                            Text("Dark").tag(BoardMode.blackboard)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 112)
+
+                        Button {
+                            state.resetBoardPalette(for: editingPaletteMode)
+                        } label: {
+                            Label("Reset", systemImage: "arrow.counterclockwise")
                         }
                         .controlSize(.small)
                     }
 
                     HStack(spacing: 8) {
-                        ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, entry in
+                        ForEach(Array(palette.enumerated()), id: \.element.id) { index, entry in
                             VStack(spacing: 3) {
                                 ColorPicker(
                                     "",
                                     selection: Binding(
                                         get: { entry.swiftUIColor },
-                                        set: { state.updateBoardPaletteColor(at: index, color: $0) }
+                                        set: { state.updateBoardPaletteColor(at: index, color: $0, for: editingPaletteMode) }
                                     ),
                                     supportsOpacity: false
                                 )
@@ -712,9 +960,9 @@ private struct ToolsSettingsPane: View {
                                     state.selectedBoardPaletteIndex = index
                                 }
 
-                                if state.boardPalette.count > 1 {
+                                if palette.count > 1 {
                                     Button {
-                                        state.removeBoardPaletteColor(at: index)
+                                        state.removeBoardPaletteColor(at: index, for: editingPaletteMode)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.system(size: 10))
@@ -726,22 +974,37 @@ private struct ToolsSettingsPane: View {
                             }
                         }
 
-                        if state.boardPalette.count < 9 {
+                        if palette.count < 9 {
                             Button {
-                                state.addBoardPaletteColor()
+                                state.addBoardPaletteColor(for: editingPaletteMode)
                             } label: {
                                 Image(systemName: "plus.circle.fill")
                                     .font(.system(size: 18))
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
-                            .help("Add custom color to Whiteboard palette")
+                            .help("Add custom color to \(editingPaletteMode == .blackboard ? "Blackboard" : "Whiteboard") palette")
                         }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(editingPaletteMode == .blackboard
+                                  ? Color(red: 0.10, green: 0.11, blue: 0.13)
+                                  : Color(red: 0.97, green: 0.97, blue: 0.98))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
                     }
                 }
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            editingPaletteMode = state.preferredBoardStyle == .blackboard ? .blackboard : .whiteboard
+        }
     }
 }
 
@@ -759,25 +1022,32 @@ private struct KeystrokesSettingsPane: View {
         Form {
             Section("Keystroke Display") {
                 Toggle(isOn: $state.showKeystrokes) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show Keystrokes on Screen")
-                        Text("Works independently of the drawing overlay. Toggle globally with \(state.shortcut(for: .toggleKeystrokes).displayString).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Show Keystrokes on Screen",
+                        subtitle: "Works independently of the drawing overlay. Toggle globally with \(state.shortcut(for: .toggleKeystrokes).displayString).",
+                        symbol: "keyboard",
+                        color: .blue
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Global Keystroke Permission")
-                            Text(
-                                keystrokeMonitor.hasPermission
-                                    ? "Granted — displaying keystrokes across all apps even when annotations are off. Password fields are automatically excluded."
-                                    : "Enable ScreenScribble in Device Control & Data Access (Accessibility) to display keystrokes while using other apps."
+                        HStack(alignment: .top, spacing: 10) {
+                            SettingsIconBadge(
+                                symbol: "lock.shield",
+                                color: keystrokeMonitor.hasPermission ? .green : .orange
                             )
-                            .font(.caption)
-                            .foregroundStyle(keystrokeMonitor.hasPermission ? Color.green : Color.orange)
+                            .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Global Keystroke Permission")
+                                Text(
+                                    keystrokeMonitor.hasPermission
+                                        ? "Granted — displaying keystrokes across all apps even when annotations are off. Password fields are automatically excluded."
+                                        : "Enable ScreenScribble in Device Control & Data Access (Accessibility) to display keystrokes while using other apps."
+                                )
+                                .font(.caption)
+                                .foregroundStyle(keystrokeMonitor.hasPermission ? Color.green : Color.orange)
+                            }
                         }
                         Spacer()
                         if keystrokeMonitor.hasPermission {
@@ -843,7 +1113,7 @@ private struct KeystrokesSettingsPane: View {
             Section("Appearance & Retention") {
                 Stepper(value: $state.keystrokeMaxCount, in: 1...10) {
                     HStack {
-                        Text("Retained Keystrokes")
+                        SettingsRowLabel(title: "Retained Keystrokes", symbol: "number.square", color: .indigo)
                         Spacer()
                         Text("\(state.keystrokeMaxCount)")
                             .monospacedDigit()
@@ -852,7 +1122,7 @@ private struct KeystrokesSettingsPane: View {
                 }
 
                 HStack {
-                    Text("Retention Duration")
+                    SettingsRowLabel(title: "Retention Duration", symbol: "timer", color: .orange)
                     Slider(value: $state.keystrokeDuration, in: 0.5...5.0, step: 0.1)
                     Text("\(state.keystrokeDuration, specifier: "%.1f")s")
                         .monospacedDigit()
@@ -860,10 +1130,12 @@ private struct KeystrokesSettingsPane: View {
                         .frame(width: 44, alignment: .trailing)
                 }
 
-                Picker("Screen Position", selection: $state.keystrokePosition) {
+                Picker(selection: $state.keystrokePosition) {
                     ForEach(KeystrokePosition.allCases) { pos in
                         Text(pos.title).tag(pos)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Screen Position", symbol: "rectangle.inset.bottomleft.filled", color: .teal)
                 }
             }
 
@@ -901,13 +1173,15 @@ private struct KeystrokesSettingsPane: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Add Application…") {
+                    Button {
                         presentAddApplicationPanel()
+                    } label: {
+                        Label("Add Application…", systemImage: "plus.app")
                     }
                     .buttonStyle(.bordered)
 
                     let runningApps = availableRunningAppsToIgnore()
-                    Menu("Add Running App") {
+                    Menu {
                         if runningApps.isEmpty {
                             Text("All running apps are already ignored")
                         } else {
@@ -917,14 +1191,18 @@ private struct KeystrokesSettingsPane: View {
                                 }
                             }
                         }
+                    } label: {
+                        Label("Add Running App", systemImage: "macwindow.badge.plus")
                     }
                     .fixedSize()
 
                     Spacer()
 
                     if !state.keystrokeIgnoredApps.isEmpty {
-                        Button("Clear All") {
+                        Button {
                             state.clearIgnoredKeystrokeApps()
+                        } label: {
+                            Label("Clear All", systemImage: "trash")
                         }
                         .controlSize(.small)
                     }
@@ -1081,29 +1359,36 @@ private struct CameraSettingsPane: View {
         Form {
             Section("Floating Camera Overlays") {
                 Toggle(isOn: $state.showCameraOverlay) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show Camera Overlays")
-                        Text("Float one or more live cameras above annotations. Toggle globally with \(state.shortcut(for: .toggleCamera).displayString).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "Show Camera Overlays",
+                        subtitle: "Float one or more live cameras above annotations. Toggle globally with \(state.shortcut(for: .toggleCamera).displayString).",
+                        symbol: "video",
+                        color: .blue
+                    )
                 }
 
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Camera Access")
-                        if cameraCaptureManager.hasPermission {
-                            Text("Granted — cameras shut off completely when hidden (0% idle CPU).")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        } else if cameraCaptureManager.isPermissionDenied {
-                            Text("Denied — enable ScreenScribble in System Settings → Privacy & Security → Camera.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        } else {
-                            Text("Prompted only when you enable Camera Overlays.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 10) {
+                        SettingsIconBadge(
+                            symbol: "camera.aperture",
+                            color: cameraCaptureManager.hasPermission ? .green : (cameraCaptureManager.isPermissionDenied ? .orange : .secondary)
+                        )
+                        .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Camera Access")
+                            if cameraCaptureManager.hasPermission {
+                                Text("Granted — cameras shut off completely when hidden (0% idle CPU).")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else if cameraCaptureManager.isPermissionDenied {
+                                Text("Denied — enable ScreenScribble in System Settings → Privacy & Security → Camera.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("Prompted only when you enable Camera Overlays.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     Spacer()
@@ -1132,12 +1417,12 @@ private struct CameraSettingsPane: View {
                 }
 
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("macOS Video Effects")
-                        Text("Portrait, Studio Light, and Background Replacement in macOS Control Center (applies app-wide across active cameras).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    SettingsRowLabel(
+                        title: "macOS Video Effects",
+                        subtitle: "Portrait, Studio Light, and Background Replacement in macOS Control Center (applies app-wide across active cameras).",
+                        symbol: "wand.and.stars",
+                        color: .purple
+                    )
                     Spacer()
                     Button("Open Video Effects…") {
                         cameraCaptureManager.openSystemVideoEffects()
@@ -1157,6 +1442,7 @@ private struct CameraSettingsPane: View {
                         let isEnabled = state.isCameraEnabled(device.id)
                         let isSelectedForEdit = (activeEditingID == device.id)
                         let deviceProfile = state.profile(for: device.id)
+                        let isPhone = device.name.localizedCaseInsensitiveContains("iphone")
 
                         HStack(spacing: 10) {
                             Toggle(isOn: Binding(
@@ -1168,22 +1454,29 @@ private struct CameraSettingsPane: View {
                                     }
                                 }
                             )) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(device.name)
-                                            .fontWeight(isSelectedForEdit ? .semibold : .regular)
-                                        if device.isExternal {
-                                            Text("External")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                HStack(alignment: .top, spacing: 10) {
+                                    SettingsIconBadge(
+                                        symbol: isPhone ? "iphone" : (device.isExternal ? "web.camera" : "video.fill"),
+                                        color: isEnabled ? .teal : .secondary
+                                    )
+                                    .padding(.top, 1)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(device.name)
+                                                .fontWeight(isSelectedForEdit ? .semibold : .regular)
+                                            if device.isExternal {
+                                                Text("External")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.primary.opacity(0.08), in: Capsule())
+                                            }
                                         }
+                                        Text("\(deviceProfile.aspectRatio.title) · \(deviceProfile.shape.title) · \(deviceProfile.edgeStyle.title) · \(deviceProfile.customOrigin == nil ? deviceProfile.position.title : "Custom")")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
                                     }
-                                    Text("\(deviceProfile.aspectRatio.title) · \(deviceProfile.shape.title) · \(deviceProfile.edgeStyle.title) · \(deviceProfile.customOrigin == nil ? deviceProfile.position.title : "Custom")")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
                                 }
                             }
 
@@ -1205,7 +1498,7 @@ private struct CameraSettingsPane: View {
             }
 
             Section("Framing & Shape — \(editingCameraDisplayName)") {
-                Picker("Orientation", selection: Binding(
+                Picker(selection: Binding(
                     get: { activeOrientation },
                     set: { newOrientation in
                         selectedOrientation = newOrientation
@@ -1217,11 +1510,13 @@ private struct CameraSettingsPane: View {
                     ForEach(CameraOrientation.allCases) { orientation in
                         Text(orientation.title).tag(orientation)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Orientation", symbol: "rectangle.portrait.rotate", color: .blue)
                 }
                 .pickerStyle(.segmented)
                 .disabled(activeEditingProfile.shape == .circle)
 
-                Picker("Aspect Ratio", selection: Binding(
+                Picker(selection: Binding(
                     get: { activeEditingProfile.aspectRatio },
                     set: { newValue in
                         if newValue != .ratio1x1 {
@@ -1233,22 +1528,26 @@ private struct CameraSettingsPane: View {
                     ForEach(CameraAspectRatio.cases(for: activeOrientation)) { ratio in
                         Text(ratio.title).tag(ratio)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Aspect Ratio", symbol: "aspectratio", color: .indigo)
                 }
                 .pickerStyle(.segmented)
                 .disabled(activeEditingProfile.shape == .circle)
 
-                Picker("Shape", selection: Binding(
+                Picker(selection: Binding(
                     get: { activeEditingProfile.shape },
                     set: { newValue in updateEditingProfile { $0.shape = newValue } }
                 )) {
                     ForEach(CameraShape.allCases) { shape in
                         Text(shape.title).tag(shape)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Shape", symbol: "circle.square", color: .purple)
                 }
                 .pickerStyle(.segmented)
 
                 HStack {
-                    Text("Overlay Width")
+                    SettingsRowLabel(title: "Overlay Width", symbol: "arrow.left.and.right", color: .teal)
                     Slider(
                         value: Binding(
                             get: { Double(activeEditingProfile.width) },
@@ -1264,7 +1563,7 @@ private struct CameraSettingsPane: View {
                 }
 
                 HStack {
-                    Text("Digital Zoom")
+                    SettingsRowLabel(title: "Digital Zoom", symbol: "plus.magnifyingglass", color: .blue)
                     Slider(
                         value: Binding(
                             get: { activeEditingProfile.zoom },
@@ -1279,31 +1578,41 @@ private struct CameraSettingsPane: View {
                         .frame(width: 52, alignment: .trailing)
                 }
 
-                Toggle("Mirror Horizontally", isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { activeEditingProfile.isMirrored },
                     set: { newValue in updateEditingProfile { $0.isMirrored = newValue } }
-                ))
+                )) {
+                    SettingsRowLabel(
+                        title: "Mirror Horizontally",
+                        symbol: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                        color: .orange
+                    )
+                }
 
                 HStack {
                     Text("All settings below apply only to \(editingCameraDisplayName).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Reset Camera Preset") {
+                    Button {
                         state.resetProfile(for: activeEditingID)
+                    } label: {
+                        Label("Reset Camera Preset", systemImage: "arrow.counterclockwise")
                     }
                     .controlSize(.small)
                 }
             }
 
             Section("Background & Edge Style — \(editingCameraDisplayName)") {
-                Picker("Person Segmentation", selection: Binding(
+                Picker(selection: Binding(
                     get: { activeEditingProfile.backgroundMode },
                     set: { newValue in updateEditingProfile { $0.backgroundMode = newValue } }
                 )) {
                     ForEach(CameraBackgroundMode.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Person Segmentation", symbol: "person.crop.rectangle", color: .purple)
                 }
                 .pickerStyle(.segmented)
 
@@ -1311,13 +1620,15 @@ private struct CameraSettingsPane: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Picker("Edge Style", selection: Binding(
+                Picker(selection: Binding(
                     get: { activeEditingProfile.edgeStyle },
                     set: { newValue in updateEditingProfile { $0.edgeStyle = newValue } }
                 )) {
                     ForEach(CameraEdgeStyle.allCases) { style in
                         Text(style.title).tag(style)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Edge Style", symbol: "square.dashed", color: .teal)
                 }
                 .pickerStyle(.segmented)
 
@@ -1327,7 +1638,7 @@ private struct CameraSettingsPane: View {
 
                 if activeEditingProfile.edgeStyle == .feathered {
                     HStack {
-                        Text("Edge Softness")
+                        SettingsRowLabel(title: "Edge Softness", symbol: "aqi.medium", color: .cyan)
                         Slider(
                             value: Binding(
                                 get: { activeEditingProfile.edgeFeatherAmount },
@@ -1345,7 +1656,7 @@ private struct CameraSettingsPane: View {
 
                 if activeEditingProfile.shape == .roundedRect {
                     HStack {
-                        Text("Corner Radius")
+                        SettingsRowLabel(title: "Corner Radius", symbol: "square.on.square", color: .indigo)
                         Slider(
                             value: Binding(
                                 get: { Double(activeEditingProfile.cornerRadius) },
@@ -1363,7 +1674,7 @@ private struct CameraSettingsPane: View {
 
                 if activeEditingProfile.edgeStyle == .clean && activeEditingProfile.backgroundMode != .transparentCutout {
                     HStack {
-                        Text("Border Width")
+                        SettingsRowLabel(title: "Border Width", symbol: "square.inset.filled", color: .secondary)
                         Slider(
                             value: Binding(
                                 get: { Double(activeEditingProfile.borderWidth) },
@@ -1382,17 +1693,21 @@ private struct CameraSettingsPane: View {
 
             Section("Position & Cursor Hover — \(editingCameraDisplayName)") {
                 HStack {
-                    Picker("Smart Position", selection: Binding(
+                    Picker(selection: Binding(
                         get: { activeEditingProfile.position },
                         set: { state.snapCamera(activeEditingID, to: $0) }
                     )) {
                         ForEach(CameraSmartPosition.allCases) { pos in
                             Text(pos.title).tag(pos)
                         }
+                    } label: {
+                        SettingsRowLabel(title: "Smart Position", symbol: "pip", color: .blue)
                     }
 
-                    Button("Cycle Corner") {
+                    Button {
                         state.cycleCameraPosition(for: activeEditingID)
+                    } label: {
+                        Label("Cycle Corner", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .buttonStyle(.bordered)
                 }
@@ -1401,13 +1716,15 @@ private struct CameraSettingsPane: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Picker("Cursor Hover", selection: Binding(
+                Picker(selection: Binding(
                     get: { activeEditingProfile.hoverBehavior },
                     set: { newValue in updateEditingProfile { $0.hoverBehavior = newValue } }
                 )) {
                     ForEach(CameraHoverBehavior.allCases) { behavior in
                         Text(behavior.title).tag(behavior)
                     }
+                } label: {
+                    SettingsRowLabel(title: "Cursor Hover", symbol: "cursorarrow.motionlines", color: .orange)
                 }
                 .pickerStyle(.segmented)
 
@@ -1417,7 +1734,7 @@ private struct CameraSettingsPane: View {
 
                 if activeEditingProfile.hoverBehavior != .off {
                     HStack {
-                        Text("Hover Opacity")
+                        SettingsRowLabel(title: "Hover Opacity", symbol: "circle.lefthalf.filled", color: .secondary)
                         Slider(
                             value: Binding(
                                 get: { activeEditingProfile.hoverOpacity },
@@ -1490,21 +1807,23 @@ private struct ShortcutsSettingsPane: View {
             }
 
             Section("Built-In Controls") {
-                readOnlyRow(action: "Select Pen Color (1–5) / Sharpie Color (1–4)", keys: "1 – 5")
-                readOnlyRow(action: "Increase / Decrease Pen Width", keys: "+ / -")
-                readOnlyRow(action: "Clear Canvas (Alternate)", keys: "⌫ / ⌦")
-                readOnlyRow(action: "Resize Focus Circle", keys: "Scroll or [ / ]")
-                readOnlyRow(action: "Previous / Next Whiteboard Scene", keys: ", / .")
-                readOnlyRow(action: "Undo / Redo", keys: "⌘Z / ⌘⇧Z")
-                readOnlyRow(action: "Hide Overlay", keys: "Esc")
+                readOnlyRow(action: "Select Pen Color (1–5) / Sharpie Color (1–4)", keys: "1 – 5", symbol: "paintpalette", color: .pink)
+                readOnlyRow(action: "Increase / Decrease Pen Width", keys: "+ / -", symbol: "plus.forwardslash.minus", color: .blue)
+                readOnlyRow(action: "Clear Canvas (Alternate)", keys: "⌫ / ⌦", symbol: "delete.left", color: .red)
+                readOnlyRow(action: "Resize Focus Circle", keys: "Scroll or [ / ]", symbol: "scope", color: .indigo)
+                readOnlyRow(action: "Previous / Next Whiteboard Scene", keys: ", / .", symbol: "rectangle.stack", color: .teal)
+                readOnlyRow(action: "Undo / Redo", keys: "⌘Z / ⌘⇧Z", symbol: "arrow.uturn.backward", color: .orange)
+                readOnlyRow(action: "Hide Overlay", keys: "Esc", symbol: "escape", color: .secondary)
             }
 
             if state.hasCustomShortcuts {
                 Section {
                     HStack {
                         Spacer()
-                        Button("Reset All Shortcuts to Defaults") {
+                        Button {
                             state.resetAllShortcuts()
+                        } label: {
+                            Label("Reset All Shortcuts to Defaults", systemImage: "arrow.counterclockwise")
                         }
                         Spacer()
                     }
@@ -1514,17 +1833,43 @@ private struct ShortcutsSettingsPane: View {
         .formStyle(.grouped)
     }
 
+    private func iconInfo(for action: ShortcutAction) -> (symbol: String, color: Color) {
+        switch action {
+        case .toggleOverlay: return ("pencil.and.outline", .blue)
+        case .toggleKeystrokes: return ("command.square", .indigo)
+        case .toggleCamera: return ("video", .teal)
+        case .cycleCameraPosition: return ("pip.swap", .purple)
+        case .openSettings: return ("gearshape", .secondary)
+        case .quit: return ("power", .red)
+        case .pen: return ("pencil.tip", .blue)
+        case .sharpie: return ("highlighter", .orange)
+        case .fill: return ("drop.fill", .cyan)
+        case .eraser: return ("eraser", .pink)
+        case .select: return ("lasso", .purple)
+        case .focus: return ("scope", .indigo)
+        case .toggleBoard: return ("rectangle.on.rectangle", .teal)
+        case .cycleBoardPattern: return ("grid", .green)
+        case .captureScene: return ("camera.viewfinder", .orange)
+        case .toggleToolbar: return ("dock.rectangle", .blue)
+        case .clearCanvas: return ("trash", .red)
+        }
+    }
+
     private func shortcutEditorRow(for action: ShortcutAction) -> some View {
         let current = state.shortcut(for: action)
         let isDuplicate = duplicateShortcuts.contains(current)
+        let icon = iconInfo(for: action)
 
         return HStack {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(action.title)
-                if isDuplicate {
-                    Text("Conflicts with another shortcut")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+            HStack(spacing: 10) {
+                SettingsIconBadge(symbol: icon.symbol, color: icon.color)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(action.title)
+                    if isDuplicate {
+                        Text("Conflicts with another shortcut")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
             Spacer()
@@ -1539,9 +1884,9 @@ private struct ShortcutsSettingsPane: View {
         }
     }
 
-    private func readOnlyRow(action: String, keys: String) -> some View {
+    private func readOnlyRow(action: String, keys: String, symbol: String, color: Color) -> some View {
         HStack {
-            Text(action)
+            SettingsRowLabel(title: action, symbol: symbol, color: color)
             Spacer()
             Text(keys)
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -1589,14 +1934,27 @@ private struct AboutSettingsPane: View {
             }
 
             Section("Updates") {
-                Toggle("Check for Updates Automatically", isOn: $updateManager.checkAutomatically)
+                Toggle(isOn: $updateManager.checkAutomatically) {
+                    SettingsRowLabel(
+                        title: "Check for Updates Automatically",
+                        symbol: "arrow.triangle.2.circlepath",
+                        color: .blue
+                    )
+                }
 
                 HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Software Updates")
-                        updateStatusLabel
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 10) {
+                        SettingsIconBadge(
+                            symbol: "arrow.down.circle",
+                            color: updateManager.availableRelease != nil ? .green : .blue
+                        )
+                        .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Software Updates")
+                            updateStatusLabel
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
 
@@ -1631,13 +1989,13 @@ private struct AboutSettingsPane: View {
 
             Section("Links & License") {
                 HStack {
-                    Text("Source Code")
+                    SettingsRowLabel(title: "Source Code", symbol: "chevron.left.forwardslash.chevron.right", color: .purple)
                     Spacer()
                     Link("github.com/pyjamacafe/ScreenScribble", destination: repositoryURL)
                 }
 
                 HStack {
-                    Text("Releases & Changelog")
+                    SettingsRowLabel(title: "Releases & Changelog", symbol: "tag", color: .orange)
                     Spacer()
                     Button("Open GitHub Releases…") {
                         updateManager.openReleasesPage()
@@ -1646,14 +2004,14 @@ private struct AboutSettingsPane: View {
                 }
 
                 HStack {
-                    Text("License")
+                    SettingsRowLabel(title: "License", symbol: "doc.plaintext", color: .secondary)
                     Spacer()
                     Text("MIT License")
                         .foregroundStyle(.secondary)
                 }
 
                 HStack {
-                    Text("Author")
+                    SettingsRowLabel(title: "Author", symbol: "person.crop.circle", color: .teal)
                     Spacer()
                     Text("© Piyush Itankar")
                         .foregroundStyle(.secondary)

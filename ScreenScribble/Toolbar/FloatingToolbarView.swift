@@ -6,6 +6,7 @@ struct FloatingToolbarView: View {
     private enum ActiveDrawer: Equatable {
         case none
         case pen
+        case fill
         case sharpie
         case board
     }
@@ -28,9 +29,13 @@ struct FloatingToolbarView: View {
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 8) {
                 switch activeDrawer {
-                case .pen where state.activeTool == .pen || state.activeTool == .fill:
+                case .pen where state.activeTool == .pen:
                     penOptionsDrawer
                         .glassEffectID("pen-drawer", in: glassNamespace)
+                        .transition(drawerTransition)
+                case .fill where state.activeTool == .fill:
+                    fillOptionsDrawer
+                        .glassEffectID("fill-drawer", in: glassNamespace)
                         .transition(drawerTransition)
                 case .sharpie where state.activeTool == .sharpie:
                     sharpieOptionsDrawer
@@ -140,10 +145,10 @@ struct FloatingToolbarView: View {
                 state.selectTool(.eraser)
             case .fill:
                 if state.activeTool == .fill {
-                    activeDrawer = (activeDrawer == .pen) ? .none : .pen
+                    activeDrawer = (activeDrawer == .fill) ? .none : .fill
                 } else {
                     state.selectTool(.fill)
-                    activeDrawer = .none
+                    activeDrawer = (state.boardMode != .transparent) ? .fill : .none
                 }
             case .select:
                 activeDrawer = .none
@@ -249,117 +254,222 @@ struct FloatingToolbarView: View {
 
     private var penOptionsDrawer: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                if state.boardMode == .transparent {
-                    ForEach(PenColor.allCases) { color in
-                        let hoverKey = "pen-color-\(color.id)"
-                        let isHovered = hoveredID == hoverKey
-                        Button {
-                            state.penColor = color
-                        } label: {
-                            Circle()
-                                .fill(color.swiftUIColor)
-                                .frame(width: 18, height: 18)
-                                .overlay {
-                                    Circle()
-                                        .strokeBorder(
-                                            state.penColor == color ? Color.primary : Color.primary.opacity(0.22),
-                                            lineWidth: state.penColor == color ? 2.2 : 0.75
-                                        )
-                                }
-                                .frame(width: 24, height: 24)
-                                .background {
-                                    if isHovered {
-                                        Circle().fill(Color.primary.opacity(0.10))
-                                    }
-                                }
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                        .onHover { updateHover(hoverKey, isHovering: $0) }
-                        .help(color.title)
-                    }
-                } else {
-                    ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
-                        let hoverKey = "board-pen-color-\(color.id.uuidString)"
-                        let isHovered = hoveredID == hoverKey
-                        let isSelected = (state.selectedBoardPaletteIndex == index)
-                        Button {
-                            state.selectedBoardPaletteIndex = index
-                        } label: {
-                            Circle()
-                                .fill(color.swiftUIColor)
-                                .frame(width: 18, height: 18)
-                                .overlay {
-                                    Circle()
-                                        .strokeBorder(
-                                            isSelected ? Color.primary : Color.primary.opacity(0.22),
-                                            lineWidth: isSelected ? 2.2 : 0.75
-                                        )
-                                }
-                                .frame(width: 24, height: 24)
-                                .background {
-                                    if isHovered {
-                                        Circle().fill(Color.primary.opacity(0.10))
-                                    }
-                                }
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                        .onHover { updateHover(hoverKey, isHovering: $0) }
-                        .help(color.name)
-                    }
-                }
-            }
+            colorSwatchesRow
 
             Divider().frame(height: 18)
 
-            if state.activeTool == .fill {
-                HStack(spacing: 6) {
-                    Image(systemName: "circle.lefthalf.filled")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Slider(value: $state.fillOpacity, in: 0.15...1.0, step: 0.05)
-                        .frame(width: 82)
-                        .controlSize(.small)
-                    Text("\(Int((state.fillOpacity * 100).rounded()))%")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-                .help("Fill Opacity: \(Int((state.fillOpacity * 100).rounded()))%")
-            } else {
-                HStack(spacing: 4) {
-                    ForEach(PenWidth.allCases) { width in
-                        let hoverKey = "pen-width-\(width.id)"
-                        let isHovered = hoveredID == hoverKey
-                        Button {
-                            state.penWidth = width
-                        } label: {
-                            Circle()
-                                .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
-                                .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
-                                .frame(width: 24, height: 24)
-                                .background {
-                                    if state.penWidth == width {
-                                        Circle().fill(Color.primary.opacity(0.16))
-                                    } else if isHovered {
-                                        Circle().fill(Color.primary.opacity(0.10))
-                                    }
+            HStack(spacing: 4) {
+                ForEach(PenWidth.allCases) { width in
+                    let hoverKey = "pen-width-\(width.id)"
+                    let isHovered = hoveredID == hoverKey
+                    Button {
+                        state.penWidth = width
+                    } label: {
+                        Circle()
+                            .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
+                            .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
+                            .frame(width: 24, height: 24)
+                            .background {
+                                if state.penWidth == width {
+                                    Circle().fill(Color.primary.opacity(0.16))
+                                } else if isHovered {
+                                    Circle().fill(Color.primary.opacity(0.10))
                                 }
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                        .onHover { updateHover(hoverKey, isHovering: $0) }
-                        .help("\(width.title) Pen (\(width.displayPoints))")
+                            }
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                    .onHover { updateHover(hoverKey, isHovering: $0) }
+                    .help("\(width.title) Pen (\(width.displayPoints))")
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .glassEffect(.regular.interactive(), in: Capsule())
+    }
+
+    /// Tissue-Box–matched Fill sub-toolbar: color presets, checkerboard opacity cycler (25/50/75/100%),
+    /// gap-closing cycler (Strict / Auto / Wide), and Replace vs Blend overlap toggle.
+    private var fillOptionsDrawer: some View {
+        HStack(spacing: 10) {
+            if state.boardMode != .transparent {
+                boardSquarePresetRow
+            } else {
+                colorSwatchesRow
+            }
+
+            Divider().frame(height: 22)
+
+            HStack(spacing: 6) {
+                // Single checkerboard opacity swatch cycling 25% -> 50% -> 75% -> 100% -> 25%
+                let opacityKey = "fill-opacity-cycle"
+                Button {
+                    state.cycleFillOpacity()
+                } label: {
+                    ZStack {
+                        FillCheckerboardSwatch()
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(state.activePenSwiftUIColor.opacity(state.fillOpacity))
+                    }
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                hoveredID == opacityKey ? Color.primary.opacity(0.55) : Color.primary.opacity(0.25),
+                                lineWidth: 1
+                            )
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                .onHover { updateHover(opacityKey, isHovering: $0) }
+                .help("Opacity: \(Int((state.fillOpacity * 100).rounded()))% (click to cycle 25% / 50% / 75% / 100%)")
+
+                // Single icon-only cycle button for Gap Closing: Strict (0) -> Auto (2.5) -> Wide (5)
+                let gapKey = "fill-gap-cycle"
+                Button {
+                    state.cycleFillGapTolerance()
+                } label: {
+                    Image(systemName: state.fillGapSymbolName)
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(.primary)
+                        .background(
+                            hoveredID == gapKey ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                .onHover { updateHover(gapKey, isHovering: $0) }
+                .help("Gap Closing: \(state.fillGapLabel) (click to cycle Strict / Auto / Wide)")
+
+                // Icon-only toggle between Replace (default, no blending) and Blend
+                let overlapKey = "fill-overlap-toggle"
+                let isBlend = (state.fillOverlapMode == .blend)
+                Button {
+                    state.fillOverlapMode = isBlend ? .replace : .blend
+                } label: {
+                    Image(systemName: isBlend ? "square.on.square" : "square.filled.on.square")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(isBlend ? .white : .primary)
+                        .background(
+                            isBlend
+                                ? Color.accentColor
+                                : (hoveredID == overlapKey ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08)),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                .onHover { updateHover(overlapKey, isHovering: $0) }
+                .help(
+                    isBlend
+                        ? "Blend Mode: refilling layers colors together (click to switch to Replace)"
+                        : "Replace Mode: refilling replaces the existing color (click to switch to Blend)"
+                )
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect(.regular.interactive(), in: Capsule())
+    }
+
+    private var boardSquarePresetRow: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
+                let hoverKey = "board-fill-color-\(color.id.uuidString)"
+                let isHovered = hoveredID == hoverKey
+                let isSelected = (state.selectedBoardPaletteIndex == index)
+                Button {
+                    state.selectedBoardPaletteIndex = index
+                } label: {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(color.swiftUIColor)
+                        .frame(width: 20, height: 20)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? Color.primary : Color.primary.opacity(isHovered ? 0.45 : 0.22),
+                                    lineWidth: isSelected ? 1.8 : 0.75
+                                )
+                        }
+                        .shadow(color: .black.opacity(0.1), radius: 0.5)
+                        .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                .onHover { updateHover(hoverKey, isHovering: $0) }
+                .help(color.name)
+            }
+        }
+    }
+
+    private var colorSwatchesRow: some View {
+        HStack(spacing: 6) {
+            if state.boardMode == .transparent {
+                ForEach(PenColor.allCases) { color in
+                    let hoverKey = "pen-color-\(color.id)"
+                    let isHovered = hoveredID == hoverKey
+                    Button {
+                        state.penColor = color
+                    } label: {
+                        Circle()
+                            .fill(color.swiftUIColor)
+                            .frame(width: 18, height: 18)
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(
+                                        state.penColor == color ? Color.primary : Color.primary.opacity(0.22),
+                                        lineWidth: state.penColor == color ? 2.2 : 0.75
+                                    )
+                            }
+                            .frame(width: 24, height: 24)
+                            .background {
+                                if isHovered {
+                                    Circle().fill(Color.primary.opacity(0.10))
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                    .onHover { updateHover(hoverKey, isHovering: $0) }
+                    .help(color.title)
+                }
+            } else {
+                ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
+                    let hoverKey = "board-pen-color-\(color.id.uuidString)"
+                    let isHovered = hoveredID == hoverKey
+                    let isSelected = (state.selectedBoardPaletteIndex == index)
+                    Button {
+                        state.selectedBoardPaletteIndex = index
+                    } label: {
+                        Circle()
+                            .fill(color.swiftUIColor)
+                            .frame(width: 18, height: 18)
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(
+                                        isSelected ? Color.primary : Color.primary.opacity(0.22),
+                                        lineWidth: isSelected ? 2.2 : 0.75
+                                    )
+                            }
+                            .frame(width: 24, height: 24)
+                            .background {
+                                if isHovered {
+                                    Circle().fill(Color.primary.opacity(0.10))
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
+                    .onHover { updateHover(hoverKey, isHovering: $0) }
+                    .help(color.name)
+                }
+            }
+        }
     }
 
     private var sharpieOptionsDrawer: some View {
@@ -632,6 +742,23 @@ struct FloatingToolbarView: View {
             return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
         case .focus:
             return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
+        }
+    }
+}
+
+private struct FillCheckerboardSwatch: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let tile: CGFloat = 5
+            let cols = Int(ceil(size.width / tile))
+            let rows = Int(ceil(size.height / tile))
+            for r in 0..<rows {
+                for c in 0..<cols {
+                    let isLight = (r + c).isMultiple(of: 2)
+                    let rect = CGRect(x: CGFloat(c) * tile, y: CGFloat(r) * tile, width: tile, height: tile)
+                    ctx.fill(Path(rect), with: .color(isLight ? Color.white.opacity(0.85) : Color.gray.opacity(0.35)))
+                }
+            }
         }
     }
 }

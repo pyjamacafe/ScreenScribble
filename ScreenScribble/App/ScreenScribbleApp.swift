@@ -605,6 +605,10 @@ struct ScreenScribbleApp: App {
             }
         }
 
+        Button("Report an Issue…") {
+            DiagnosticLogger.openNewGitHubIssue()
+        }
+
         Divider()
 
         Button(controller.updateManager.menuItemTitle) {
