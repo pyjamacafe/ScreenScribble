@@ -1842,6 +1842,18 @@ private struct CameraSettingsPane: View {
                     .buttonStyle(.bordered)
                 }
 
+                Toggle(isOn: Binding(
+                    get: { activeEditingProfile.startTucked },
+                    set: { newValue in updateEditingProfile { $0.startTucked = newValue } }
+                )) {
+                    SettingsRowLabel(
+                        title: "Start Tucked to Edge",
+                        subtitle: "Begin tucked at the nearest left/right screen edge with a clickable PiP handle when this camera turns on.",
+                        symbol: "pip.enter",
+                        color: .indigo
+                    )
+                }
+
                 Text("Hold **⌥ Option** to drag or right-click any camera overlay (cameras stay click-through otherwise so you can draw and click behind them). Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
                     .font(.caption)
                     .foregroundStyle(.secondary)

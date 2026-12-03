@@ -322,6 +322,63 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
             nil
         )
     }
+
+    /// Preferred horizontal screen edge when tucking from this preset position.
+    var preferredTuckEdge: CameraTuckEdge {
+        switch self {
+        case .topLeft, .centerLeft, .bottomLeft:
+            return .left
+        case .topRight, .centerRight, .bottomRight, .bottomCenter:
+            return .right
+        }
+    }
+
+    /// Live magnetic latching while dragging a camera overlay.
+    /// - Latches onto any preset anchor within `latchThreshold` points.
+    /// - Uses `releaseThreshold` hysteresis once latched so dragging out feels intentional without jitter.
+    /// - Automatically releases latch when pushing past the left/right screen edge so PiP tucking stays effortless.
+    static func latchedDragOrigin(
+        rawOrigin: NSPoint,
+        size: CGSize,
+        in visibleFrame: NSRect,
+        currentLatchedPosition: CameraSmartPosition? = nil,
+        latchThreshold: CGFloat = 32,
+        releaseThreshold: CGFloat = 46,
+        margin: CGFloat = 24
+    ) -> (origin: NSPoint, latchedPosition: CameraSmartPosition?) {
+        // Never trap the camera against a preset when the user is pushing it past an outer edge to tuck
+        if rawOrigin.x < visibleFrame.minX || rawOrigin.x + size.width > visibleFrame.maxX {
+            return (NSPoint(x: round(rawOrigin.x), y: round(rawOrigin.y)), nil)
+        }
+
+        if let current = currentLatchedPosition {
+            let candidate = current.frame(for: size, in: visibleFrame, margin: margin)
+            let distance = hypot(rawOrigin.x - candidate.origin.x, rawOrigin.y - candidate.origin.y)
+            if distance <= releaseThreshold {
+                return (candidate.origin, current)
+            }
+        }
+
+        var bestPosition: CameraSmartPosition?
+        var bestOrigin: NSPoint?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for preset in Self.allCases {
+            let candidate = preset.frame(for: size, in: visibleFrame, margin: margin)
+            let distance = hypot(rawOrigin.x - candidate.origin.x, rawOrigin.y - candidate.origin.y)
+            if distance <= latchThreshold && distance < bestDistance {
+                bestDistance = distance
+                bestPosition = preset
+                bestOrigin = candidate.origin
+            }
+        }
+
+        if let bestPosition, let bestOrigin {
+            return (bestOrigin, bestPosition)
+        }
+
+        return (NSPoint(x: round(rawOrigin.x), y: round(rawOrigin.y)), nil)
+    }
 }
 
 /// Left/right screen edge where a floating camera overlay can be tucked (macOS PiP-style),
@@ -419,6 +476,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     var customOrigin: CGPoint?
     var hoverBehavior: CameraHoverBehavior
     var hoverOpacity: Double
+    var startTucked: Bool
 
     static let `default` = CameraDeviceProfile(
         aspectRatio: .ratio4x3,
@@ -434,7 +492,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         position: .bottomRight,
         customOrigin: nil,
         hoverBehavior: .fade,
-        hoverOpacity: 0.18
+        hoverOpacity: 0.18,
+        startTucked: false
     )
 
     init(
@@ -451,7 +510,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         position: CameraSmartPosition = .bottomRight,
         customOrigin: CGPoint? = nil,
         hoverBehavior: CameraHoverBehavior = .fade,
-        hoverOpacity: Double = 0.18
+        hoverOpacity: Double = 0.18,
+        startTucked: Bool = false
     ) {
         self.aspectRatio = aspectRatio
         self.shape = shape
@@ -467,11 +527,12 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.customOrigin = customOrigin
         self.hoverBehavior = hoverBehavior
         self.hoverOpacity = hoverOpacity
+        self.startTucked = startTucked
     }
 
     private enum CodingKeys: String, CodingKey {
         case aspectRatio, shape, edgeStyle, backgroundMode, width, cornerRadius, edgeFeatherAmount
-        case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity
+        case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity, startTucked
     }
 
     init(from decoder: Decoder) throws {
@@ -490,6 +551,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.customOrigin = try c.decodeIfPresent(CGPoint.self, forKey: .customOrigin)
         self.hoverBehavior = try c.decodeIfPresent(CameraHoverBehavior.self, forKey: .hoverBehavior) ?? .fade
         self.hoverOpacity = try c.decodeIfPresent(Double.self, forKey: .hoverOpacity) ?? 0.18
+        self.startTucked = try c.decodeIfPresent(Bool.self, forKey: .startTucked) ?? false
     }
 
     func clamped() -> CameraDeviceProfile {
@@ -507,8 +569,17 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
             position: position,
             customOrigin: customOrigin,
             hoverBehavior: hoverBehavior,
-            hoverOpacity: min(max(hoverOpacity, Self.hoverOpacityRange.lowerBound), Self.hoverOpacityRange.upperBound)
+            hoverOpacity: min(max(hoverOpacity, Self.hoverOpacityRange.lowerBound), Self.hoverOpacityRange.upperBound),
+            startTucked: startTucked
         )
+    }
+
+    func preferredTuckEdge(in visibleFrame: NSRect) -> CameraTuckEdge {
+        if let customOrigin {
+            let midX = customOrigin.x + overlaySize.width * 0.5
+            return midX < visibleFrame.midX ? .left : .right
+        }
+        return position.preferredTuckEdge
     }
 
     var overlaySize: CGSize {

@@ -612,6 +612,7 @@ final class OverlayWindowManager {
         }
 
         // Create or update one floating panel per active camera
+        var newlyCreatedTuckIDs: Set<String> = []
         for cameraID in activeIDs {
             let profile = state.profile(for: cameraID)
             let liveSession = cameraCaptureManager.session(for: cameraID)
@@ -641,6 +642,9 @@ final class OverlayWindowManager {
                 cameraOverlayPanels[cameraID] = created
                 created.orderFrontRegardless()
                 panel = created
+                if profile.startTucked {
+                    newlyCreatedTuckIDs.insert(cameraID)
+                }
             }
 
             panel.updateWindowLevel(
@@ -657,6 +661,15 @@ final class OverlayWindowManager {
         }
 
         updateCameraPanelPlacement(for: nil, animated: false)
+        for cameraID in newlyCreatedTuckIDs {
+            guard let panel = cameraOverlayPanels[cameraID] else { continue }
+            let profile = state.profile(for: cameraID)
+            let screen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
+            if let screen {
+                let edge = profile.preferredTuckEdge(in: screen.visibleFrame)
+                panel.tuck(to: edge, in: screen.visibleFrame, animated: false)
+            }
+        }
         syncCameraHoverMonitors()
         evaluateCameraHoverState()
     }

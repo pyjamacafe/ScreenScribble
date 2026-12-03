@@ -275,6 +275,7 @@ final class CameraOverlayContentView: NSView {
     private var dragStartMouseScreen: NSPoint?
     private var dragStartWindowOrigin: NSPoint?
     private var dragStartedWhileTucked: Bool = false
+    private var activeLatchedPosition: CameraSmartPosition? = nil
 
     // Cached mask signature to avoid redundant CGImage regeneration
     private var lastMaskSignature: String = ""
@@ -611,6 +612,7 @@ final class CameraOverlayContentView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
+        activeLatchedPosition = nil
         if tuckedEdge != nil {
             dragStartedWhileTucked = true
             dragStartMouseScreen = NSEvent.mouseLocation
@@ -639,7 +641,25 @@ final class CameraOverlayContentView: NSView {
             }
         }
 
-        window.setFrameOrigin(NSPoint(x: round(startOrigin.x + dx), y: round(startOrigin.y + dy)))
+        let rawOrigin = NSPoint(x: round(startOrigin.x + dx), y: round(startOrigin.y + dy))
+        let proposedRect = NSRect(origin: rawOrigin, size: window.frame.size)
+        let center = NSPoint(x: proposedRect.midX, y: proposedRect.midY)
+        if let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) }) ?? window.screen {
+            let latched = CameraSmartPosition.latchedDragOrigin(
+                rawOrigin: rawOrigin,
+                size: window.frame.size,
+                in: targetScreen.visibleFrame,
+                currentLatchedPosition: activeLatchedPosition
+            )
+            if latched.latchedPosition != activeLatchedPosition, latched.latchedPosition != nil {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+            activeLatchedPosition = latched.latchedPosition
+            window.setFrameOrigin(latched.origin)
+        } else {
+            activeLatchedPosition = nil
+            window.setFrameOrigin(rawOrigin)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -648,6 +668,7 @@ final class CameraOverlayContentView: NSView {
         dragStartMouseScreen = nil
         dragStartWindowOrigin = nil
         dragStartedWhileTucked = false
+        activeLatchedPosition = nil
 
         let currentMouse = NSEvent.mouseLocation
         let dragDistance = hypot(currentMouse.x - startMouse.x, currentMouse.y - startMouse.y)

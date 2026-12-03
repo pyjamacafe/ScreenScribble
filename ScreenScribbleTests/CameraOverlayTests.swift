@@ -314,4 +314,71 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertEqual(rightUntucked.maxX, primary.maxX - 24)
         XCTAssertEqual(rightUntucked.minY, 320)
     }
+
+    @MainActor
+    func testCameraStartTuckedSettingAndLiveMagneticLatching() {
+        let suiteName = "com.screenscribble.tests.cameralatch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        var profile = state.profile(for: "cam-a")
+        XCTAssertFalse(profile.startTucked)
+        profile.startTucked = true
+        profile.position = .topLeft
+        state.setProfile(profile, for: "cam-a")
+
+        let reloaded = SessionState(defaults: defaults)
+        let reloadedProfile = reloaded.profile(for: "cam-a")
+        XCTAssertTrue(reloadedProfile.startTucked)
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        XCTAssertEqual(reloadedProfile.preferredTuckEdge(in: screen), .left)
+
+        // Live magnetic latching during drag
+        let size = CGSize(width: 280, height: 210)
+        let topLeftAnchor = CameraSmartPosition.topLeft.frame(for: size, in: screen).origin
+
+        // Within latchThreshold (32 pt) -> latches directly to topLeftAnchor
+        let nearTopLeft = NSPoint(x: topLeftAnchor.x + 20, y: topLeftAnchor.y - 12)
+        let latched = CameraSmartPosition.latchedDragOrigin(
+            rawOrigin: nearTopLeft,
+            size: size,
+            in: screen
+        )
+        XCTAssertEqual(latched.latchedPosition, .topLeft)
+        XCTAssertEqual(latched.origin, topLeftAnchor)
+
+        // Hysteresis: stays latched at 38 pt (< releaseThreshold 46 pt) when already latched
+        let hysteresisPoint = NSPoint(x: topLeftAnchor.x + 38, y: topLeftAnchor.y)
+        let stillLatched = CameraSmartPosition.latchedDragOrigin(
+            rawOrigin: hysteresisPoint,
+            size: size,
+            in: screen,
+            currentLatchedPosition: .topLeft
+        )
+        XCTAssertEqual(stillLatched.latchedPosition, .topLeft)
+        XCTAssertEqual(stillLatched.origin, topLeftAnchor)
+
+        // Beyond releaseThreshold -> unlatches smoothly to raw origin
+        let pulledAway = NSPoint(x: topLeftAnchor.x + 60, y: topLeftAnchor.y)
+        let unlatched = CameraSmartPosition.latchedDragOrigin(
+            rawOrigin: pulledAway,
+            size: size,
+            in: screen,
+            currentLatchedPosition: .topLeft
+        )
+        XCTAssertNil(unlatched.latchedPosition)
+        XCTAssertEqual(unlatched.origin, pulledAway)
+
+        // Pushing past the outer left edge immediately releases latch so PiP tucking is never blocked
+        let pushingOffLeft = NSPoint(x: -10, y: topLeftAnchor.y)
+        let offEdge = CameraSmartPosition.latchedDragOrigin(
+            rawOrigin: pushingOffLeft,
+            size: size,
+            in: screen,
+            currentLatchedPosition: .topLeft
+        )
+        XCTAssertNil(offEdge.latchedPosition)
+        XCTAssertEqual(offEdge.origin, pushingOffLeft)
+    }
 }
