@@ -74,7 +74,8 @@ final class KeystrokeMonitor {
             .toggleOverlay,
             .toggleKeystrokes,
             .toggleCamera,
-            .cycleCameraPosition
+            .cycleCameraPosition,
+            .toggleRecording
         ]
         for action in globalActions {
             let configured = shortcuts[action] ?? action.defaultShortcut

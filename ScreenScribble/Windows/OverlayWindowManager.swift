@@ -11,6 +11,7 @@ final class OverlayWindowManager {
         static let toggleKeystrokes: UInt32 = 2
         static let toggleCamera: UInt32 = 3
         static let cycleCameraPosition: UInt32 = 4
+        static let toggleRecording: UInt32 = 5
     }
 
     let state: SessionState
@@ -149,6 +150,13 @@ final class OverlayWindowManager {
                 self?.state.cycleAllCameraPositions()
             }
         }
+        state.onRecordingHotkeyChanged = { [weak self] shortcut in
+            guard let self, self.state.isAppEnabled else { return }
+            self.hotkeyManager.register(id: HotkeyID.toggleRecording, shortcut: shortcut) { [weak self] in
+                DiagnosticLogger.shared.log("hotkey", "toggleRecording", details: "shortcut=\(shortcut.displayString)")
+                self?.state.toggleRecording()
+            }
+        }
         keystrokeStore.onEntriesChanged = { [weak self] in
             self?.syncKeystrokeHUDPanel()
         }
@@ -178,6 +186,11 @@ final class OverlayWindowManager {
         hotkeyManager.register(id: HotkeyID.cycleCameraPosition, shortcut: camCycleShortcut) { [weak self] in
             DiagnosticLogger.shared.log("hotkey", "cycleCameraPosition", details: "shortcut=\(camCycleShortcut.displayString)")
             self?.state.cycleAllCameraPositions()
+        }
+        let recShortcut = state.shortcut(for: .toggleRecording)
+        hotkeyManager.register(id: HotkeyID.toggleRecording, shortcut: recShortcut) { [weak self] in
+            DiagnosticLogger.shared.log("hotkey", "toggleRecording", details: "shortcut=\(recShortcut.displayString)")
+            self?.state.toggleRecording()
         }
     }
 
@@ -479,6 +492,28 @@ final class OverlayWindowManager {
     private func ensureToolbarPanel() {
         guard toolbarPanel == nil else { return }
         toolbarPanel = ToolbarPanel(state: state)
+    }
+
+    /// Returns ScreenScribble chrome window IDs to exclude from `SCContentFilter` recordings
+    /// (floating toolbar when `recordingHideToolbar` is on, plus titled utility windows like Settings/Updater),
+    /// while keeping annotations (`CanvasPanel`), boards (`BoardBackdropPanel`), `KeystrokeHUDPanel`, and `CameraOverlayPanel` visible.
+    func recordingExcludedWindowNumbers() -> Set<CGWindowID> {
+        var excluded = Set<CGWindowID>()
+        if state.recordingHideToolbar {
+            ensureToolbarPanel()
+            if let num = toolbarPanel?.windowNumber, num > 0 {
+                excluded.insert(CGWindowID(num))
+            }
+        }
+        for window in NSApplication.shared.windows {
+            if window is CanvasPanel || window is BoardBackdropPanel || window is KeystrokeHUDPanel || window is CameraOverlayPanel || window is ToolbarPanel {
+                continue
+            }
+            if window.styleMask.contains(.titled), window.windowNumber > 0 {
+                excluded.insert(CGWindowID(window.windowNumber))
+            }
+        }
+        return excluded
     }
 
     // MARK: - Keystrokes HUD Lifecycle (Independent of Drawing Overlay)
@@ -1258,6 +1293,10 @@ final class OverlayWindowManager {
         }
         if state.shortcut(for: .cycleCameraPosition).matches(event: event) {
             state.cycleAllCameraPositions()
+            return true
+        }
+        if state.shortcut(for: .toggleRecording).matches(event: event) {
+            state.toggleRecording()
             return true
         }
 

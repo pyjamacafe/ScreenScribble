@@ -312,9 +312,10 @@ final class VirtualDisplayManager {
         descriptor.vendorID = 0x1E6D
         descriptor.productID = 0x5353 // "SS"
         descriptor.serialNum = 0x0001
-        // Standard sRGB / Rec.709 primaries (D65 white point)
-        descriptor.redPrimary = CGPoint(x: 0.6400, y: 0.3300)
-        descriptor.greenPrimary = CGPoint(x: 0.3000, y: 0.6000)
+        // Display P3 wide-gamut primaries (D65 white point) so mirroring MacBook / Retina displays
+        // preserves vivid wide-gamut colors instead of clamping to sRGB.
+        descriptor.redPrimary = CGPoint(x: 0.6800, y: 0.3200)
+        descriptor.greenPrimary = CGPoint(x: 0.2650, y: 0.6900)
         descriptor.bluePrimary = CGPoint(x: 0.1500, y: 0.0600)
         descriptor.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
         descriptor.terminationHandler = { [weak self] _, _ in

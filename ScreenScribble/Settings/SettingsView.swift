@@ -11,6 +11,7 @@ struct SettingsView: View {
         case tools
         case keystrokes
         case camera
+        case recording
         case shortcuts
         case about
 
@@ -22,6 +23,7 @@ struct SettingsView: View {
             case .tools: return "Tools & Board"
             case .keystrokes: return "Keystrokes"
             case .camera: return "Camera"
+            case .recording: return "Recording"
             case .shortcuts: return "Shortcuts"
             case .about: return "About"
             }
@@ -33,6 +35,7 @@ struct SettingsView: View {
             case .tools: return "paintbrush.pointed"
             case .keystrokes: return "command.square"
             case .camera: return "video.circle"
+            case .recording: return "record.circle"
             case .shortcuts: return "keyboard"
             case .about: return "info.circle"
             }
@@ -43,6 +46,7 @@ struct SettingsView: View {
     @Bindable var updateManager: UpdateManager
     @Bindable var keystrokeMonitor: KeystrokeMonitor
     @Bindable var cameraCaptureManager: CameraCaptureManager
+    @Bindable var recordingManager: ScreenRecordingManager
     @State private var selectedTab: SettingsTab = .general
     @State private var hoveredTab: SettingsTab? = nil
 
@@ -282,6 +286,8 @@ struct SettingsView: View {
                     KeystrokesSettingsPane(state: state, keystrokeMonitor: keystrokeMonitor)
                 case .camera:
                     CameraSettingsPane(state: state, cameraCaptureManager: cameraCaptureManager)
+                case .recording:
+                    RecordingSettingsPane(state: state, recordingManager: recordingManager)
                 case .shortcuts:
                     ShortcutsSettingsPane(state: state)
                 case .about:
@@ -1904,6 +1910,347 @@ private struct CameraSettingsPane: View {
     }
 }
 
+// MARK: - Recording Pane
+
+private struct RecordingSettingsPane: View {
+    @Bindable var state: SessionState
+    @Bindable var recordingManager: ScreenRecordingManager
+    @State private var isResettingTCC = false
+
+    private var isLocked: Bool {
+        recordingManager.isRecording || recordingManager.isBusy
+    }
+
+    var body: some View {
+        Form {
+            Section("Recording Controls") {
+                HStack(alignment: .center, spacing: 12) {
+                    SettingsRowLabel(
+                        title: recordingManager.isRecording ? "Recording in Progress" : "Screen Recorder",
+                        subtitle: statusSubtitle,
+                        symbol: recordingManager.isRecording ? "record.circle.fill" : "record.circle",
+                        color: recordingManager.isRecording ? .red : .accentColor
+                    )
+                    Spacer()
+
+                    if recordingManager.isRecording {
+                        Text(recordingManager.formattedElapsedTime)
+                            .font(.system(.callout, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+
+                    Button {
+                        state.toggleRecording()
+                    } label: {
+                        Label(
+                            recordingManager.isRecording ? "Stop" : "Start Recording",
+                            systemImage: recordingManager.isRecording ? "stop.fill" : "record.circle"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(recordingManager.isRecording ? .red : .accentColor)
+                    .disabled(recordingManager.isBusy || !state.isAppEnabled)
+                }
+
+                if let error = recordingManager.lastError, !recordingManager.isRecording {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let lastURL = recordingManager.lastRecordingURL, !recordingManager.isRecording {
+                    HStack {
+                        SettingsRowLabel(
+                            title: "Last Recording",
+                            subtitle: lastURL.lastPathComponent,
+                            symbol: "film",
+                            color: .green
+                        )
+                        Spacer()
+                        Button("Reveal in Finder") {
+                            recordingManager.revealLastRecording()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("Video & 2K Crispness") {
+                Picker(selection: $state.recordingTargetDisplayID) {
+                    Text("Auto (Virtual Screen / Active Display)").tag("")
+                    ForEach(state.connectedDisplays) { display in
+                        Text("\(display.name) (\(display.width) × \(display.height))").tag(display.id)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Target Display",
+                        subtitle: "Auto automatically records your active Virtual Screen if enabled.",
+                        symbol: "display",
+                        color: .blue
+                    )
+                }
+                .disabled(isLocked)
+
+                Picker(selection: $state.recordingResolutionScale) {
+                    ForEach(RecordingResolutionScale.allCases) { scale in
+                        Text(scale.title).tag(scale)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Capture Resolution",
+                        subtitle: "Native HiDPI captures 2× Retina backing pixels (2560 × 1440 / 2K on 720p HiDPI).",
+                        symbol: "sparkles.tv",
+                        color: .purple
+                    )
+                }
+                .disabled(isLocked)
+
+                Toggle(isOn: $state.recordingAutoEnable720pHiDPI) {
+                    SettingsRowLabel(
+                        title: "Auto-Enable 720p HiDPI (2K) Virtual Screen",
+                        subtitle: "Switches to a crisp 16:9 720p layout with 2560 × 1440 backing when recording starts, and restores on stop.",
+                        symbol: "aspectratio",
+                        color: .indigo
+                    )
+                }
+                .disabled(isLocked)
+
+                Picker(selection: $state.recordingColorProfile) {
+                    ForEach(RecordingColorProfile.allCases) { profile in
+                        Text(profile.title).tag(profile)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Color Profile",
+                        subtitle: state.recordingColorProfile.subtitle,
+                        symbol: "paintpalette",
+                        color: .pink
+                    )
+                }
+                .disabled(isLocked)
+
+                Picker(selection: $state.recordingQuality) {
+                    ForEach(RecordingQuality.allCases) { quality in
+                        Text(quality.title).tag(quality)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Encoding Quality",
+                        subtitle: state.recordingQuality.subtitle,
+                        symbol: "dial.high",
+                        color: .green
+                    )
+                }
+                .disabled(isLocked)
+
+                Picker(selection: $state.recordingFrameRate) {
+                    ForEach(RecordingFrameRate.allCases) { fps in
+                        Text(fps.title).tag(fps)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Frame Rate",
+                        symbol: "speedometer",
+                        color: .teal
+                    )
+                }
+                .disabled(isLocked)
+
+                Picker(selection: $state.recordingCodec) {
+                    ForEach(RecordingCodec.allCases) { codec in
+                        Text(codec.title).tag(codec)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Video Codec",
+                        subtitle: state.recordingCodec.subtitle,
+                        symbol: "cpu",
+                        color: .orange
+                    )
+                }
+                .disabled(isLocked)
+
+                if state.recordingCodec == .hevc {
+                    Toggle(isOn: $state.recording10BitHEVC) {
+                        SettingsRowLabel(
+                            title: "10-Bit Color Depth (HEVC Main10)",
+                            subtitle: "Captures 10-bit RGB directly into hardware HEVC Main10 for richer gradients and zero banding.",
+                            symbol: "circle.lefthalf.filled",
+                            color: .purple
+                        )
+                    }
+                    .disabled(isLocked)
+                }
+
+                Picker(selection: $state.recordingFileFormat) {
+                    ForEach(RecordingFileFormat.allCases) { format in
+                        Text(format.title).tag(format)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Container Format",
+                        symbol: "doc.badge.gearshape",
+                        color: .secondary
+                    )
+                }
+                .disabled(isLocked)
+            }
+
+            Section("Audio & Overlays") {
+                Toggle(isOn: $state.recordSystemAudio) {
+                    SettingsRowLabel(
+                        title: "Capture System Audio",
+                        subtitle: "Records desktop audio (macOS excludes ScreenScribble's own process).",
+                        symbol: "speaker.wave.2",
+                        color: .blue
+                    )
+                }
+                .disabled(isLocked)
+
+                Toggle(isOn: $state.recordMicrophone) {
+                    SettingsRowLabel(
+                        title: "Capture Microphone",
+                        subtitle: "Mixes your voice directly into the recording.",
+                        symbol: "mic",
+                        color: .pink
+                    )
+                }
+                .disabled(isLocked)
+
+                if state.recordMicrophone {
+                    Picker(selection: $state.selectedMicrophoneID) {
+                        Text("System Default").tag("")
+                        ForEach(recordingManager.availableMicrophones) { mic in
+                            Text(mic.isDefault ? "\(mic.name) (Default)" : mic.name).tag(mic.id)
+                        }
+                    } label: {
+                        SettingsRowLabel(
+                            title: "Microphone Input",
+                            symbol: "waveform",
+                            color: .pink
+                        )
+                    }
+                    .disabled(isLocked)
+                }
+
+                Toggle(isOn: $state.recordingShowCursor) {
+                    SettingsRowLabel(
+                        title: "Show Mouse Cursor",
+                        symbol: "cursorarrow",
+                        color: .secondary
+                    )
+                }
+                .disabled(isLocked)
+
+                Toggle(isOn: $state.recordingHideToolbar) {
+                    SettingsRowLabel(
+                        title: "Hide Floating Toolbar in Recording",
+                        subtitle: "Excludes the floating toolbar and Settings while keeping annotations, keystrokes, and cameras visible.",
+                        symbol: "dock.rectangle",
+                        color: .teal
+                    )
+                }
+                .disabled(isLocked)
+            }
+
+            Section("Output Folder") {
+                HStack(alignment: .center, spacing: 10) {
+                    SettingsRowLabel(
+                        title: "Save Recordings To",
+                        subtitle: state.resolvedRecordingSaveDirectoryURL.path,
+                        symbol: "folder",
+                        color: .blue
+                    )
+                    Spacer()
+
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.allowsMultipleSelection = false
+                        panel.canCreateDirectories = true
+                        panel.directoryURL = state.resolvedRecordingSaveDirectoryURL
+                        if panel.runModal() == .OK, let selected = panel.url {
+                            state.recordingSaveDirectoryPath = selected.path
+                        }
+                    }
+                    .controlSize(.small)
+
+                    Button("Open") {
+                        recordingManager.openRecordingsFolder(directoryURL: state.resolvedRecordingSaveDirectoryURL)
+                    }
+                    .controlSize(.small)
+                }
+
+                Toggle(isOn: $state.recordingRevealOnFinish) {
+                    SettingsRowLabel(
+                        title: "Reveal Recording in Finder When Finished",
+                        symbol: "magnifyingglass",
+                        color: .green
+                    )
+                }
+            }
+
+            Section("Permissions") {
+                HStack {
+                    SettingsRowLabel(
+                        title: "Screen & System Audio Recording",
+                        subtitle: recordingManager.hasScreenRecordingPermission
+                            ? "Permission granted — ready to record."
+                            : "Requested only when you start recording (never needed for annotations or OBS).",
+                        symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
+                        color: recordingManager.hasScreenRecordingPermission ? .green : .orange
+                    )
+                    Spacer()
+                    Button("Open Settings…") {
+                        recordingManager.openScreenRecordingSettings()
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack {
+                    SettingsRowLabel(
+                        title: "Ad-Hoc Update Permission Reset",
+                        subtitle: "If macOS shows a stale entry after updating, reset and re-grant Screen Recording.",
+                        symbol: "arrow.counterclockwise",
+                        color: .secondary
+                    )
+                    Spacer()
+                    Button(isResettingTCC ? "Resetting…" : "Reset Stale Entry") {
+                        isResettingTCC = true
+                        Task {
+                            await recordingManager.resetStaleScreenCapturePermissionAndRePrompt()
+                            isResettingTCC = false
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(isResettingTCC)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            recordingManager.refreshPermissionStatus()
+            recordingManager.refreshMicrophones()
+            state.refreshConnectedDisplays()
+        }
+    }
+
+    private var statusSubtitle: String {
+        if recordingManager.isRecording {
+            let display = recordingManager.activeDisplayName ?? "Display"
+            let res = recordingManager.activeResolutionLabel ?? ""
+            return "\(display) · \(res) · \(recordingManager.formattedFileSize)"
+        }
+        return "Toggle globally with \(state.shortcut(for: .toggleRecording).displayString). Zero CPU when idle."
+    }
+}
+
 // MARK: - Shortcuts Pane
 
 private struct ShortcutsSettingsPane: View {
@@ -1914,6 +2261,7 @@ private struct ShortcutsSettingsPane: View {
         .toggleKeystrokes,
         .toggleCamera,
         .cycleCameraPosition,
+        .toggleRecording,
         .openSettings,
         .quit
     ]
@@ -1981,6 +2329,7 @@ private struct ShortcutsSettingsPane: View {
         case .toggleKeystrokes: return ("command.square", .indigo)
         case .toggleCamera: return ("video", .teal)
         case .cycleCameraPosition: return ("pip.swap", .purple)
+        case .toggleRecording: return ("record.circle", .red)
         case .openSettings: return ("gearshape", .secondary)
         case .quit: return ("power", .red)
         case .pen: return ("pencil.tip", .blue)

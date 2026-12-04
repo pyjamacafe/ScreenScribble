@@ -402,6 +402,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case toggleKeystrokes
     case toggleCamera
     case cycleCameraPosition
+    case toggleRecording
     case pen
     case sharpie
     case fill
@@ -424,6 +425,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
         case .toggleKeystrokes: return "Show Keystrokes (Global)"
         case .toggleCamera: return "Show Camera Overlay (Global)"
         case .cycleCameraPosition: return "Cycle Camera Corner (Global)"
+        case .toggleRecording: return "Start / Stop Recording (Global)"
         case .pen: return "Pen Tool"
         case .sharpie: return "Sharpie Tool"
         case .fill: return "Flood Fill Tool"
@@ -442,7 +444,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var requiresModifier: Bool {
         switch self {
-        case .toggleOverlay, .toggleKeystrokes, .toggleCamera, .cycleCameraPosition, .openSettings, .quit:
+        case .toggleOverlay, .toggleKeystrokes, .toggleCamera, .cycleCameraPosition, .toggleRecording, .openSettings, .quit:
             return true
         default:
             return false
@@ -459,6 +461,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(cmdKey | shiftKey))
         case .cycleCameraPosition:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: UInt32(cmdKey | optionKey))
+        case .toggleRecording:
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: UInt32(cmdKey | shiftKey))
         case .pen:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: 0)
         case .sharpie:
@@ -768,6 +772,22 @@ final class SessionState {
         static let fillOpacity = "fillOpacity"
         static let fillGapTolerance = "fillGapTolerance"
         static let fillOverlapMode = "fillOverlapMode"
+        static let recordingSaveDirectoryPath = "recordingSaveDirectoryPath"
+        static let recordingFrameRate = "recordingFrameRate"
+        static let recordingCodec = "recordingCodec"
+        static let recordingFileFormat = "recordingFileFormat"
+        static let recordingResolutionScale = "recordingResolutionScale"
+        static let recordingColorProfile = "recordingColorProfile"
+        static let recordingQuality = "recordingQuality"
+        static let recording10BitHEVC = "recording10BitHEVC"
+        static let recordingTargetDisplayID = "recordingTargetDisplayID"
+        static let recordSystemAudio = "recordSystemAudio"
+        static let recordMicrophone = "recordMicrophone"
+        static let selectedMicrophoneID = "selectedMicrophoneID"
+        static let recordingShowCursor = "recordingShowCursor"
+        static let recordingHideToolbar = "recordingHideToolbar"
+        static let recordingRevealOnFinish = "recordingRevealOnFinish"
+        static let recordingAutoEnable720pHiDPI = "recordingAutoEnable720pHiDPI"
     }
 
     private let defaults: UserDefaults
@@ -1159,6 +1179,118 @@ final class SessionState {
         }
     }
 
+    // MARK: - Screen Recording Preferences
+
+    /// Directory where screen recordings are saved (empty = default `~/Movies/ScreenScribble`).
+    var recordingSaveDirectoryPath: String {
+        didSet {
+            defaults.set(recordingSaveDirectoryPath, forKey: DefaultsKey.recordingSaveDirectoryPath)
+        }
+    }
+
+    var resolvedRecordingSaveDirectoryURL: URL {
+        let trimmed = recordingSaveDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return RecordingFileNaming.defaultDirectoryURL()
+        }
+        return URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    var recordingFrameRate: RecordingFrameRate {
+        didSet {
+            defaults.set(recordingFrameRate.rawValue, forKey: DefaultsKey.recordingFrameRate)
+        }
+    }
+
+    var recordingCodec: RecordingCodec {
+        didSet {
+            defaults.set(recordingCodec.rawValue, forKey: DefaultsKey.recordingCodec)
+        }
+    }
+
+    var recordingFileFormat: RecordingFileFormat {
+        didSet {
+            defaults.set(recordingFileFormat.rawValue, forKey: DefaultsKey.recordingFileFormat)
+        }
+    }
+
+    var recordingResolutionScale: RecordingResolutionScale {
+        didSet {
+            defaults.set(recordingResolutionScale.rawValue, forKey: DefaultsKey.recordingResolutionScale)
+        }
+    }
+
+    var recordingColorProfile: RecordingColorProfile {
+        didSet {
+            defaults.set(recordingColorProfile.rawValue, forKey: DefaultsKey.recordingColorProfile)
+        }
+    }
+
+    var recordingQuality: RecordingQuality {
+        didSet {
+            defaults.set(recordingQuality.rawValue, forKey: DefaultsKey.recordingQuality)
+        }
+    }
+
+    /// Enables 10-bit HEVC Main10 (`l10r` capture) when HEVC codec is active for richer colors and zero gradient banding.
+    var recording10BitHEVC: Bool {
+        didSet {
+            defaults.set(recording10BitHEVC, forKey: DefaultsKey.recording10BitHEVC)
+        }
+    }
+
+    /// Persistent display UUID to record, or empty string for Auto (prefers active Virtual Screen, else cursor/main display).
+    var recordingTargetDisplayID: String {
+        didSet {
+            defaults.set(recordingTargetDisplayID, forKey: DefaultsKey.recordingTargetDisplayID)
+        }
+    }
+
+    var recordSystemAudio: Bool {
+        didSet {
+            defaults.set(recordSystemAudio, forKey: DefaultsKey.recordSystemAudio)
+        }
+    }
+
+    var recordMicrophone: Bool {
+        didSet {
+            defaults.set(recordMicrophone, forKey: DefaultsKey.recordMicrophone)
+        }
+    }
+
+    /// `AVCaptureDevice.uniqueID` of selected microphone, or empty string for System Default.
+    var selectedMicrophoneID: String {
+        didSet {
+            defaults.set(selectedMicrophoneID, forKey: DefaultsKey.selectedMicrophoneID)
+        }
+    }
+
+    var recordingShowCursor: Bool {
+        didSet {
+            defaults.set(recordingShowCursor, forKey: DefaultsKey.recordingShowCursor)
+        }
+    }
+
+    var recordingHideToolbar: Bool {
+        didSet {
+            defaults.set(recordingHideToolbar, forKey: DefaultsKey.recordingHideToolbar)
+        }
+    }
+
+    var recordingRevealOnFinish: Bool {
+        didSet {
+            defaults.set(recordingRevealOnFinish, forKey: DefaultsKey.recordingRevealOnFinish)
+        }
+    }
+
+    /// When enabled, starting a recording automatically turns on the 720p HiDPI (2560 × 1440 / 2K backing) Virtual Screen
+    /// and disables it again when recording stops (if it was not already active).
+    var recordingAutoEnable720pHiDPI: Bool {
+        didSet {
+            defaults.set(recordingAutoEnable720pHiDPI, forKey: DefaultsKey.recordingAutoEnable720pHiDPI)
+        }
+    }
+
     /// Master power switch for ScreenScribble. When disabled, all sub-controls (annotations, keystrokes,
     /// camera overlays, virtual display) and global hotkeys are suspended, and their last active state is
     /// restored when re-enabled.
@@ -1204,6 +1336,9 @@ final class SessionState {
             if let camCycle = shortcuts[.cycleCameraPosition], camCycle != oldValue[.cycleCameraPosition] {
                 onCameraCyclePositionHotkeyChanged?(camCycle)
             }
+            if let recToggle = shortcuts[.toggleRecording], recToggle != oldValue[.toggleRecording] {
+                onRecordingHotkeyChanged?(recToggle)
+            }
         }
     }
 
@@ -1246,6 +1381,8 @@ final class SessionState {
     @ObservationIgnored var onKeystrokesHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onCameraHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onCameraCyclePositionHotkeyChanged: ((HotkeyShortcut) -> Void)?
+    @ObservationIgnored var onRecordingHotkeyChanged: ((HotkeyShortcut) -> Void)?
+    @ObservationIgnored var onToggleRecording: (() -> Void)?
     @ObservationIgnored var onDisplaySelectionChanged: (() -> Void)?
     @ObservationIgnored var onKeystrokesConfigChanged: (() -> Void)?
     @ObservationIgnored var onCameraConfigChanged: (() -> Void)?
@@ -1381,6 +1518,50 @@ final class SessionState {
         } else {
             self.virtualDisplayAutoMirror = true
         }
+
+        self.recordingSaveDirectoryPath = defaults.string(forKey: DefaultsKey.recordingSaveDirectoryPath) ?? ""
+        self.recordingFrameRate = defaults.string(forKey: DefaultsKey.recordingFrameRate)
+            .flatMap(RecordingFrameRate.init(rawValue:)) ?? .fps60
+        self.recordingCodec = defaults.string(forKey: DefaultsKey.recordingCodec)
+            .flatMap(RecordingCodec.init(rawValue:)) ?? .hevc
+        self.recordingFileFormat = defaults.string(forKey: DefaultsKey.recordingFileFormat)
+            .flatMap(RecordingFileFormat.init(rawValue:)) ?? .mp4
+        self.recordingResolutionScale = defaults.string(forKey: DefaultsKey.recordingResolutionScale)
+            .flatMap(RecordingResolutionScale.init(rawValue:)) ?? .nativeHiDPI
+        self.recordingColorProfile = defaults.string(forKey: DefaultsKey.recordingColorProfile)
+            .flatMap(RecordingColorProfile.init(rawValue:)) ?? .displayP3
+        self.recordingQuality = defaults.string(forKey: DefaultsKey.recordingQuality)
+            .flatMap(RecordingQuality.init(rawValue:)) ?? .high
+        if defaults.object(forKey: DefaultsKey.recording10BitHEVC) != nil {
+            self.recording10BitHEVC = defaults.bool(forKey: DefaultsKey.recording10BitHEVC)
+        } else {
+            self.recording10BitHEVC = true
+        }
+        self.recordingTargetDisplayID = defaults.string(forKey: DefaultsKey.recordingTargetDisplayID) ?? ""
+        if defaults.object(forKey: DefaultsKey.recordSystemAudio) != nil {
+            self.recordSystemAudio = defaults.bool(forKey: DefaultsKey.recordSystemAudio)
+        } else {
+            self.recordSystemAudio = true
+        }
+        self.recordMicrophone = defaults.bool(forKey: DefaultsKey.recordMicrophone)
+        self.selectedMicrophoneID = defaults.string(forKey: DefaultsKey.selectedMicrophoneID) ?? ""
+        if defaults.object(forKey: DefaultsKey.recordingShowCursor) != nil {
+            self.recordingShowCursor = defaults.bool(forKey: DefaultsKey.recordingShowCursor)
+        } else {
+            self.recordingShowCursor = true
+        }
+        if defaults.object(forKey: DefaultsKey.recordingHideToolbar) != nil {
+            self.recordingHideToolbar = defaults.bool(forKey: DefaultsKey.recordingHideToolbar)
+        } else {
+            self.recordingHideToolbar = true
+        }
+        if defaults.object(forKey: DefaultsKey.recordingRevealOnFinish) != nil {
+            self.recordingRevealOnFinish = defaults.bool(forKey: DefaultsKey.recordingRevealOnFinish)
+        } else {
+            self.recordingRevealOnFinish = true
+        }
+        self.recordingAutoEnable720pHiDPI = defaults.bool(forKey: DefaultsKey.recordingAutoEnable720pHiDPI)
+
         self.connectedDisplays = DisplayInfo.connectedDisplays()
 
         var loadedShortcuts: [ShortcutAction: KeyShortcut] = [:]
@@ -1815,6 +1996,34 @@ final class SessionState {
 
     func toggleCameraOverlay() {
         showCameraOverlay.toggle()
+    }
+
+    // MARK: - Screen Recording Helpers
+
+    func toggleRecording() {
+        onToggleRecording?()
+    }
+
+    func recordingConfigurationSnapshot() -> RecordingConfigurationSnapshot {
+        RecordingConfigurationSnapshot(
+            saveDirectoryURL: resolvedRecordingSaveDirectoryURL,
+            frameRate: recordingFrameRate,
+            codec: recordingCodec,
+            fileFormat: recordingFileFormat,
+            resolutionScale: recordingResolutionScale,
+            colorProfile: recordingColorProfile,
+            quality: recordingQuality,
+            use10BitHEVC: recording10BitHEVC,
+            targetDisplayPersistentID: recordingTargetDisplayID.isEmpty ? nil : recordingTargetDisplayID,
+            captureSystemAudio: recordSystemAudio,
+            captureMicrophone: recordMicrophone,
+            microphoneDeviceID: selectedMicrophoneID.isEmpty ? nil : selectedMicrophoneID,
+            showCursor: recordingShowCursor,
+            hideToolbar: recordingHideToolbar,
+            revealOnFinish: recordingRevealOnFinish,
+            autoEnable720pHiDPIVirtualScreen: recordingAutoEnable720pHiDPI,
+            virtualDisplayAutoMirror: virtualDisplayAutoMirror
+        )
     }
 
     func snapCamera(_ cameraID: String, to position: CameraSmartPosition) {

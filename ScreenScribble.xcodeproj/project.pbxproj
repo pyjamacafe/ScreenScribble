@@ -27,6 +27,8 @@
 		A100001B2C00000100000001 /* CameraCaptureManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001D2C00000100000001 /* CameraCaptureManager.swift */; };
 		A100001C2C00000100000001 /* CameraOverlayPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001E2C00000100000001 /* CameraOverlayPanel.swift */; };
 		A100001D2C00000100000001 /* VirtualDisplayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000202C00000100000001 /* VirtualDisplayManager.swift */; };
+		A10000232C00000100000001 /* RecordingModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000232C00000100000001 /* RecordingModels.swift */; };
+		A10000242C00000100000001 /* ScreenRecordingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000242C00000100000001 /* ScreenRecordingManager.swift */; };
 		A10000072C00000100000001 /* AnnotationCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000072C00000100000001 /* AnnotationCanvasView.swift */; };
 		A10000082C00000100000001 /* StrokeModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000082C00000100000001 /* StrokeModel.swift */; };
 		A10000092C00000100000001 /* FocusSpotlightLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000092C00000100000001 /* FocusSpotlightLayer.swift */; };
@@ -44,6 +46,7 @@
 		A20000052C00000100000001 /* KeystrokeAndDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000052C00000100000001 /* KeystrokeAndDisplayTests.swift */; };
 		A20000062C00000100000001 /* CameraOverlayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000062C00000100000001 /* CameraOverlayTests.swift */; };
 		A20000072C00000100000001 /* VirtualDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000072C00000100000001 /* VirtualDisplayTests.swift */; };
+		A20000082C00000100000001 /* ScreenRecordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000082C00000100000001 /* ScreenRecordingTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -78,6 +81,8 @@
 		B100001E2C00000100000001 /* CameraOverlayPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraOverlayPanel.swift; sourceTree = "<group>"; };
 		B100001F2C00000100000001 /* CGVirtualDisplayPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CGVirtualDisplayPrivate.h; sourceTree = "<group>"; };
 		B10000202C00000100000001 /* VirtualDisplayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayManager.swift; sourceTree = "<group>"; };
+		B10000232C00000100000001 /* RecordingModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingModels.swift; sourceTree = "<group>"; };
+		B10000242C00000100000001 /* ScreenRecordingManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenRecordingManager.swift; sourceTree = "<group>"; };
 		B10000072C00000100000001 /* AnnotationCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationCanvasView.swift; sourceTree = "<group>"; };
 		B10000082C00000100000001 /* StrokeModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StrokeModel.swift; sourceTree = "<group>"; };
 		B10000092C00000100000001 /* FocusSpotlightLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSpotlightLayer.swift; sourceTree = "<group>"; };
@@ -97,6 +102,7 @@
 		B20000052C00000100000001 /* KeystrokeAndDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeystrokeAndDisplayTests.swift; sourceTree = "<group>"; };
 		B20000062C00000100000001 /* CameraOverlayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraOverlayTests.swift; sourceTree = "<group>"; };
 		B20000072C00000100000001 /* VirtualDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayTests.swift; sourceTree = "<group>"; };
+		B20000082C00000100000001 /* ScreenRecordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenRecordingTests.swift; sourceTree = "<group>"; };
 		P10000012C00000100000001 /* ScreenScribble.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScreenScribble.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		P20000012C00000100000001 /* ScreenScribbleTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScreenScribbleTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -138,6 +144,7 @@
 				G10000082C00000100000001 /* Keystrokes */,
 				G10000092C00000100000001 /* Camera */,
 				G100000A2C00000100000001 /* Display */,
+				G100000B2C00000100000001 /* Recording */,
 				G10000062C00000100000001 /* Settings */,
 				G10000072C00000100000001 /* Resources */,
 			);
@@ -220,6 +227,15 @@
 			path = Display;
 			sourceTree = "<group>";
 		};
+		G100000B2C00000100000001 /* Recording */ = {
+			isa = PBXGroup;
+			children = (
+				B10000232C00000100000001 /* RecordingModels.swift */,
+				B10000242C00000100000001 /* ScreenRecordingManager.swift */,
+			);
+			path = Recording;
+			sourceTree = "<group>";
+		};
 		G10000062C00000100000001 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
@@ -250,6 +266,7 @@
 				B20000052C00000100000001 /* KeystrokeAndDisplayTests.swift */,
 				B20000062C00000100000001 /* CameraOverlayTests.swift */,
 				B20000072C00000100000001 /* VirtualDisplayTests.swift */,
+				B20000082C00000100000001 /* ScreenRecordingTests.swift */,
 			);
 			path = ScreenScribbleTests;
 			sourceTree = "<group>";
@@ -382,6 +399,8 @@
 				A100001B2C00000100000001 /* CameraCaptureManager.swift in Sources */,
 				A100001C2C00000100000001 /* CameraOverlayPanel.swift in Sources */,
 				A100001D2C00000100000001 /* VirtualDisplayManager.swift in Sources */,
+				A10000232C00000100000001 /* RecordingModels.swift in Sources */,
+				A10000242C00000100000001 /* ScreenRecordingManager.swift in Sources */,
 				A10000072C00000100000001 /* AnnotationCanvasView.swift in Sources */,
 				A10000082C00000100000001 /* StrokeModel.swift in Sources */,
 				A10000092C00000100000001 /* FocusSpotlightLayer.swift in Sources */,
@@ -405,6 +424,7 @@
 				A20000052C00000100000001 /* KeystrokeAndDisplayTests.swift in Sources */,
 				A20000062C00000100000001 /* CameraOverlayTests.swift in Sources */,
 				A20000072C00000100000001 /* VirtualDisplayTests.swift in Sources */,
+				A20000082C00000100000001 /* ScreenRecordingTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
