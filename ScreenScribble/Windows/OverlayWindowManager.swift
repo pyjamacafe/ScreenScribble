@@ -615,13 +615,14 @@ final class OverlayWindowManager {
     private func syncCameraOverlay(promptIfNeeded: Bool) {
         guard state.showCameraOverlay else {
             stopCameraHoverMonitors()
-            cameraCaptureManager.stopAll()
             for panel in cameraOverlayPanels.values {
+                panel.detachSession()
                 panel.resetHoverState()
                 panel.orderOut(nil)
                 panel.close()
             }
             cameraOverlayPanels.removeAll()
+            cameraCaptureManager.stopAll()
             return
         }
 
@@ -640,6 +641,7 @@ final class OverlayWindowManager {
 
         // Retire panels for cameras no longer active
         for (id, panel) in cameraOverlayPanels where !activeSet.contains(id) {
+            panel.detachSession()
             panel.resetHoverState()
             panel.orderOut(nil)
             panel.close()

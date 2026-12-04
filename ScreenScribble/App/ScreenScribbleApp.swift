@@ -52,7 +52,7 @@ final class AppController {
                 virtualDisplay: virtualDisplayManager.isActive
             )
             state.isAppEnabled = false
-            if recordingManager.isRecording {
+            if recordingManager.isRecording || recordingManager.isBusy {
                 Task { @MainActor [weak self] in
                     await self?.recordingManager.stopRecording()
                 }
@@ -61,6 +61,7 @@ final class AppController {
             windowManager.clearWhiteboard(recordUndo: false, saveBeforeClearing: false)
             state.showKeystrokes = false
             state.showCameraOverlay = false
+            windowManager.cameraCaptureManager.stopAll()
             if virtualDisplayManager.isActive {
                 virtualDisplayManager.disable()
             }
@@ -88,7 +89,8 @@ final class AppController {
     /// Auto-saves the current whiteboard `.wb` session and finalizes any active recording before terminating.
     func quitApplication() {
         windowManager.flushWhiteboardAutoSave(rotateSession: true)
-        if recordingManager.isRecording {
+        windowManager.cameraCaptureManager.stopAll()
+        if recordingManager.isRecording || recordingManager.isBusy {
             Task { @MainActor [weak self] in
                 await self?.recordingManager.stopRecording()
                 self?.virtualDisplayManager.disable()

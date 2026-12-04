@@ -21,6 +21,7 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
     private var videoOutput: AVCaptureVideoDataOutput?
     private var backgroundMode: CameraBackgroundMode = .off
     private var onSegmentedFrame: (@Sendable (CGImage?) -> Void)?
+    private var isInvalidated: Bool = false
     private var lastSegmentationTime: CFTimeInterval = 0
     private static let minSegmentationInterval: CFTimeInterval = 1.0 / 24.0
     private static let maxSegmentedDimension: CGFloat = 640.0
@@ -42,6 +43,23 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
         self.queue = DispatchQueue(label: "com.screenscribble.camera.session.\(labelSuffix)", qos: .userInitiated)
         self.videoOutputQueue = DispatchQueue(label: "com.screenscribble.camera.segmentation.\(labelSuffix)", qos: .userInteractive)
         super.init()
+    }
+
+    deinit {
+        // Defense-in-depth: guarantee hardware capture never stays active if a controller deallocates.
+        if session.isRunning {
+            session.stopRunning()
+        }
+        if !session.inputs.isEmpty || !session.outputs.isEmpty {
+            session.beginConfiguration()
+            for output in session.outputs {
+                session.removeOutput(output)
+            }
+            for input in session.inputs {
+                session.removeInput(input)
+            }
+            session.commitConfiguration()
+        }
     }
 
     func setBackgroundMode(
@@ -174,7 +192,7 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
 
     func start(deviceID: String, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isInvalidated else { return }
 
             let device = Self.resolveDevice(id: deviceID)
             guard let device else {
@@ -228,8 +246,11 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
     }
 
     func stop(completion: (@Sendable () -> Void)? = nil) {
-        queue.async { [weak self] in
-            self?.stopLocked()
+        // Capture `self` strongly so removing this controller from `CameraCaptureManager.controllers`
+        // immediately after calling `stop()` never cancels `stopLocked()` before `session.stopRunning()` runs.
+        queue.async {
+            self.isInvalidated = true
+            self.stopLocked()
             completion?()
         }
     }
@@ -244,6 +265,9 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
             self.onSegmentedFrame = nil
         }
         session.beginConfiguration()
+        for output in session.outputs {
+            session.removeOutput(output)
+        }
         for input in session.inputs {
             session.removeInput(input)
         }
@@ -316,6 +340,7 @@ final class CameraCaptureManager {
     @ObservationIgnored var onDevicesChanged: (() -> Void)?
 
     @ObservationIgnored private var controllers: [String: CaptureSessionController] = [:]
+    @ObservationIgnored private var syncGeneration: UInt64 = 0
     @ObservationIgnored private var connectedObserver: NSObjectProtocol?
     @ObservationIgnored private var disconnectedObserver: NSObjectProtocol?
 
@@ -419,6 +444,9 @@ final class CameraCaptureManager {
         // Avoid touching AVFoundation hardware or TCC dialogs during XCTest runs.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
 
+        syncGeneration &+= 1
+        let expectedGeneration = syncGeneration
+
         refreshAuthorizationStatus()
         refreshDevices()
 
@@ -446,6 +474,7 @@ final class CameraCaptureManager {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let granted = await self.requestAccessIfNeeded()
+                guard self.syncGeneration == expectedGeneration else { return }
                 if granted {
                     self.startSessions(for: desiredDeviceIDs)
                 } else {
@@ -460,14 +489,35 @@ final class CameraCaptureManager {
         }
     }
 
-    func stopAll() {
-        for controller in controllers.values {
-            controller.stop()
-        }
+    func stopAll(completion: (@Sendable () -> Void)? = nil) {
+        syncGeneration &+= 1
+        let activeControllers = Array(controllers.values)
         controllers.removeAll()
         activeDeviceIDs.removeAll()
         errorMessagesByDeviceID.removeAll()
         lastErrorMessage = nil
+
+        guard !activeControllers.isEmpty else {
+            completion?()
+            return
+        }
+
+        if let completion {
+            let group = DispatchGroup()
+            for controller in activeControllers {
+                group.enter()
+                controller.stop {
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                completion()
+            }
+        } else {
+            for controller in activeControllers {
+                controller.stop()
+            }
+        }
     }
 
     func openCameraPrivacySettings() {

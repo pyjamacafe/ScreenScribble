@@ -159,6 +159,10 @@ final class CameraOverlayPanel: NSPanel {
         overlayContentView.updateSession(session)
     }
 
+    func detachSession() {
+        overlayContentView.detachSession()
+    }
+
     func updateSegmentedFrame(_ image: CGImage?) {
         overlayContentView.updateSegmentedFrame(image)
     }
@@ -420,6 +424,14 @@ final class CameraOverlayContentView: NSView {
         if profile.backgroundMode == .off {
             sharpPreviewLayer.session = newSession
         }
+    }
+
+    func detachSession() {
+        sharpPreviewLayer.session = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        segmentedLayer.contents = nil
+        CATransaction.commit()
     }
 
     func updateSegmentedFrame(_ image: CGImage?) {

@@ -381,4 +381,31 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertNil(offEdge.latchedPosition)
         XCTAssertEqual(offEdge.origin, pushingOffLeft)
     }
+
+    @MainActor
+    func testStopAllExecutesTeardownAfterRemovingControllers() {
+        let manager = CameraCaptureManager()
+        let session = manager.session(for: "synthetic-camera-id")
+        XCTAssertFalse(session.isRunning)
+
+        let panel = CameraOverlayPanel(
+            cameraID: "synthetic-camera-id",
+            cameraName: "Test Camera",
+            session: session,
+            profile: .default
+        )
+        panel.detachSession()
+        panel.close()
+
+        let stoppedExpectation = expectation(description: "stopAll completes teardown for removed controller")
+        manager.stopAll {
+            stoppedExpectation.fulfill()
+        }
+
+        wait(for: [stoppedExpectation], timeout: 2.0)
+        XCTAssertFalse(manager.isRunning)
+        XCTAssertFalse(session.isRunning)
+        XCTAssertTrue(session.inputs.isEmpty)
+        XCTAssertTrue(session.outputs.isEmpty)
+    }
 }
