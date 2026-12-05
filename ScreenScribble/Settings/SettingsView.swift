@@ -8,7 +8,8 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     private enum SettingsTab: String, CaseIterable, Identifiable {
         case general
-        case tools
+        case annotations
+        case whiteboard
         case keystrokes
         case camera
         case recording
@@ -20,7 +21,8 @@ struct SettingsView: View {
         var title: String {
             switch self {
             case .general: return "General"
-            case .tools: return "Tools & Board"
+            case .annotations: return "Annotations"
+            case .whiteboard: return "Whiteboard"
             case .keystrokes: return "Keystrokes"
             case .camera: return "Camera"
             case .recording: return "Recording"
@@ -32,12 +34,34 @@ struct SettingsView: View {
         var symbolName: String {
             switch self {
             case .general: return "gearshape"
-            case .tools: return "paintbrush.pointed"
+            case .annotations: return "paintbrush.pointed"
+            case .whiteboard: return "rectangle.on.rectangle"
             case .keystrokes: return "command.square"
             case .camera: return "video.circle"
             case .recording: return "record.circle"
             case .shortcuts: return "keyboard"
             case .about: return "info.circle"
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .general:
+                return "Control how ScreenScribble starts, choose which monitors allow overlays, and enable optional troubleshooting logs."
+            case .annotations:
+                return "Draw directly over any app, code editor, or slide deck using Pen, glowing Sharpie, Flood Fill, Eraser, and a cursor-following Focus Spotlight."
+            case .whiteboard:
+                return "Switch from transparent screen drawing to a full-screen Whiteboard or Blackboard with dot/grid/ruled patterns, custom Light & Dark palettes, saved scenes, and automatic .wb backups."
+            case .keystrokes:
+                return "Display the keys and shortcuts you press in a floating pill overlay—great for coding tutorials and live demos. Password fields are always hidden automatically."
+            case .camera:
+                return "Float one or more live webcam or iPhone (Continuity Camera) video feeds on screen with custom shapes, corners, hover-fade, edge tucking, and background cutout."
+            case .recording:
+                return "Record your screen, annotations, keystrokes, camera overlays, and audio natively at crisp 2K Retina quality using Apple hardware encoding (0% CPU when idle)."
+            case .shortcuts:
+                return "Customize global hotkeys that work from any app and quick single-key tool shortcuts while the annotation canvas is active."
+            case .about:
+                return "Check for new releases, see your installed version, and access ScreenScribble's documentation and source repository."
             }
         }
     }
@@ -264,15 +288,22 @@ struct SettingsView: View {
 
     private var detailPane: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                SettingsIconBadge(symbol: selectedTab.symbolName, color: .accentColor)
-                Text(selectedTab.title)
-                    .font(.system(size: 16, weight: .semibold))
-                Spacer()
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 9) {
+                    SettingsIconBadge(symbol: selectedTab.symbolName, color: .accentColor)
+                    Text(selectedTab.title)
+                        .font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                }
+
+                Text(selectedTab.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 20)
-            .padding(.top, 4)
-            .padding(.bottom, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
 
             Divider()
 
@@ -280,8 +311,10 @@ struct SettingsView: View {
                 switch selectedTab {
                 case .general:
                     GeneralSettingsPane(state: state)
-                case .tools:
-                    ToolsSettingsPane(state: state)
+                case .annotations:
+                    AnnotationsSettingsPane(state: state)
+                case .whiteboard:
+                    WhiteboardSettingsPane(state: state)
                 case .keystrokes:
                     KeystrokesSettingsPane(state: state, keystrokeMonitor: keystrokeMonitor)
                 case .camera:
@@ -381,6 +414,29 @@ private struct SettingsRowLabel: View {
     }
 }
 
+/// Plain-English callout explaining why a macOS privacy permission is needed and what won't work without it.
+private struct SettingsPermissionExplanation: View {
+    let whyNeeded: String
+    let ifNotGranted: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("**Why it's needed:** \(whyNeeded)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("**Without this permission:** \(ifNotGranted)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
 // MARK: - General Pane
 
 private struct GeneralSettingsPane: View {
@@ -473,42 +529,6 @@ private struct GeneralSettingsPane: View {
                 Text("Unchecked displays are completely excluded. Toggle \"Pencil Only\" on a Sidecar iPad to ignore resting palms forever while keeping Mac trackpad drawing active on other screens.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-
-            Section("Canvas & Toolbar") {
-                Toggle(isOn: $state.autoClearOnHide) {
-                    SettingsRowLabel(
-                        title: "Auto-Clear on Hide",
-                        subtitle: state.autoClearOnHide
-                            ? "Drawings clear automatically whenever the overlay is hidden."
-                            : "Drawings are retained across hide/show until you click Clear.",
-                        symbol: "eraser",
-                        color: .orange
-                    )
-                }
-
-                Toggle(isOn: $state.pencilOnlyMode) {
-                    SettingsRowLabel(
-                        title: "Apple Pencil / Stylus Only (All Displays)",
-                        subtitle: state.pencilOnlyMode
-                            ? "All displays strictly accept Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored."
-                            : "Automatic Sticky Pencil Lock stays engaged per-display after Pencil use (even when lifted outside hover) until you glide your Mac mouse/trackpad.",
-                        symbol: "applepencil.and.scribble",
-                        color: .purple
-                    )
-                }
-
-                Toggle(isOn: Binding(
-                    get: { state.isToolbarVisible },
-                    set: { state.setToolbarVisible($0) }
-                )) {
-                    SettingsRowLabel(
-                        title: "Show Floating Toolbar",
-                        subtitle: "Off by default on activation. Toggle anytime with \(state.shortcut(for: .toggleToolbar).displayString) or the menu bar.",
-                        symbol: "dock.rectangle",
-                        color: .teal
-                    )
-                }
             }
 
             Section("Debug Mode") {
@@ -605,16 +625,51 @@ private struct GeneralSettingsPane: View {
     }
 }
 
-// MARK: - Tools & Board Pane
+// MARK: - Annotations Pane
 
-private struct ToolsSettingsPane: View {
+private struct AnnotationsSettingsPane: View {
     @Bindable var state: SessionState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringStrokePreview = false
-    @State private var editingPaletteMode: BoardMode = .whiteboard
 
     var body: some View {
         Form {
+            Section("Canvas & Toolbar") {
+                Toggle(isOn: $state.autoClearOnHide) {
+                    SettingsRowLabel(
+                        title: "Auto-Clear on Hide",
+                        subtitle: state.autoClearOnHide
+                            ? "Drawings clear automatically whenever the overlay is hidden."
+                            : "Drawings are retained across hide/show until you click Clear.",
+                        symbol: "eraser",
+                        color: .orange
+                    )
+                }
+
+                Toggle(isOn: $state.pencilOnlyMode) {
+                    SettingsRowLabel(
+                        title: "Apple Pencil / Stylus Only (All Displays)",
+                        subtitle: state.pencilOnlyMode
+                            ? "All displays strictly accept Apple Pencil / stylus strokes; mouse & trackpad clicks are ignored."
+                            : "Automatic Sticky Pencil Lock stays engaged per-display after Pencil use (even when lifted outside hover) until you glide your Mac mouse/trackpad.",
+                        symbol: "applepencil.and.scribble",
+                        color: .purple
+                    )
+                }
+
+                Toggle(isOn: Binding(
+                    get: { state.isToolbarVisible },
+                    set: { state.setToolbarVisible($0) }
+                )) {
+                    SettingsRowLabel(
+                        title: "Show Floating Toolbar",
+                        subtitle: "Off by default on activation. Toggle anytime with \(state.shortcut(for: .toggleToolbar).displayString) or the menu bar.",
+                        symbol: "dock.rectangle",
+                        color: .teal
+                    )
+                }
+            }
+
             Section("Pen") {
                 HStack {
                     SettingsRowLabel(title: "Default Color", symbol: "paintpalette", color: .pink)
@@ -825,8 +880,20 @@ private struct ToolsSettingsPane: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+        .formStyle(.grouped)
+    }
+}
 
-            Section("Board") {
+// MARK: - Whiteboard Pane
+
+private struct WhiteboardSettingsPane: View {
+    @Bindable var state: SessionState
+    @State private var editingPaletteMode: BoardMode = .whiteboard
+
+    var body: some View {
+        Form {
+            Section("Backdrop & Pattern") {
                 HStack {
                     SettingsRowLabel(
                         title: "Default Board Backdrop",
@@ -866,57 +933,9 @@ private struct ToolsSettingsPane: View {
                     SettingsRowLabel(title: "Background Pattern", symbol: "grid", color: .teal)
                 }
                 .pickerStyle(.segmented)
+            }
 
-                Toggle(isOn: $state.whiteboardAutoSaveEnabled) {
-                    SettingsRowLabel(
-                        title: "Auto-Save Whiteboards (.wb)",
-                        subtitle: "Automatically preserves every whiteboard session as a Tissue Box .wb file with no prompts.",
-                        symbol: "externaldrive.badge.checkmark",
-                        color: .green
-                    )
-                }
-
-                HStack {
-                    HStack(alignment: .top, spacing: 10) {
-                        SettingsIconBadge(symbol: "folder", color: .blue)
-                            .padding(.top, 1)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Whiteboards Folder")
-                            Text(state.resolvedWhiteboardSaveDirectoryURL.path)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        let panel = NSOpenPanel()
-                        panel.title = "Choose Whiteboards Auto-Save Folder"
-                        panel.prompt = "Select Folder"
-                        panel.canChooseFiles = false
-                        panel.canChooseDirectories = true
-                        panel.canCreateDirectories = true
-                        panel.allowsMultipleSelection = false
-                        panel.directoryURL = state.resolvedWhiteboardSaveDirectoryURL
-                        if panel.runModal() == .OK, let url = panel.url {
-                            state.whiteboardSaveDirectoryPath = url.path
-                        }
-                    } label: {
-                        Label("Choose…", systemImage: "folder.badge.gearshape")
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button {
-                        let dir = state.resolvedWhiteboardSaveDirectoryURL
-                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(dir)
-                    } label: {
-                        Label("Reveal", systemImage: "arrow.up.forward.app")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
+            Section("Color Palettes") {
                 VStack(alignment: .leading, spacing: 8) {
                     let palette = state.palette(for: editingPaletteMode)
                     HStack {
@@ -1007,6 +1026,58 @@ private struct ToolsSettingsPane: View {
                     }
                 }
             }
+
+            Section("Auto-Save & Files") {
+                Toggle(isOn: $state.whiteboardAutoSaveEnabled) {
+                    SettingsRowLabel(
+                        title: "Auto-Save Whiteboards (.wb)",
+                        subtitle: "Automatically preserves every whiteboard session as a Tissue Box .wb file with no prompts.",
+                        symbol: "externaldrive.badge.checkmark",
+                        color: .green
+                    )
+                }
+
+                HStack {
+                    HStack(alignment: .top, spacing: 10) {
+                        SettingsIconBadge(symbol: "folder", color: .blue)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Whiteboards Folder")
+                            Text(state.resolvedWhiteboardSaveDirectoryURL.path)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        let panel = NSOpenPanel()
+                        panel.title = "Choose Whiteboards Auto-Save Folder"
+                        panel.prompt = "Select Folder"
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.canCreateDirectories = true
+                        panel.allowsMultipleSelection = false
+                        panel.directoryURL = state.resolvedWhiteboardSaveDirectoryURL
+                        if panel.runModal() == .OK, let url = panel.url {
+                            state.whiteboardSaveDirectoryPath = url.path
+                        }
+                    } label: {
+                        Label("Choose…", systemImage: "folder.badge.gearshape")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        let dir = state.resolvedWhiteboardSaveDirectoryURL
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(dir)
+                    } label: {
+                        Label("Reveal", systemImage: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear {
@@ -1064,6 +1135,11 @@ private struct KeystrokesSettingsPane: View {
                                 .foregroundStyle(.green)
                         }
                     }
+
+                    SettingsPermissionExplanation(
+                        whyNeeded: "macOS requires Accessibility access so ScreenScribble can see which keys you press while typing in other apps (like VS Code, Terminal, or your browser) and display them in the floating HUD. Password fields are always hidden automatically.",
+                        ifNotGranted: "Show Keystrokes will not appear when you type in other apps. Annotations, Whiteboard, Camera Overlays, Virtual Screen, and Screen Recording still work normally."
+                    )
 
                     if !keystrokeMonitor.hasPermission {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1503,47 +1579,54 @@ private struct CameraSettingsPane: View {
                     )
                 }
 
-                HStack {
-                    HStack(alignment: .top, spacing: 10) {
-                        SettingsIconBadge(
-                            symbol: "camera.aperture",
-                            color: cameraCaptureManager.hasPermission ? .green : (cameraCaptureManager.isPermissionDenied ? .orange : .secondary)
-                        )
-                        .padding(.top, 1)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Camera Access")
-                            if cameraCaptureManager.hasPermission {
-                                Text("Granted — cameras shut off completely when hidden (0% idle CPU).")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
-                            } else if cameraCaptureManager.isPermissionDenied {
-                                Text("Denied — enable ScreenScribble in System Settings → Privacy & Security → Camera.")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            } else {
-                                Text("Prompted only when you enable Camera Overlays.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        HStack(alignment: .top, spacing: 10) {
+                            SettingsIconBadge(
+                                symbol: "camera.aperture",
+                                color: cameraCaptureManager.hasPermission ? .green : (cameraCaptureManager.isPermissionDenied ? .orange : .secondary)
+                            )
+                            .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Camera Access")
+                                if cameraCaptureManager.hasPermission {
+                                    Text("Granted — cameras shut off completely when hidden (0% idle CPU).")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                } else if cameraCaptureManager.isPermissionDenied {
+                                    Text("Denied — enable ScreenScribble in System Settings → Privacy & Security → Camera.")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text("Prompted only when you enable Camera Overlays.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
-                    }
-                    Spacer()
-                    if cameraCaptureManager.hasPermission {
-                        Image(systemName: "checkmark.seal.fill")
-                            .foregroundStyle(.green)
-                    } else if cameraCaptureManager.isPermissionDenied {
-                        Button("Open Camera Settings…") {
-                            cameraCaptureManager.openCameraPrivacySettings()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    } else {
-                        Button("Grant Access") {
-                            Task {
-                                _ = await cameraCaptureManager.requestAccessIfNeeded()
+                        Spacer()
+                        if cameraCaptureManager.hasPermission {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(.green)
+                        } else if cameraCaptureManager.isPermissionDenied {
+                            Button("Open Camera Settings…") {
+                                cameraCaptureManager.openCameraPrivacySettings()
                             }
+                            .buttonStyle(.borderedProminent)
+                        } else {
+                            Button("Grant Access") {
+                                Task {
+                                    _ = await cameraCaptureManager.requestAccessIfNeeded()
+                                }
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
                     }
+
+                    SettingsPermissionExplanation(
+                        whyNeeded: "Lets ScreenScribble read live video from your Mac's webcam, USB camera, or iPhone (Continuity Camera) only while Camera Overlays are turned on.",
+                        ifNotGranted: "Floating Camera Overlays will stay blank and cannot show your video feed. Annotations, Whiteboard, Keystrokes, Virtual Screen, and Screen Recording (without webcam PiP) still work normally."
+                    )
                 }
 
                 if let error = cameraCaptureManager.lastErrorMessage, state.showCameraOverlay {
@@ -2197,20 +2280,64 @@ private struct RecordingSettingsPane: View {
             }
 
             Section("Permissions") {
-                HStack {
-                    SettingsRowLabel(
-                        title: "Screen & System Audio Recording",
-                        subtitle: recordingManager.hasScreenRecordingPermission
-                            ? "Permission granted — ready to record."
-                            : "Requested only when you start recording (never needed for annotations or OBS).",
-                        symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
-                        color: recordingManager.hasScreenRecordingPermission ? .green : .orange
-                    )
-                    Spacer()
-                    Button("Open Settings…") {
-                        recordingManager.openScreenRecordingSettings()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        SettingsRowLabel(
+                            title: "Screen & System Audio Recording",
+                            subtitle: recordingManager.hasScreenRecordingPermission
+                                ? "Granted — ready to capture your display and desktop audio."
+                                : "Requested only when you start recording (never needed for annotations or OBS).",
+                            symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
+                            color: recordingManager.hasScreenRecordingPermission ? .green : .orange
+                        )
+                        Spacer()
+                        if recordingManager.hasScreenRecordingPermission {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Button("Open Settings…") {
+                                recordingManager.openScreenRecordingSettings()
+                            }
+                            .controlSize(.small)
+                        }
                     }
-                    .controlSize(.small)
+
+                    SettingsPermissionExplanation(
+                        whyNeeded: "macOS requires this permission so ScreenScribble's built-in recorder can capture pixels from your screen (including annotations, keystrokes, and camera overlays) and save desktop/app audio to video.",
+                        ifNotGranted: "Built-in Screen Recording cannot start. Annotations, Whiteboard, Keystrokes, Camera Overlays, and Virtual Screen (including recording with OBS) still work normally."
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    let micGranted = recordingManager.microphoneAuthorizationStatus == .authorized
+                    let micDenied = recordingManager.microphoneAuthorizationStatus == .denied || recordingManager.microphoneAuthorizationStatus == .restricted
+                    HStack {
+                        SettingsRowLabel(
+                            title: "Microphone Access (Optional)",
+                            subtitle: micGranted
+                                ? "Granted — your voice will be recorded when Capture Microphone is enabled."
+                                : (micDenied
+                                   ? "Denied — enable ScreenScribble in System Settings → Privacy & Security → Microphone."
+                                   : "Prompted only if you turn on Capture Microphone and start recording."),
+                            symbol: micGranted ? "mic.fill" : "mic",
+                            color: micGranted ? .green : (micDenied ? .orange : .secondary)
+                        )
+                        Spacer()
+                        if micGranted {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Button("Open Settings…") {
+                                recordingManager.openMicrophoneSettings()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    SettingsPermissionExplanation(
+                        whyNeeded: "Lets ScreenScribble record your voice narration alongside your screen video when Capture Microphone is turned on.",
+                        ifNotGranted: "Screen video and system audio still record normally, but your microphone / voice narration will not be captured."
+                    )
                 }
 
                 HStack {

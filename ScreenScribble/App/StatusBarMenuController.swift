@@ -1,0 +1,939 @@
+import AppKit
+import Carbon.HIToolbox
+import Observation
+
+/// Native AppKit `NSStatusItem` + `NSMenu` controller so every menu option, toggle, and submenu
+/// renders crisp macOS SF Symbol icons (`NSMenuItem.image`), works with zero idle CPU, and never
+/// collapses open submenus while screen recording is active.
+@MainActor
+final class StatusBarMenuController: NSObject, NSMenuDelegate {
+    private unowned let controller: AppController
+    private var statusItem: NSStatusItem?
+    private let menu = NSMenu()
+    private var menuActions: [@MainActor () -> Void] = []
+    private var isObservingIcon = false
+
+    init(controller: AppController) {
+        self.controller = controller
+        super.init()
+
+        // Never attach to the system menu bar during automated XCTest host runs.
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        menu.delegate = self
+        menu.autoenablesItems = false
+        item.menu = menu
+        self.statusItem = item
+
+        updateStatusIcon()
+        startObservingStatusIcon()
+    }
+
+    // MARK: - Live Status Bar Icon Observation
+
+    private func startObservingStatusIcon() {
+        guard !isObservingIcon else { return }
+        isObservingIcon = true
+        observeNextStatusIconChange()
+    }
+
+    private func observeNextStatusIconChange() {
+        withObservationTracking {
+            _ = controller.recordingManager.isRecording
+            _ = controller.state.menuBarSymbolName
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateStatusIcon()
+                self.observeNextStatusIconChange()
+            }
+        }
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        if controller.recordingManager.isRecording {
+            let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
+            if let img = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")?
+                .withSymbolConfiguration(config) {
+                img.isTemplate = false
+                button.image = img
+            }
+        } else {
+            if let img = NSImage(systemSymbolName: controller.state.menuBarSymbolName, accessibilityDescription: "ScreenScribble") {
+                img.isTemplate = true
+                button.image = img
+            }
+        }
+        button.title = ""
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuWillOpen(_ menu: NSMenu) {
+        controller.updateManager.checkIfStale()
+        controller.state.refreshConnectedDisplays()
+        controller.windowManager.cameraCaptureManager.refreshDevices()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        rebuildMenu(menu)
+    }
+
+    // MARK: - Menu Construction
+
+    /// Builds the full menu tree (exposed internally so unit tests can verify icons & structure).
+    func rebuildMenu(_ root: NSMenu) {
+        root.removeAllItems()
+        menuActions.removeAll()
+
+        let state = controller.state
+        let recManager = controller.recordingManager
+        let cameraManager = controller.windowManager.cameraCaptureManager
+        let vdManager = controller.virtualDisplayManager
+        let toolsEnabled = state.isAppEnabled
+
+        // 1. Master power switch
+        root.addItem(makeItem(
+            title: toolsEnabled ? "Deactivate Tools" : "Activate Tools",
+            symbol: toolsEnabled ? "power.circle.fill" : "power.circle",
+            action: { [controller] in
+                controller.setAppEnabled(!controller.state.isAppEnabled)
+            }
+        ))
+
+        root.addItem(.separator())
+
+        // 2. Quick toggles
+        root.addItem(makeItem(
+            title: state.isOverlayVisible ? "Hide Annotations" : "Start Annotating",
+            symbol: state.isOverlayVisible ? "eye.slash" : "pencil.and.outline",
+            shortcut: state.shortcut(for: .toggleOverlay),
+            isEnabled: toolsEnabled,
+            action: { [state] in state.toggleOverlay() }
+        ))
+
+        root.addItem(makeItem(
+            title: "Show Keystrokes",
+            symbol: "command.square",
+            shortcut: state.shortcut(for: .toggleKeystrokes),
+            isOn: state.showKeystrokes,
+            isEnabled: toolsEnabled,
+            action: { [state] in state.showKeystrokes.toggle() }
+        ))
+
+        root.addItem(makeItem(
+            title: "Show Camera Overlay",
+            symbol: "video",
+            shortcut: state.shortcut(for: .toggleCamera),
+            isOn: state.showCameraOverlay,
+            isEnabled: toolsEnabled,
+            action: { [state] in state.showCameraOverlay.toggle() }
+        ))
+
+        root.addItem(makeItem(
+            title: recordingButtonTitle(manager: recManager),
+            symbol: recManager.isRecording ? "stop.circle.fill" : "record.circle",
+            shortcut: state.shortcut(for: .toggleRecording),
+            isEnabled: toolsEnabled && !recManager.isBusy,
+            action: { [controller] in controller.toggleRecording() }
+        ))
+
+        root.addItem(.separator())
+
+        // 3. Tool submenus
+        root.addItem(buildAnnotationsSubmenu(state: state, isEnabled: toolsEnabled))
+        root.addItem(buildRecordingSubmenu(state: state, recManager: recManager, isEnabled: toolsEnabled))
+        root.addItem(buildCamerasSubmenu(state: state, cameraManager: cameraManager, isEnabled: toolsEnabled))
+        root.addItem(buildVirtualScreenSubmenu(state: state, vdManager: vdManager, isEnabled: toolsEnabled))
+
+        root.addItem(.separator())
+
+        // 4. Diagnostics & feedback
+        root.addItem(makeItem(
+            title: "Debug Mode",
+            symbol: "ladybug",
+            isOn: state.diagnosticLoggingEnabled,
+            action: { [state] in state.diagnosticLoggingEnabled.toggle() }
+        ))
+
+        if state.diagnosticLoggingEnabled {
+            root.addItem(makeItem(
+                title: "Reveal Debug Log…",
+                symbol: "doc.text.magnifyingglass",
+                action: { DiagnosticLogger.shared.revealLogInFinder() }
+            ))
+        }
+
+        root.addItem(makeItem(
+            title: "Report an Issue…",
+            symbol: "exclamationmark.bubble",
+            action: { DiagnosticLogger.openNewGitHubIssue() }
+        ))
+
+        root.addItem(.separator())
+
+        // 5. App controls
+        root.addItem(makeItem(
+            title: controller.updateManager.menuItemTitle,
+            symbol: controller.updateManager.availableRelease != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath",
+            isEnabled: !controller.updateManager.isBusy,
+            action: { [controller] in
+                controller.updaterWindowController.present(updateManager: controller.updateManager)
+                if let release = controller.updateManager.availableRelease {
+                    Task {
+                        await controller.updateManager.installAndRelaunch(release)
+                    }
+                } else {
+                    Task {
+                        await controller.updateManager.checkForUpdates(userInitiated: true)
+                    }
+                }
+            }
+        ))
+
+        root.addItem(makeItem(
+            title: "Settings…",
+            symbol: "gearshape",
+            shortcut: state.shortcut(for: .openSettings),
+            action: { [controller] in
+                controller.openSettingsWindow()
+            }
+        ))
+
+        root.addItem(makeItem(
+            title: "Restart ScreenScribble",
+            symbol: "arrow.clockwise",
+            action: { [controller] in
+                if controller.recordingManager.isRecording {
+                    Task { @MainActor in
+                        await controller.recordingManager.stopRecording()
+                        controller.virtualDisplayManager.disable()
+                        AppRelauncher.relaunch()
+                    }
+                } else {
+                    controller.virtualDisplayManager.disable()
+                    AppRelauncher.relaunch()
+                }
+            }
+        ))
+
+        root.addItem(makeItem(
+            title: "Quit ScreenScribble",
+            symbol: "power",
+            shortcut: state.shortcut(for: .quit),
+            action: { [controller] in
+                controller.quitApplication()
+            }
+        ))
+    }
+
+    // MARK: - Submenu Builders
+
+    private func buildAnnotationsSubmenu(state: SessionState, isEnabled: Bool) -> NSMenuItem {
+        let title = state.isOverlayVisible ? "Annotations (\(state.activeTool.title))" : "Annotations"
+        return makeSubmenuItem(title: title, symbol: "paintbrush.pointed", isEnabled: isEnabled) { submenu in
+            submenu.addItem(makeItem(
+                title: state.isOverlayVisible ? "Hide Annotations" : "Start Annotating",
+                symbol: state.isOverlayVisible ? "eye.slash" : "pencil.and.outline",
+                shortcut: state.shortcut(for: .toggleOverlay),
+                action: { [state] in state.toggleOverlay() }
+            ))
+
+            submenu.addItem(.separator())
+
+            // Tool picker
+            submenu.addItem(makeSubmenuItem(title: "Tool: \(state.activeTool.title)", symbol: state.activeTool.symbolName) { toolMenu in
+                for tool in AnnotationTool.allCases where !(state.boardMode != .transparent && tool == .focus) {
+                    toolMenu.addItem(makeItem(
+                        title: tool.title,
+                        symbol: tool.symbolName,
+                        shortcut: state.shortcut(for: ShortcutAction.action(for: tool)),
+                        isOn: state.activeTool == tool,
+                        action: { [state] in
+                            if tool == .focus {
+                                state.toggleFocus(ensureVisible: true)
+                            } else {
+                                state.selectTool(tool, ensureVisible: true)
+                            }
+                        }
+                    ))
+                }
+            })
+
+            // Pen / Board Color picker with colored dot icons
+            let colorTitle = state.boardMode == .transparent
+                ? "Pen Color: \(state.penColor.title)"
+                : "Board Pen Color: \(state.activeBoardPenColor.name)"
+            submenu.addItem(makeSubmenuItem(title: colorTitle, symbol: "paintpalette") { colorMenu in
+                if state.boardMode == .transparent {
+                    for (index, color) in PenColor.allCases.enumerated() {
+                        let item = makeItem(
+                            title: color.title,
+                            customImage: Self.colorSwatchImage(color.nsColor),
+                            keyEquivalent: "\(index + 1)",
+                            keyModifiers: [],
+                            isOn: state.penColor == color,
+                            action: { [state] in state.penColor = color }
+                        )
+                        colorMenu.addItem(item)
+                    }
+                } else {
+                    for (index, color) in state.boardPalette.enumerated() {
+                        let item = makeItem(
+                            title: color.name,
+                            customImage: Self.colorSwatchImage(color.nsColor),
+                            keyEquivalent: "\(index + 1)",
+                            keyModifiers: [],
+                            isOn: state.selectedBoardPaletteIndex == index,
+                            action: { [state] in state.selectedBoardPaletteIndex = index }
+                        )
+                        colorMenu.addItem(item)
+                    }
+                }
+            })
+
+            // Pen Width
+            submenu.addItem(makeSubmenuItem(
+                title: "Pen Width: \(state.penWidth.title) (\(state.penWidth.displayPoints))",
+                symbol: "scribble.variable"
+            ) { widthMenu in
+                for width in PenWidth.allCases {
+                    widthMenu.addItem(makeItem(
+                        title: "\(width.title) (\(width.displayPoints))",
+                        symbol: "line.diagonal",
+                        isOn: state.penWidth == width,
+                        action: { [state] in state.penWidth = width }
+                    ))
+                }
+                widthMenu.addItem(.separator())
+                widthMenu.addItem(makeItem(
+                    title: "Increase Width",
+                    symbol: "plus",
+                    keyEquivalent: "+",
+                    keyModifiers: [],
+                    isEnabled: state.penWidth != .thick,
+                    action: { [state] in state.increasePenWidth() }
+                ))
+                widthMenu.addItem(makeItem(
+                    title: "Decrease Width",
+                    symbol: "minus",
+                    keyEquivalent: "-",
+                    keyModifiers: [],
+                    isEnabled: state.penWidth != .thin,
+                    action: { [state] in state.decreasePenWidth() }
+                ))
+            })
+
+            // Board / Whiteboard submenu
+            submenu.addItem(makeSubmenuItem(title: "Board: \(state.boardMode.title)", symbol: "rectangle.on.rectangle") { boardMenu in
+                boardMenu.addItem(makeItem(
+                    title: state.boardMode == .transparent ? "Enable \(state.preferredBoardStyle.title)" : "Hide Board (Transparent)",
+                    symbol: state.boardMode == .transparent ? "rectangle.fill" : "rectangle.dashed",
+                    shortcut: state.shortcut(for: .toggleBoard),
+                    action: { [state] in
+                        if !state.isOverlayVisible {
+                            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
+                        } else {
+                            state.toggleBoardMode()
+                        }
+                    }
+                ))
+
+                boardMenu.addItem(.separator())
+
+                for mode in BoardMode.allCases {
+                    boardMenu.addItem(makeItem(
+                        title: mode.title,
+                        symbol: mode.symbolName,
+                        isOn: state.boardMode == mode,
+                        action: { [state] in state.setBoardMode(mode, ensureVisible: true) }
+                    ))
+                }
+
+                boardMenu.addItem(.separator())
+
+                boardMenu.addItem(makeSubmenuItem(
+                    title: "Background Pattern: \(state.boardPattern.title)",
+                    symbol: state.boardPattern.symbolName
+                ) { patternMenu in
+                    patternMenu.addItem(makeItem(
+                        title: "Cycle Pattern",
+                        symbol: "arrow.triangle.2.circlepath",
+                        shortcut: state.shortcut(for: .cycleBoardPattern),
+                        isEnabled: state.boardMode != .transparent,
+                        action: { [state] in state.cycleBoardPattern() }
+                    ))
+                    patternMenu.addItem(.separator())
+                    for pattern in BoardPattern.allCases {
+                        patternMenu.addItem(makeItem(
+                            title: pattern.title,
+                            symbol: pattern.symbolName,
+                            isOn: state.boardPattern == pattern,
+                            action: { [state] in state.boardPattern = pattern }
+                        ))
+                    }
+                })
+
+                boardMenu.addItem(.separator())
+
+                boardMenu.addItem(makeItem(
+                    title: "Capture Scene",
+                    symbol: "camera.viewfinder",
+                    shortcut: state.shortcut(for: .captureScene),
+                    isEnabled: state.boardMode != .transparent,
+                    action: { [state] in state.captureBoardScene() }
+                ))
+
+                if !state.boardScenes.isEmpty {
+                    boardMenu.addItem(makeSubmenuItem(title: "Scenes (\(state.boardScenes.count))", symbol: "rectangle.stack") { scenesMenu in
+                        for scene in state.boardScenes {
+                            scenesMenu.addItem(makeItem(
+                                title: scene.name,
+                                symbol: "photo",
+                                action: { [state] in state.navigateToBoardScene(id: scene.id) }
+                            ))
+                        }
+                        scenesMenu.addItem(.separator())
+                        scenesMenu.addItem(makeSubmenuItem(title: "Delete Scene", symbol: "trash") { deleteMenu in
+                            for scene in state.boardScenes {
+                                deleteMenu.addItem(makeItem(
+                                    title: scene.name,
+                                    symbol: "trash",
+                                    action: { [state] in state.deleteBoardScene(id: scene.id) }
+                                ))
+                            }
+                        })
+                    })
+                }
+
+                boardMenu.addItem(.separator())
+
+                boardMenu.addItem(makeItem(
+                    title: "Save Whiteboard As (.wb)…",
+                    symbol: "square.and.arrow.down",
+                    isEnabled: state.hasBoardStrokes,
+                    action: { [state] in state.saveWhiteboardAsPDF() }
+                ))
+
+                boardMenu.addItem(makeItem(
+                    title: "Open Whiteboards Folder…",
+                    symbol: "folder",
+                    action: { [controller] in controller.openWhiteboardsFolder() }
+                ))
+
+                boardMenu.addItem(makeItem(
+                    title: "Clear Whiteboard",
+                    symbol: "trash",
+                    isEnabled: state.hasBoardStrokes,
+                    action: { [state] in state.clearWhiteboard() }
+                ))
+            })
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeItem(
+                title: "Show Floating Toolbar",
+                symbol: "dock.rectangle",
+                shortcut: state.shortcut(for: .toggleToolbar),
+                isOn: state.isToolbarVisible,
+                action: { [state] in state.setToolbarVisible(!state.isToolbarVisible) }
+            ))
+
+            submenu.addItem(makeSubmenuItem(
+                title: "Displays (\(state.enabledDisplayCount)/\(state.connectedDisplays.count))",
+                symbol: "display.2"
+            ) { displaysMenu in
+                for display in state.connectedDisplays {
+                    displaysMenu.addItem(makeItem(
+                        title: display.name,
+                        symbol: "display",
+                        isOn: state.isDisplayEnabled(display.id),
+                        action: { [state] in
+                            state.setDisplayEnabled(!state.isDisplayEnabled(display.id), for: display.id)
+                        }
+                    ))
+                }
+                if !state.excludedDisplayIDs.isEmpty {
+                    displaysMenu.addItem(.separator())
+                    displaysMenu.addItem(makeItem(
+                        title: "Enable All Displays",
+                        symbol: "checkmark.circle",
+                        action: { [state] in state.enableAllDisplays() }
+                    ))
+                }
+            })
+
+            submenu.addItem(makeItem(
+                title: "Clear Canvas",
+                symbol: "trash",
+                shortcut: state.shortcut(for: .clearCanvas),
+                isEnabled: state.hasStrokes,
+                action: { [state] in state.clearCanvas() }
+            ))
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeItem(
+                title: "Sharpie: Persistent Strokes",
+                symbol: "highlighter",
+                isOn: state.sharpiePersistent,
+                action: { [state] in state.sharpiePersistent.toggle() }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Auto-Clear on Hide",
+                symbol: "eraser",
+                isOn: state.autoClearOnHide,
+                action: { [state] in state.autoClearOnHide.toggle() }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Apple Pencil / Stylus Only",
+                symbol: "applepencil.and.scribble",
+                isOn: state.pencilOnlyMode,
+                action: { [state] in state.pencilOnlyMode.toggle() }
+            ))
+        }
+    }
+
+    private func buildRecordingSubmenu(
+        state: SessionState,
+        recManager: ScreenRecordingManager,
+        isEnabled: Bool
+    ) -> NSMenuItem {
+        let title = recManager.isRecording ? "Screen Recording (Active)" : "Screen Recording"
+        let locked = recManager.isRecording || recManager.isBusy
+        return makeSubmenuItem(
+            title: title,
+            symbol: recManager.isRecording ? "record.circle.fill" : "record.circle",
+            isEnabled: isEnabled
+        ) { submenu in
+            submenu.addItem(makeItem(
+                title: recordingButtonTitle(manager: recManager),
+                symbol: recManager.isRecording ? "stop.circle.fill" : "record.circle",
+                shortcut: state.shortcut(for: .toggleRecording),
+                isEnabled: !recManager.isBusy,
+                action: { [controller] in controller.toggleRecording() }
+            ))
+
+            if recManager.isRecording {
+                if let display = recManager.activeDisplayName, let res = recManager.activeResolutionLabel {
+                    submenu.addItem(makeInfoItem(title: "\(display) · \(res)", symbol: "info.circle"))
+                }
+            } else if let error = recManager.lastError {
+                submenu.addItem(makeInfoItem(title: error, symbol: "exclamationmark.triangle"))
+            }
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeSubmenuItem(
+                title: "Target Display: \(recordingTargetDisplayLabel(state: state))",
+                symbol: "display",
+                isEnabled: !locked
+            ) { targetMenu in
+                targetMenu.addItem(makeItem(
+                    title: "Auto (Virtual Screen / Active Display)",
+                    symbol: "sparkles",
+                    isOn: state.recordingTargetDisplayID.isEmpty,
+                    action: { [state] in state.recordingTargetDisplayID = "" }
+                ))
+                if !state.connectedDisplays.isEmpty {
+                    targetMenu.addItem(.separator())
+                    for display in state.connectedDisplays {
+                        targetMenu.addItem(makeItem(
+                            title: "\(display.name) (\(display.width) × \(display.height))",
+                            symbol: "display",
+                            isOn: state.recordingTargetDisplayID == display.id,
+                            action: { [state] in state.recordingTargetDisplayID = display.id }
+                        ))
+                    }
+                }
+            })
+
+            submenu.addItem(makeSubmenuItem(
+                title: "Resolution: \(state.recordingResolutionScale.shortTitle)",
+                symbol: "sparkles.tv",
+                isEnabled: !locked
+            ) { resMenu in
+                for scale in RecordingResolutionScale.allCases {
+                    resMenu.addItem(makeItem(
+                        title: scale.title,
+                        symbol: "sparkles.tv",
+                        isOn: state.recordingResolutionScale == scale,
+                        action: { [state] in state.recordingResolutionScale = scale }
+                    ))
+                }
+            })
+
+            submenu.addItem(makeSubmenuItem(
+                title: "Color: \(state.recordingColorProfile.shortTitle)",
+                symbol: "paintpalette",
+                isEnabled: !locked
+            ) { colorMenu in
+                for profile in RecordingColorProfile.allCases {
+                    colorMenu.addItem(makeItem(
+                        title: profile.title,
+                        symbol: "paintpalette",
+                        isOn: state.recordingColorProfile == profile,
+                        action: { [state] in state.recordingColorProfile = profile }
+                    ))
+                }
+            })
+
+            submenu.addItem(makeSubmenuItem(
+                title: "Quality: \(state.recordingQuality.shortTitle)",
+                symbol: "dial.high",
+                isEnabled: !locked
+            ) { qualityMenu in
+                for quality in RecordingQuality.allCases {
+                    qualityMenu.addItem(makeItem(
+                        title: quality.title,
+                        symbol: "dial.high",
+                        isOn: state.recordingQuality == quality,
+                        action: { [state] in state.recordingQuality = quality }
+                    ))
+                }
+            })
+
+            submenu.addItem(makeItem(
+                title: "Auto 720p HiDPI (2K) Virtual Screen",
+                symbol: "aspectratio",
+                isOn: state.recordingAutoEnable720pHiDPI,
+                isEnabled: !locked,
+                action: { [state] in state.recordingAutoEnable720pHiDPI.toggle() }
+            ))
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeItem(
+                title: "System Audio",
+                symbol: "speaker.wave.2",
+                isOn: state.recordSystemAudio,
+                isEnabled: !locked,
+                action: { [state] in state.recordSystemAudio.toggle() }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Microphone",
+                symbol: "mic",
+                isOn: state.recordMicrophone,
+                isEnabled: !locked,
+                action: { [state] in state.recordMicrophone.toggle() }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Hide Toolbar in Recording",
+                symbol: "dock.rectangle",
+                isOn: state.recordingHideToolbar,
+                isEnabled: !locked,
+                action: { [state] in state.recordingHideToolbar.toggle() }
+            ))
+
+            submenu.addItem(.separator())
+
+            if recManager.lastRecordingURL != nil {
+                submenu.addItem(makeItem(
+                    title: "Reveal Last Recording…",
+                    symbol: "film",
+                    action: { [recManager] in recManager.revealLastRecording() }
+                ))
+            }
+
+            submenu.addItem(makeItem(
+                title: "Open Recordings Folder…",
+                symbol: "folder",
+                action: { [controller] in controller.openRecordingsFolder() }
+            ))
+        }
+    }
+
+    private func buildCamerasSubmenu(
+        state: SessionState,
+        cameraManager: CameraCaptureManager,
+        isEnabled: Bool
+    ) -> NSMenuItem {
+        let total = cameraManager.availableDevices.count
+        let enabledCount = cameraManager.availableDevices.filter { state.isCameraEnabled($0.id) }.count
+        let title = total > 0 ? "Cameras (\(enabledCount)/\(total))" : "Cameras"
+
+        return makeSubmenuItem(title: title, symbol: "video.circle", isEnabled: isEnabled) { submenu in
+            if cameraManager.availableDevices.isEmpty {
+                submenu.addItem(makeInfoItem(title: "No Cameras Connected", symbol: "video.slash"))
+            } else {
+                for device in cameraManager.availableDevices {
+                    let deviceEnabled = state.isCameraEnabled(device.id)
+                    submenu.addItem(makeItem(
+                        title: device.name,
+                        symbol: "video",
+                        isOn: deviceEnabled,
+                        action: { [state] in
+                            let newValue = !state.isCameraEnabled(device.id)
+                            state.setCameraEnabled(newValue, for: device.id)
+                            if newValue && !state.showCameraOverlay {
+                                state.showCameraOverlay = true
+                            }
+                        }
+                    ))
+                }
+
+                submenu.addItem(.separator())
+
+                for device in cameraManager.availableDevices {
+                    let deviceProfile = state.profile(for: device.id)
+                    submenu.addItem(makeSubmenuItem(title: device.name, symbol: "slider.horizontal.3") { camMenu in
+                        camMenu.addItem(makeItem(
+                            title: "Cycle Corner",
+                            symbol: "pip.swap",
+                            action: { [state] in state.cycleCameraPosition(for: device.id) }
+                        ))
+
+                        let posTitle = "Smart Position: \(deviceProfile.customOrigin == nil ? deviceProfile.position.title : "Custom")"
+                        camMenu.addItem(makeSubmenuItem(title: posTitle, symbol: "rectangle.inset.bottomright.filled") { posMenu in
+                            for pos in CameraSmartPosition.allCases {
+                                posMenu.addItem(makeItem(
+                                    title: pos.title,
+                                    symbol: "rectangle.inset.filled",
+                                    isOn: deviceProfile.customOrigin == nil && deviceProfile.position == pos,
+                                    action: { [state] in state.snapCamera(device.id, to: pos) }
+                                ))
+                            }
+                        })
+
+                        camMenu.addItem(makeSubmenuItem(title: "Edge Style: \(deviceProfile.edgeStyle.title)", symbol: "square.on.square") { styleMenu in
+                            for style in CameraEdgeStyle.allCases {
+                                styleMenu.addItem(makeItem(
+                                    title: style.title,
+                                    symbol: "square.on.square",
+                                    isOn: deviceProfile.edgeStyle == style,
+                                    action: { [state] in
+                                        var updated = state.profile(for: device.id)
+                                        updated.edgeStyle = style
+                                        state.setProfile(updated, for: device.id)
+                                    }
+                                ))
+                            }
+                        })
+
+                        camMenu.addItem(makeSubmenuItem(title: "Aspect Ratio: \(deviceProfile.aspectRatio.title)", symbol: "aspectratio") { ratioMenu in
+                            for ratio in CameraAspectRatio.allCases {
+                                ratioMenu.addItem(makeItem(
+                                    title: ratio.title,
+                                    symbol: "aspectratio",
+                                    isOn: deviceProfile.aspectRatio == ratio,
+                                    action: { [state] in
+                                        var updated = state.profile(for: device.id)
+                                        updated.aspectRatio = ratio
+                                        state.setProfile(updated, for: device.id)
+                                    }
+                                ))
+                            }
+                        })
+
+                        camMenu.addItem(makeItem(
+                            title: "Mirror Horizontally",
+                            symbol: "arrow.left.and.right",
+                            isOn: deviceProfile.isMirrored,
+                            action: { [state] in
+                                var updated = state.profile(for: device.id)
+                                updated.isMirrored.toggle()
+                                state.setProfile(updated, for: device.id)
+                            }
+                        ))
+                    })
+                }
+            }
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeItem(
+                title: "Cycle All Camera Corners",
+                symbol: "pip.swap",
+                shortcut: state.shortcut(for: .cycleCameraPosition),
+                action: { [state] in state.cycleAllCameraPositions() }
+            ))
+        }
+    }
+
+    private func buildVirtualScreenSubmenu(
+        state: SessionState,
+        vdManager: VirtualDisplayManager,
+        isEnabled: Bool
+    ) -> NSMenuItem {
+        let title = vdManager.isActive ? "Virtual Screen (\(vdManager.activePreset.shortTitle))" : "Virtual Screen"
+        return makeSubmenuItem(title: title, symbol: "display", isEnabled: isEnabled) { submenu in
+            submenu.addItem(makeItem(
+                title: "Enable Virtual Screen",
+                symbol: "display",
+                isOn: vdManager.isActive,
+                action: { [state, vdManager] in
+                    if vdManager.isActive {
+                        vdManager.disable()
+                    } else {
+                        vdManager.enable(preset: state.virtualDisplayPreset, autoMirror: state.virtualDisplayAutoMirror)
+                    }
+                }
+            ))
+
+            if let status = vdManager.statusSummary {
+                submenu.addItem(makeInfoItem(title: status, symbol: "info.circle"))
+            }
+
+            if let error = vdManager.lastError {
+                submenu.addItem(makeInfoItem(title: error, symbol: "exclamationmark.triangle"))
+            }
+
+            submenu.addItem(.separator())
+
+            for preset in VirtualDisplayPreset.allCases {
+                submenu.addItem(makeItem(
+                    title: preset.menuTitle,
+                    symbol: "sparkles.tv",
+                    isOn: state.virtualDisplayPreset == preset,
+                    action: { [state, vdManager] in
+                        state.virtualDisplayPreset = preset
+                        if vdManager.isActive {
+                            vdManager.updatePreset(preset, autoMirror: state.virtualDisplayAutoMirror)
+                        }
+                    }
+                ))
+            }
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeItem(
+                title: "Auto-Mirror Mac Display",
+                symbol: "rectangle.on.rectangle",
+                isOn: state.virtualDisplayAutoMirror,
+                action: { [state, vdManager] in
+                    let newValue = !state.virtualDisplayAutoMirror
+                    state.virtualDisplayAutoMirror = newValue
+                    vdManager.setAutoMirror(newValue)
+                }
+            ))
+        }
+    }
+
+    // MARK: - NSMenuItem Factories
+
+    private func makeItem(
+        title: String,
+        symbol: String? = nil,
+        customImage: NSImage? = nil,
+        shortcut: KeyShortcut? = nil,
+        keyEquivalent: String? = nil,
+        keyModifiers: NSEvent.ModifierFlags? = nil,
+        isOn: Bool = false,
+        isEnabled: Bool = true,
+        action: @escaping @MainActor () -> Void
+    ) -> NSMenuItem {
+        let resolvedKey: String
+        let resolvedMods: NSEvent.ModifierFlags
+        if let shortcut {
+            resolvedKey = Self.menuKeyEquivalent(for: shortcut)
+            resolvedMods = Self.menuModifiers(for: shortcut)
+        } else {
+            resolvedKey = keyEquivalent ?? ""
+            resolvedMods = keyModifiers ?? []
+        }
+
+        let item = NSMenuItem(title: title, action: #selector(handleMenuAction(_:)), keyEquivalent: resolvedKey)
+        item.target = self
+        if !resolvedKey.isEmpty {
+            item.keyEquivalentModifierMask = resolvedMods
+        }
+        item.image = customImage ?? symbol.flatMap(Self.symbolImage(named:))
+        item.state = isOn ? .on : .off
+        item.isEnabled = isEnabled
+        item.tag = menuActions.count
+        menuActions.append(action)
+        return item
+    }
+
+    private func makeSubmenuItem(
+        title: String,
+        symbol: String,
+        isEnabled: Bool = true,
+        build: (NSMenu) -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = Self.symbolImage(named: symbol)
+        item.isEnabled = isEnabled
+        let submenu = NSMenu(title: title)
+        submenu.autoenablesItems = false
+        build(submenu)
+        item.submenu = submenu
+        return item
+    }
+
+    private func makeInfoItem(title: String, symbol: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = Self.symbolImage(named: symbol)
+        item.isEnabled = false
+        return item
+    }
+
+    @objc private func handleMenuAction(_ sender: NSMenuItem) {
+        let index = sender.tag
+        guard menuActions.indices.contains(index) else { return }
+        menuActions[index]()
+    }
+
+    // MARK: - Formatting & Image Helpers
+
+    private func recordingButtonTitle(manager: ScreenRecordingManager) -> String {
+        switch manager.state {
+        case .recording: return "Stop Recording"
+        case .starting: return "Starting Recording…"
+        case .stopping: return "Saving Recording…"
+        default: return "Start Recording"
+        }
+    }
+
+    private func recordingTargetDisplayLabel(state: SessionState) -> String {
+        if state.recordingTargetDisplayID.isEmpty {
+            return "Auto"
+        }
+        return state.connectedDisplays.first(where: { $0.id == state.recordingTargetDisplayID })?.name ?? "Auto"
+    }
+
+    private static func symbolImage(named name: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        image?.isTemplate = true
+        return image
+    }
+
+    private static func colorSwatchImage(_ color: NSColor) -> NSImage {
+        let size = NSSize(width: 12, height: 12)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let inset = rect.insetBy(dx: 1, dy: 1)
+            let path = NSBezierPath(ovalIn: inset)
+            color.setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.25).setStroke()
+            path.lineWidth = 0.8
+            path.stroke()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    private static func menuKeyEquivalent(for shortcut: KeyShortcut) -> String {
+        guard let equiv = shortcut.keyEquivalent else { return "" }
+        return String(equiv.character)
+    }
+
+    private static func menuModifiers(for shortcut: KeyShortcut) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if (shortcut.carbonModifiers & UInt32(cmdKey)) != 0 { flags.insert(.command) }
+        if (shortcut.carbonModifiers & UInt32(shiftKey)) != 0 { flags.insert(.shift) }
+        if (shortcut.carbonModifiers & UInt32(optionKey)) != 0 { flags.insert(.option) }
+        if (shortcut.carbonModifiers & UInt32(controlKey)) != 0 { flags.insert(.control) }
+        return flags
+    }
+}

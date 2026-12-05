@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import CoreMedia
@@ -306,6 +307,30 @@ struct ScreenRecordingTests {
         #expect(primaries == AVVideoColorPrimaries_ITU_R_709_2)
         #expect(transfer == AVVideoTransferFunction_ITU_R_709_2)
         #expect(matrix == AVVideoYCbCrMatrix_ITU_R_709_2)
+    }
+
+    @Test @MainActor func `status bar menu populates SF Symbol icons on every non-separator menu item`() {
+        let controller = AppController()
+        let menuController = StatusBarMenuController(controller: controller)
+        let menu = NSMenu()
+        menuController.rebuildMenu(menu)
+
+        #expect(!menu.items.isEmpty)
+
+        func verifyIcons(in targetMenu: NSMenu) {
+            for item in targetMenu.items where !item.isSeparatorItem {
+                #expect(item.image != nil, "Missing icon on menu item: \(item.title)")
+                if let sub = item.submenu {
+                    verifyIcons(in: sub)
+                }
+            }
+        }
+        verifyIcons(in: menu)
+
+        let titles = menu.items.map(\.title)
+        #expect(titles.contains("Deactivate Tools") || titles.contains("Activate Tools"))
+        #expect(titles.contains(where: { $0.hasPrefix("Annotations") }))
+        #expect(titles.contains(where: { $0.hasPrefix("Screen Recording") }))
     }
 
     private func makeSyntheticPixelBuffer(width: Int, height: Int, pixelFormat: OSType) throws -> CVPixelBuffer {

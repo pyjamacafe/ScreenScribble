@@ -21,7 +21,7 @@ struct PermissionOnboardingView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Welcome to ScreenScribble")
                         .font(.title2.weight(.semibold))
-                    Text("Grant optional Accessibility permission so live global keystrokes work across all apps.")
+                    Text("Optional setup: grant Accessibility access if you want live keystrokes shown across all apps.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -31,7 +31,7 @@ struct PermissionOnboardingView: View {
             VStack(spacing: 10) {
                 permissionRow(
                     title: "Device Control & Data Access (Accessibility)",
-                    subtitle: "Enables KeyCastr-style Show Keystrokes across all apps (password fields are automatically excluded).",
+                    subtitle: "Why it's needed: lets ScreenScribble display the keys and shortcuts you press while typing in other apps (passwords are always hidden automatically).\nWithout this permission: Show Keystrokes won't appear in other apps. Drawing, Whiteboard, Camera, Virtual Screen, and Recording still work normally.",
                     granted: keystrokeMonitor.hasAccessibility,
                     buttonTitle: "Open…"
                 ) {

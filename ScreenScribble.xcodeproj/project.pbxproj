@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A10000012C00000100000001 /* ScreenScribbleApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000012C00000100000001 /* ScreenScribbleApp.swift */; };
+		A10000252C00000100000001 /* StatusBarMenuController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000252C00000100000001 /* StatusBarMenuController.swift */; };
 		A10000022C00000100000001 /* SessionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000022C00000100000001 /* SessionState.swift */; };
 		A10000032C00000100000001 /* HotkeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000032C00000100000001 /* HotkeyManager.swift */; };
 		A10000102C00000100000001 /* FnKeyMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000122C00000100000001 /* FnKeyMonitor.swift */; };
@@ -61,6 +62,7 @@
 
 /* Begin PBXFileReference section */
 		B10000012C00000100000001 /* ScreenScribbleApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenScribbleApp.swift; sourceTree = "<group>"; };
+		B10000252C00000100000001 /* StatusBarMenuController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarMenuController.swift; sourceTree = "<group>"; };
 		B10000022C00000100000001 /* SessionState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionState.swift; sourceTree = "<group>"; };
 		B10000032C00000100000001 /* HotkeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyManager.swift; sourceTree = "<group>"; };
 		B10000122C00000100000001 /* FnKeyMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FnKeyMonitor.swift; sourceTree = "<group>"; };
@@ -155,6 +157,7 @@
 			isa = PBXGroup;
 			children = (
 				B10000012C00000100000001 /* ScreenScribbleApp.swift */,
+				B10000252C00000100000001 /* StatusBarMenuController.swift */,
 				B10000022C00000100000001 /* SessionState.swift */,
 				B10000032C00000100000001 /* HotkeyManager.swift */,
 				B10000122C00000100000001 /* FnKeyMonitor.swift */,
@@ -380,6 +383,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000012C00000100000001 /* ScreenScribbleApp.swift in Sources */,
+				A10000252C00000100000001 /* StatusBarMenuController.swift in Sources */,
 				A10000022C00000100000001 /* SessionState.swift in Sources */,
 				A10000032C00000100000001 /* HotkeyManager.swift in Sources */,
 				A10000102C00000100000001 /* FnKeyMonitor.swift in Sources */,
