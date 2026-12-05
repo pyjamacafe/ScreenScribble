@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import os
 
 // MARK: - 16:9 HiDPI Presets
 
@@ -106,10 +107,24 @@ final class VirtualDisplayManager {
     private(set) var mirroredTargetName: String?
     private(set) var lastError: String?
 
-    @ObservationIgnored private var virtualDisplay: CGVirtualDisplay?
+    private enum ModeApplyOutcome: Sendable {
+        case stale
+        case noModes
+        case noMatch(Int)
+        case applied(VirtualDisplayModeCandidate)
+        case failed(VirtualDisplayModeCandidate, Int32)
+    }
+
+    @ObservationIgnored private var virtualDisplay: AnyObject?
     @ObservationIgnored private let displayQueue = DispatchQueue(label: "com.screenscribble.virtualdisplay", qos: .userInitiated)
+    @ObservationIgnored private var displayGeneration: UInt64 = 0
+    @ObservationIgnored private let lockedDisplayGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+    @ObservationIgnored private var isWaitingForDisplayOnline: Bool = false
     @ObservationIgnored private var configureTask: Task<Void, Never>?
+    @ObservationIgnored private var reconcileModeTask: Task<Void, Never>?
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored private var screenParametersObserver: NSObjectProtocol?
+    @ObservationIgnored private var didWakeObserver: NSObjectProtocol?
 
     init() {
         terminationObserver = NotificationCenter.default.addObserver(
@@ -121,14 +136,55 @@ final class VirtualDisplayManager {
                 self?.disable()
             }
         }
+
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileDisplayState(reassertMode: false)
+            }
+        }
+
+        didWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileDisplayState(reassertMode: true)
+            }
+        }
     }
 
     isolated deinit {
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
         }
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+        }
+        if let didWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(didWakeObserver)
+        }
         configureTask?.cancel()
+        reconcileModeTask?.cancel()
         disable()
+    }
+
+    @discardableResult
+    private func bumpDisplayGeneration() -> UInt64 {
+        displayGeneration &+= 1
+        let next = displayGeneration
+        lockedDisplayGeneration.withLock { $0 = next }
+        return next
+    }
+
+    /// Awaits completion of any in-flight virtual display online-wait, HiDPI mode switch,
+    /// and mirroring setup triggered by `enable` or `setAutoMirror`.
+    func waitUntilReady() async {
+        await configureTask?.value
     }
 
     var statusSummary: String? {
@@ -143,47 +199,80 @@ final class VirtualDisplayManager {
 
     func enable(preset: VirtualDisplayPreset, autoMirror: Bool) {
         configureTask?.cancel()
+        reconcileModeTask?.cancel()
         lastError = nil
 
         // If already active, just switch resolution and mirror state without tearing down.
         if let existing = virtualDisplay, isActive {
-            activePreset = preset
-            let settings = makeSettings(for: preset)
-            let applied = existing.apply(settings)
+            guard let settings = makeSettings(for: preset) else {
+                lastError = "Virtual display API is unavailable on this version of macOS."
+                DiagnosticLogger.shared.log("virtualDisplay", "updatePresetUnavailable", details: "preset=\(preset.rawValue)")
+                return
+            }
+            let applied = SSVirtualDisplayApplySettings(existing, settings)
             DiagnosticLogger.shared.log(
                 "virtualDisplay",
                 "updatePreset",
                 details: "preset=\(preset.rawValue) applied=\(applied) autoMirror=\(autoMirror)"
             )
-            let vID = existing.displayID
+            guard applied else {
+                lastError = "Failed to apply \(preset.shortTitle) settings."
+                return
+            }
+            activePreset = preset
+            let vID = SSVirtualDisplayGetDisplayID(existing)
+            guard vID != kCGNullDirectDisplay else {
+                disable()
+                lastError = "Virtual display reported an invalid display identifier."
+                return
+            }
+            let expectedGen = displayGeneration
             configureTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
-                guard let self, !Task.isCancelled, self.virtualDisplayID == vID else { return }
-                self.applyHiDPIMode(preset: preset, on: vID)
-                self.syncMirroring(enabled: autoMirror)
+                guard let self, !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+                await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
+                guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+                await self.syncMirroringAsync(enabled: autoMirror, generation: expectedGen)
             }
             return
         }
+
+        let expectedGen = bumpDisplayGeneration()
 
         // Capture the physical Mac display before creating the virtual display so we know
         // which display should mirror the new 16:9 virtual screen.
         let targetInfo = Self.findTargetPhysicalDisplay(excluding: nil)
 
-        let descriptor = makeDescriptor()
-        guard let display = CGVirtualDisplay(descriptor: descriptor) else {
+        guard let descriptor = makeDescriptor(generation: expectedGen) else {
+            lastError = "Virtual display API is unavailable on this version of macOS."
+            DiagnosticLogger.shared.log("virtualDisplay", "apiUnavailable", details: "CGVirtualDisplayDescriptor missing")
+            return
+        }
+        guard let display = SSCreateVirtualDisplay(descriptor) else {
             lastError = "macOS refused to create a virtual display."
             DiagnosticLogger.shared.log("virtualDisplay", "createFailed", details: "initWithDescriptor returned nil")
             return
         }
 
-        let settings = makeSettings(for: preset)
-        guard display.apply(settings) else {
+        guard let settings = makeSettings(for: preset) else {
+            lastError = "Virtual display API is unavailable on this version of macOS."
+            DiagnosticLogger.shared.log("virtualDisplay", "apiUnavailable", details: "CGVirtualDisplaySettings/Mode missing")
+            return
+        }
+        guard SSVirtualDisplayApplySettings(display, settings) else {
             lastError = "Failed to apply 16:9 HiDPI settings."
             DiagnosticLogger.shared.log("virtualDisplay", "applySettingsFailed", details: "preset=\(preset.rawValue)")
             return
         }
 
-        let vID = display.displayID
+        let vID = SSVirtualDisplayGetDisplayID(display)
+        guard vID != kCGNullDirectDisplay else {
+            bumpDisplayGeneration()
+            lastError = "macOS assigned an invalid virtual display identifier."
+            DiagnosticLogger.shared.log("virtualDisplay", "invalidDisplayID", details: "preset=\(preset.rawValue)")
+            return
+        }
+
         self.virtualDisplay = display
         self.virtualDisplayID = vID
         self.activePreset = preset
@@ -191,6 +280,7 @@ final class VirtualDisplayManager {
         self.isMirrored = false
         self.mirroredTargetDisplayID = targetInfo?.id
         self.mirroredTargetName = targetInfo?.name
+        self.isWaitingForDisplayOnline = true
 
         DiagnosticLogger.shared.log(
             "virtualDisplay",
@@ -200,37 +290,49 @@ final class VirtualDisplayManager {
 
         configureTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let online = await self.waitForDisplayOnline(vID, timeoutSeconds: 2.5)
-            guard !Task.isCancelled, self.virtualDisplayID == vID else { return }
+            let online = await self.waitForDisplayOnline(vID, timeout: .milliseconds(2500))
+            guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+            self.isWaitingForDisplayOnline = false
 
             if !online {
                 DiagnosticLogger.shared.log("virtualDisplay", "onlineTimeout", details: "id=\(vID)")
+                self.disable()
+                self.lastError = "Virtual display timed out waiting to come online."
+                return
             }
 
-            self.applyHiDPIMode(preset: preset, on: vID)
+            await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
+            guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
 
             if autoMirror {
-                self.syncMirroring(enabled: true)
+                await self.syncMirroringAsync(enabled: true, generation: expectedGen)
                 // Re-assert HiDPI mode after mirroring transaction settles.
                 try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled, self.virtualDisplayID == vID else { return }
-                self.applyHiDPIMode(preset: preset, on: vID)
+                guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+                await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
             }
         }
     }
 
     func disable() {
+        bumpDisplayGeneration()
         configureTask?.cancel()
         configureTask = nil
+        reconcileModeTask?.cancel()
+        reconcileModeTask = nil
+        isWaitingForDisplayOnline = false
 
-        if let targetID = mirroredTargetDisplayID, isMirrored {
-            _ = Self.unmirrorDisplay(targetID)
-        } else if let vID = virtualDisplayID {
-            // Safety: unmirror any display currently mirroring our virtual display.
+        let previousID = virtualDisplayID
+        if let vID = previousID, vID != kCGNullDirectDisplay {
+            if let targetID = mirroredTargetDisplayID,
+               targetID != kCGNullDirectDisplay,
+               CGDisplayMirrorsDisplay(targetID) == vID {
+                _ = Self.unmirrorDisplay(targetID)
+            }
+            // Always sweep any display currently mirroring our virtual display.
             Self.unmirrorAllMirrors(of: vID)
         }
 
-        let previousID = virtualDisplayID
         virtualDisplay = nil
         virtualDisplayID = nil
         mirroredTargetDisplayID = nil
@@ -246,26 +348,49 @@ final class VirtualDisplayManager {
 
     func setAutoMirror(_ enabled: Bool) {
         guard isActive else { return }
-        syncMirroring(enabled: enabled)
+        let expectedGen = displayGeneration
+        configureTask?.cancel()
+        configureTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.displayGeneration == expectedGen else { return }
+            await self.syncMirroringAsync(enabled: enabled, generation: expectedGen)
+        }
     }
 
     func updatePreset(_ preset: VirtualDisplayPreset, autoMirror: Bool) {
-        activePreset = preset
-        guard isActive else { return }
+        guard isActive else {
+            activePreset = preset
+            return
+        }
         enable(preset: preset, autoMirror: autoMirror)
     }
 
-    // MARK: - Mirroring
+    // MARK: - Mirroring & Reconciliation
 
-    private func syncMirroring(enabled: Bool) {
-        guard isActive, let vID = virtualDisplayID else { return }
+    private func runOnDisplayQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            displayQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private func syncMirroringAsync(enabled: Bool, generation expectedGen: UInt64) async {
+        guard isActive,
+              displayGeneration == expectedGen,
+              let vID = virtualDisplayID,
+              vID != kCGNullDirectDisplay else {
+            return
+        }
+
+        let generationLock = lockedDisplayGeneration
 
         if enabled {
+            let online = Self.onlineDisplayIDs()
             let target: (id: CGDirectDisplayID, name: String)?
-            if let existingID = mirroredTargetDisplayID, existingID != vID {
-                target = (existingID, mirroredTargetName ?? "Mac Display")
+            if let existingID = mirroredTargetDisplayID, existingID != vID, online.contains(existingID) {
+                target = (existingID, Self.displayName(for: existingID, fallback: mirroredTargetName))
             } else {
-                target = Self.findTargetPhysicalDisplay(excluding: vID)
+                target = Self.findTargetPhysicalDisplay(excluding: vID, onlineIDs: online)
             }
 
             guard let target else {
@@ -275,7 +400,18 @@ final class VirtualDisplayManager {
                 return
             }
 
-            let ok = Self.mirrorDisplay(target.id, toMaster: vID)
+            let targetID = target.id
+            let outcome: Bool? = await runOnDisplayQueue {
+                guard generationLock.withLock({ $0 }) == expectedGen else { return nil }
+                return Self.mirrorDisplay(targetID, toMaster: vID)
+            }
+            guard let ok = outcome,
+                  isActive,
+                  displayGeneration == expectedGen,
+                  virtualDisplayID == vID else {
+                return
+            }
+
             mirroredTargetDisplayID = target.id
             mirroredTargetName = target.name
             isMirrored = ok
@@ -290,20 +426,75 @@ final class VirtualDisplayManager {
                 details: "target=\(target.id) master=\(vID) ok=\(ok)"
             )
         } else {
-            if let targetID = mirroredTargetDisplayID {
-                _ = Self.unmirrorDisplay(targetID)
+            let cachedTargetID = mirroredTargetDisplayID
+            let performed: Bool = await runOnDisplayQueue {
+                guard generationLock.withLock({ $0 }) == expectedGen else { return false }
+                if let targetID = cachedTargetID,
+                   targetID != kCGNullDirectDisplay,
+                   CGDisplayMirrorsDisplay(targetID) == vID {
+                    _ = Self.unmirrorDisplay(targetID)
+                }
+                Self.unmirrorAllMirrors(of: vID)
+                return true
             }
-            Self.unmirrorAllMirrors(of: vID)
+            guard performed,
+                  isActive,
+                  displayGeneration == expectedGen,
+                  virtualDisplayID == vID else {
+                return
+            }
             isMirrored = false
             lastError = nil
             DiagnosticLogger.shared.log("virtualDisplay", "unmirrored", details: "virtualID=\(vID)")
         }
     }
 
+    private func reconcileDisplayState(reassertMode: Bool) {
+        guard isActive,
+              let vID = virtualDisplayID,
+              vID != kCGNullDirectDisplay else {
+            return
+        }
+
+        let online = Self.onlineDisplayIDs()
+        if let activeMirrorID = online.first(where: { $0 != vID && CGDisplayMirrorsDisplay($0) == vID }) {
+            isMirrored = true
+            mirroredTargetDisplayID = activeMirrorID
+            mirroredTargetName = Self.displayName(for: activeMirrorID, fallback: mirroredTargetName)
+        } else {
+            isMirrored = false
+            if let cachedTargetID = mirroredTargetDisplayID, !online.contains(cachedTargetID) {
+                mirroredTargetDisplayID = nil
+                mirroredTargetName = nil
+            }
+        }
+
+        guard reassertMode, !isWaitingForDisplayOnline, online.contains(vID) else { return }
+
+        let currentMode = CGDisplayCopyDisplayMode(vID)
+        let matchesPreset = currentMode.map {
+            $0.width == activePreset.logicalWidth
+                && $0.height == activePreset.logicalHeight
+                && $0.pixelWidth == activePreset.backingWidth
+                && $0.pixelHeight == activePreset.backingHeight
+        } ?? false
+        guard !matchesPreset else { return }
+
+        let preset = activePreset
+        let expectedGen = displayGeneration
+        reconcileModeTask?.cancel()
+        reconcileModeTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+            await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
+        }
+    }
+
     // MARK: - Descriptor & Settings
 
-    private func makeDescriptor() -> CGVirtualDisplayDescriptor {
-        let descriptor = CGVirtualDisplayDescriptor()
+    private func makeDescriptor(generation expectedGen: UInt64) -> (any SSVirtualDisplayDescriptorProtocol)? {
+        guard let descriptor = SSCreateVirtualDisplayDescriptor() else {
+            return nil
+        }
         descriptor.queue = displayQueue
         descriptor.name = Self.virtualDisplayName
         descriptor.maxPixelsWide = Self.maxBackingPixelsWide
@@ -320,7 +511,7 @@ final class VirtualDisplayManager {
         descriptor.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
         descriptor.terminationHandler = { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isActive else { return }
+                guard let self, self.displayGeneration == expectedGen, self.isActive else { return }
                 DiagnosticLogger.shared.log("virtualDisplay", "terminatedBySystem", details: "")
                 self.disable()
             }
@@ -328,30 +519,32 @@ final class VirtualDisplayManager {
         return descriptor
     }
 
-    private func makeSettings(for preset: VirtualDisplayPreset) -> CGVirtualDisplaySettings {
-        let settings = CGVirtualDisplaySettings()
+    private func makeSettings(for preset: VirtualDisplayPreset) -> (any SSVirtualDisplaySettingsProtocol)? {
+        guard let settings = SSCreateVirtualDisplaySettings(),
+              let logicalMode = SSCreateVirtualDisplayMode(
+                  UInt32(preset.logicalWidth),
+                  UInt32(preset.logicalHeight),
+                  preset.refreshRate
+              ),
+              let backingMode = SSCreateVirtualDisplayMode(
+                  UInt32(preset.backingWidth),
+                  UInt32(preset.backingHeight),
+                  preset.refreshRate
+              ) else {
+            return nil
+        }
         settings.hiDPI = 1
         // Provide the requested logical 16:9 mode and its 2× backing mode so CoreGraphics
         // exposes the exact HiDPI (2×) Retina mode cleanly.
-        let logicalMode = CGVirtualDisplayMode(
-            width: UInt(preset.logicalWidth),
-            height: UInt(preset.logicalHeight),
-            refreshRate: preset.refreshRate
-        )
-        let backingMode = CGVirtualDisplayMode(
-            width: UInt(preset.backingWidth),
-            height: UInt(preset.backingHeight),
-            refreshRate: preset.refreshRate
-        )
         settings.modes = [logicalMode, backingMode]
         return settings
     }
 
     // MARK: - CoreGraphics Mode & Display Helpers
 
-    private func waitForDisplayOnline(_ displayID: CGDirectDisplayID, timeoutSeconds: Double) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
+    private func waitForDisplayOnline(_ displayID: CGDirectDisplayID, timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
             if Self.onlineDisplayIDs().contains(displayID) {
                 return true
             }
@@ -361,37 +554,70 @@ final class VirtualDisplayManager {
         return Self.onlineDisplayIDs().contains(displayID)
     }
 
-    private func applyHiDPIMode(preset: VirtualDisplayPreset, on displayID: CGDirectDisplayID) {
-        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        guard let cfModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode],
-              !cfModes.isEmpty else {
-            DiagnosticLogger.shared.log("virtualDisplay", "noModesFound", details: "id=\(displayID)")
-            return
+    private func applyHiDPIModeAsync(
+        preset: VirtualDisplayPreset,
+        on displayID: CGDirectDisplayID,
+        generation expectedGen: UInt64
+    ) async {
+        guard displayID != kCGNullDirectDisplay else { return }
+        let generationLock = lockedDisplayGeneration
+
+        let outcome: ModeApplyOutcome = await runOnDisplayQueue {
+            guard generationLock.withLock({ $0 }) == expectedGen else { return .stale }
+            let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            guard let cfModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode],
+                  !cfModes.isEmpty else {
+                return .noModes
+            }
+
+            let candidates = cfModes.enumerated().map { index, mode in
+                VirtualDisplayModeCandidate(
+                    index: index,
+                    width: mode.width,
+                    height: mode.height,
+                    pixelWidth: mode.pixelWidth,
+                    pixelHeight: mode.pixelHeight,
+                    refreshRate: mode.refreshRate
+                )
+            }
+
+            guard let best = Self.selectBestMode(from: candidates, for: preset) else {
+                return .noMatch(cfModes.count)
+            }
+
+            guard generationLock.withLock({ $0 }) == expectedGen else { return .stale }
+            let chosen = cfModes[best.index]
+            let err = CGDisplaySetDisplayMode(displayID, chosen, nil)
+            if err == .success {
+                return .applied(best)
+            } else {
+                return .failed(best, err.rawValue)
+            }
         }
 
-        let candidates = cfModes.enumerated().map { index, mode in
-            VirtualDisplayModeCandidate(
-                index: index,
-                width: mode.width,
-                height: mode.height,
-                pixelWidth: mode.pixelWidth,
-                pixelHeight: mode.pixelHeight,
-                refreshRate: mode.refreshRate
+        guard isActive, displayGeneration == expectedGen, virtualDisplayID == displayID else { return }
+
+        switch outcome {
+        case .stale:
+            break
+        case .noModes:
+            DiagnosticLogger.shared.log("virtualDisplay", "noModesFound", details: "id=\(displayID)")
+        case .noMatch(let count):
+            DiagnosticLogger.shared.log("virtualDisplay", "noMatchingMode", details: "id=\(displayID) count=\(count)")
+        case .applied(let best):
+            DiagnosticLogger.shared.log(
+                "virtualDisplay",
+                "setMode",
+                details: "id=\(displayID) logical=\(best.width)x\(best.height) backing=\(best.pixelWidth)x\(best.pixelHeight) hz=\(best.refreshRate) err=0"
+            )
+        case .failed(let best, let errCode):
+            lastError = "Failed to switch virtual display mode to \(preset.shortTitle) (error \(errCode))."
+            DiagnosticLogger.shared.log(
+                "virtualDisplay",
+                "setMode",
+                details: "id=\(displayID) logical=\(best.width)x\(best.height) backing=\(best.pixelWidth)x\(best.pixelHeight) hz=\(best.refreshRate) err=\(errCode)"
             )
         }
-
-        guard let best = Self.selectBestMode(from: candidates, for: preset) else {
-            DiagnosticLogger.shared.log("virtualDisplay", "noMatchingMode", details: "id=\(displayID) count=\(cfModes.count)")
-            return
-        }
-
-        let chosen = cfModes[best.index]
-        let err = CGDisplaySetDisplayMode(displayID, chosen, nil)
-        DiagnosticLogger.shared.log(
-            "virtualDisplay",
-            "setMode",
-            details: "id=\(displayID) logical=\(best.width)x\(best.height) backing=\(best.pixelWidth)x\(best.pixelHeight) hz=\(best.refreshRate) err=\(err.rawValue)"
-        )
     }
 
     /// Pure selection logic: picks the exact 2× HiDPI mode matching `preset`, falling back
@@ -471,8 +697,19 @@ final class VirtualDisplayManager {
         return physical.first
     }
 
-    private static func findTargetPhysicalDisplay(excluding virtualID: CGDirectDisplayID?) -> (id: CGDirectDisplayID, name: String)? {
-        let online = onlineDisplayIDs()
+    private static func displayName(for displayID: CGDirectDisplayID, fallback: String? = nil) -> String {
+        NSScreen.screens
+            .first(where: { DisplayInfo.displayID(for: $0) == displayID })?
+            .localizedName
+            ?? fallback
+            ?? (CGDisplayIsBuiltin(displayID) != 0 ? "Built-in Display" : "Mac Display")
+    }
+
+    private static func findTargetPhysicalDisplay(
+        excluding virtualID: CGDirectDisplayID?,
+        onlineIDs: [CGDirectDisplayID]? = nil
+    ) -> (id: CGDirectDisplayID, name: String)? {
+        let online = onlineIDs ?? onlineDisplayIDs()
         guard let targetID = selectTargetDisplayID(
             onlineIDs: online,
             builtInPredicate: { CGDisplayIsBuiltin($0) != 0 },
@@ -482,13 +719,13 @@ final class VirtualDisplayManager {
             return nil
         }
 
-        let screenName = NSScreen.screens
-            .first(where: { DisplayInfo.displayID(for: $0) == targetID })?
-            .localizedName ?? (CGDisplayIsBuiltin(targetID) != 0 ? "Built-in Display" : "Mac Display")
-        return (targetID, screenName)
+        return (targetID, displayName(for: targetID))
     }
 
-    private static func mirrorDisplay(_ targetID: CGDirectDisplayID, toMaster masterID: CGDirectDisplayID) -> Bool {
+    private nonisolated static func mirrorDisplay(_ targetID: CGDirectDisplayID, toMaster masterID: CGDirectDisplayID) -> Bool {
+        guard targetID != kCGNullDirectDisplay, masterID != kCGNullDirectDisplay else {
+            return false
+        }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             return false
@@ -498,10 +735,13 @@ final class VirtualDisplayManager {
             CGCancelDisplayConfiguration(config)
             return false
         }
-        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+        return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
     }
 
-    private static func unmirrorDisplay(_ targetID: CGDirectDisplayID) -> Bool {
+    private nonisolated static func unmirrorDisplay(_ targetID: CGDirectDisplayID) -> Bool {
+        guard targetID != kCGNullDirectDisplay else {
+            return false
+        }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             return false
@@ -511,10 +751,11 @@ final class VirtualDisplayManager {
             CGCancelDisplayConfiguration(config)
             return false
         }
-        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+        return CGCompleteDisplayConfiguration(config, .forAppOnly) == .success
     }
 
-    private static func unmirrorAllMirrors(of masterID: CGDirectDisplayID) {
+    private nonisolated static func unmirrorAllMirrors(of masterID: CGDirectDisplayID) {
+        guard masterID != kCGNullDirectDisplay else { return }
         let mirrors = onlineDisplayIDs().filter { id in
             id != masterID && CGDisplayMirrorsDisplay(id) == masterID
         }
@@ -524,6 +765,6 @@ final class VirtualDisplayManager {
         for id in mirrors {
             CGConfigureDisplayMirrorOfDisplay(config, id, kCGNullDirectDisplay)
         }
-        _ = CGCompleteDisplayConfiguration(config, .forSession)
+        _ = CGCompleteDisplayConfiguration(config, .forAppOnly)
     }
 }

@@ -41,9 +41,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closingWindow = notification.object as? NSWindow ?? window
         window = nil
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            NSApplication.shared.setActivationPolicy(.accessory)
+            let hasOtherVisibleStandardWindow = NSApplication.shared.windows.contains {
+                $0 !== closingWindow && $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel)
+            }
+            if !hasOtherVisibleStandardWindow {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
         }
     }
 }
@@ -59,6 +65,8 @@ final class AppController {
     let updaterWindowController = UpdaterWindowController()
     let settingsWindowController = SettingsWindowController()
     private(set) var statusBarMenuController: StatusBarMenuController?
+    private(set) var hasCompletedTerminationPreparation = false
+    private var terminationPreparationTask: Task<Void, Never>?
 
     init() {
         let session = SessionState()
@@ -72,6 +80,9 @@ final class AppController {
         }
         session.onOpenSettings = { [weak self] in
             self?.openSettingsWindow()
+        }
+        updater.onBeforeTerminate = { [weak self] in
+            await self?.prepareForTermination()
         }
 
         self.statusBarMenuController = StatusBarMenuController(controller: self)
@@ -103,7 +114,7 @@ final class AppController {
         guard enabled != state.isAppEnabled else { return }
 
         if !enabled {
-            windowManager.flushWhiteboardAutoSave(rotateSession: true)
+            let savedWhiteboardURL = windowManager.flushWhiteboardAutoSave(rotateSession: true)
             state.savedSubControlState = SavedSubControlState(
                 annotations: state.isOverlayVisible,
                 keystrokes: state.showKeystrokes,
@@ -111,17 +122,26 @@ final class AppController {
                 virtualDisplay: virtualDisplayManager.isActive
             )
             state.isAppEnabled = false
-            if recordingManager.isRecording || recordingManager.isBusy {
+            let shouldStopRecording = recordingManager.isRecording || recordingManager.isBusy
+            if shouldStopRecording {
                 Task { @MainActor [weak self] in
-                    await self?.recordingManager.stopRecording()
+                    guard let self else { return }
+                    await self.recordingManager.stopRecording()
+                    guard !self.state.isAppEnabled else { return }
+                    if self.virtualDisplayManager.isActive {
+                        self.virtualDisplayManager.disable()
+                    }
                 }
             }
             windowManager.hideOverlay(suppressAutoClear: true)
-            windowManager.clearWhiteboard(recordUndo: false, saveBeforeClearing: false)
+            if state.whiteboardAutoSaveEnabled, savedWhiteboardURL != nil {
+                windowManager.clearWhiteboard(recordUndo: false, saveBeforeClearing: false)
+            }
+            windowManager.retireEmptyPanels()
             state.showKeystrokes = false
             state.showCameraOverlay = false
             windowManager.cameraCaptureManager.stopAll()
-            if virtualDisplayManager.isActive {
+            if !shouldStopRecording && virtualDisplayManager.isActive {
                 virtualDisplayManager.disable()
             }
         } else {
@@ -145,20 +165,96 @@ final class AppController {
         }
     }
 
-    /// Auto-saves the current whiteboard `.wb` session and finalizes any active recording before terminating.
-    func quitApplication() {
+    private func performSynchronousTerminationTeardown() {
+        state.flushPendingPersistence()
         windowManager.flushWhiteboardAutoSave(rotateSession: true)
         windowManager.cameraCaptureManager.stopAll()
+    }
+
+    /// Idempotently flushes persistence and whiteboard auto-saves, stops cameras, finalizes any active
+    /// recording, and disables the virtual display prior to termination, relaunch, or in-app update swap.
+    func prepareForTermination() async {
+        if hasCompletedTerminationPreparation { return }
+        if let existing = terminationPreparationTask {
+            await existing.value
+            return
+        }
+
+        performSynchronousTerminationTeardown()
         if recordingManager.isRecording || recordingManager.isBusy {
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.recordingManager.stopRecording()
+                self.virtualDisplayManager.disable()
+                self.hasCompletedTerminationPreparation = true
+                self.terminationPreparationTask = nil
+            }
+            terminationPreparationTask = task
+            await task.value
+        } else {
+            virtualDisplayManager.disable()
+            hasCompletedTerminationPreparation = true
+        }
+    }
+
+    func handleApplicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if hasCompletedTerminationPreparation {
+            return .terminateNow
+        }
+        if let existing = terminationPreparationTask {
+            Task { @MainActor in
+                await existing.value
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+
+        performSynchronousTerminationTeardown()
+        if recordingManager.isRecording || recordingManager.isBusy {
+            let task = Task { @MainActor [weak self] in
+                guard let self else {
+                    sender.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                await self.recordingManager.stopRecording()
+                self.virtualDisplayManager.disable()
+                self.hasCompletedTerminationPreparation = true
+                self.terminationPreparationTask = nil
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            terminationPreparationTask = task
+            return .terminateLater
+        }
+
+        virtualDisplayManager.disable()
+        hasCompletedTerminationPreparation = true
+        return .terminateNow
+    }
+
+    /// Initiates graceful termination; `ScreenScribbleAppDelegate.applicationShouldTerminate(_:)`
+    /// handles persistence flush, whiteboard auto-save, camera stop, recording finalization, and teardown.
+    func quitApplication() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    /// Gracefully prepares all subsystems for shutdown (finalizing any active recording asynchronously)
+    /// and relaunches the application bundle.
+    func restartApplication() {
+        if hasCompletedTerminationPreparation {
+            AppRelauncher.relaunch()
+            return
+        }
+        if recordingManager.isRecording || recordingManager.isBusy || terminationPreparationTask != nil {
             Task { @MainActor [weak self] in
-                await self?.recordingManager.stopRecording()
-                self?.virtualDisplayManager.disable()
-                NSApplication.shared.terminate(nil)
+                await self?.prepareForTermination()
+                AppRelauncher.relaunch()
             }
             return
         }
+        performSynchronousTerminationTeardown()
         virtualDisplayManager.disable()
-        NSApplication.shared.terminate(nil)
+        hasCompletedTerminationPreparation = true
+        AppRelauncher.relaunch()
     }
 
     func toggleRecording() {
@@ -225,9 +321,19 @@ final class AppController {
 @MainActor
 final class ScreenScribbleAppDelegate: NSObject, NSApplicationDelegate {
     private(set) var controller: AppController?
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         controller = AppController()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller else { return .terminateNow }
+        if isTerminating {
+            return controller.hasCompletedTerminationPreparation ? .terminateNow : .terminateLater
+        }
+        isTerminating = true
+        return controller.handleApplicationShouldTerminate(sender)
     }
 }
 
@@ -237,14 +343,14 @@ struct ScreenScribbleApp: App {
 
     var body: some Scene {
         Settings {
-            if let controller = appDelegate.controller {
-                SettingsView(
-                    state: controller.state,
-                    updateManager: controller.updateManager,
-                    keystrokeMonitor: controller.windowManager.keystrokeMonitor,
-                    cameraCaptureManager: controller.windowManager.cameraCaptureManager,
-                    recordingManager: controller.recordingManager
-                )
+            EmptyView()
+        }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    appDelegate.controller?.openSettingsWindow()
+                }
+                .keyboardShortcut(",", modifiers: .command)
             }
         }
     }

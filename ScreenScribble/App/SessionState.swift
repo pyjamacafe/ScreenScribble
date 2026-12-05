@@ -197,10 +197,10 @@ struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
     init(id: UUID = UUID(), name: String, red: Double, green: Double, blue: Double, alpha: Double = 1.0) {
         self.id = id
         self.name = name
-        self.red = min(max(red, 0), 1)
-        self.green = min(max(green, 0), 1)
-        self.blue = min(max(blue, 0), 1)
-        self.alpha = min(max(alpha, 0), 1)
+        self.red = red.isFinite ? min(max(red, 0), 1) : 0
+        self.green = green.isFinite ? min(max(green, 0), 1) : 0
+        self.blue = blue.isFinite ? min(max(blue, 0), 1) : 0
+        self.alpha = alpha.isFinite ? min(max(alpha, 0), 1) : 1
     }
 
     var nsColor: NSColor {
@@ -256,7 +256,8 @@ struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     func matches(_ cgColor: CGColor, tolerance: Double = 0.02) -> Bool {
-        let ns = (NSColor(cgColor: cgColor) ?? NSColor.black).usingColorSpace(.sRGB) ?? NSColor.black
+        let fallback = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        let ns = (NSColor(cgColor: cgColor) ?? fallback).usingColorSpace(.sRGB) ?? fallback
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
         ns.getRed(&r, green: &g, blue: &b, alpha: &a)
         return matches(red: Double(r), green: Double(g), blue: Double(b), tolerance: tolerance)
@@ -273,7 +274,7 @@ struct BoardPaletteColor: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     static func fromSwiftUIColor(_ color: Color, id: UUID = UUID(), name: String = "Custom") -> BoardPaletteColor {
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.black
+        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
         return BoardPaletteColor(
             id: id,
             name: name,
@@ -790,7 +791,29 @@ final class SessionState {
         static let recordingAutoEnable720pHiDPI = "recordingAutoEnable720pHiDPI"
     }
 
-    private let defaults: UserDefaults
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+    private static let persistenceDebounceDuration: Duration = .milliseconds(300)
+
+    private static func clampFinite<T: BinaryFloatingPoint>(
+        _ value: T,
+        to range: ClosedRange<T>,
+        fallback: T
+    ) -> T {
+        guard value.isFinite else { return fallback }
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    private static func deduplicatedPreservingOrder(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        return ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let shouldDebouncePersistence: Bool
+    @ObservationIgnored private var pendingWrites: [String: @MainActor () -> Void] = [:]
+    @ObservationIgnored private var pendingPersistenceTask: Task<Void, Never>?
+    @ObservationIgnored private var isBatchUpdatingCamera = false
 
     // Live overlay state
     var isOverlayVisible: Bool = false
@@ -831,11 +854,16 @@ final class SessionState {
                 lightBoardPalette = BoardPaletteColor.defaultLightPalette
                 return
             }
+            guard lightBoardPalette != oldValue else { return }
             if boardMode != .blackboard && selectedBoardPaletteIndex >= lightBoardPalette.count {
                 selectedBoardPaletteIndex = max(0, lightBoardPalette.count - 1)
             }
-            if let data = try? JSONEncoder().encode(lightBoardPalette) {
-                defaults.set(data, forKey: DefaultsKey.lightBoardPalette)
+            let snapshot = lightBoardPalette
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.lightBoardPalette) {
+                if let data = try? Self.jsonEncoder.encode(snapshot) {
+                    defaults.set(data, forKey: DefaultsKey.lightBoardPalette)
+                }
             }
             onVisualConfigChanged?()
         }
@@ -848,11 +876,16 @@ final class SessionState {
                 darkBoardPalette = BoardPaletteColor.defaultDarkPalette
                 return
             }
+            guard darkBoardPalette != oldValue else { return }
             if boardMode == .blackboard && selectedBoardPaletteIndex >= darkBoardPalette.count {
                 selectedBoardPaletteIndex = max(0, darkBoardPalette.count - 1)
             }
-            if let data = try? JSONEncoder().encode(darkBoardPalette) {
-                defaults.set(data, forKey: DefaultsKey.darkBoardPalette)
+            let snapshot = darkBoardPalette
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.darkBoardPalette) {
+                if let data = try? Self.jsonEncoder.encode(snapshot) {
+                    defaults.set(data, forKey: DefaultsKey.darkBoardPalette)
+                }
             }
             onVisualConfigChanged?()
         }
@@ -881,6 +914,7 @@ final class SessionState {
             let activePalette = boardPalette
             let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, activePalette.count - 1))
             if clamped != selectedBoardPaletteIndex { selectedBoardPaletteIndex = clamped; return }
+            guard selectedBoardPaletteIndex != oldValue else { return }
             defaults.set(selectedBoardPaletteIndex, forKey: DefaultsKey.selectedBoardPaletteIndex)
             onVisualConfigChanged?()
         }
@@ -928,16 +962,24 @@ final class SessionState {
     /// Fill opacity for the Flood Fill tool (0.15...1.0; cycles 25% / 50% / 75% / 100% from the toolbar).
     var fillOpacity: Double {
         didSet {
-            let clamped = min(max(fillOpacity, 0.15), 1.0)
+            guard fillOpacity != oldValue else { return }
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0.15...1.0, fallback: 0.25) : 0.25
+            let clamped = Self.clampFinite(fillOpacity, to: 0.15...1.0, fallback: fallback)
             if clamped != fillOpacity { fillOpacity = clamped; return }
-            defaults.set(fillOpacity, forKey: DefaultsKey.fillOpacity)
+            let value = fillOpacity
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.fillOpacity) {
+                defaults.set(value, forKey: DefaultsKey.fillOpacity)
+            }
         }
     }
 
     /// Gap closing tolerance in points for Flood Fill: Strict (0), Auto (2.5), Wide (5.0).
     var fillGapTolerance: CGFloat {
         didSet {
-            let clamped = min(max(fillGapTolerance, 0), 8.0)
+            guard fillGapTolerance != oldValue else { return }
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0...8.0, fallback: 2.5) : 2.5
+            let clamped = Self.clampFinite(fillGapTolerance, to: 0...8.0, fallback: fallback)
             if clamped != fillGapTolerance { fillGapTolerance = clamped; return }
             defaults.set(Double(fillGapTolerance), forKey: DefaultsKey.fillGapTolerance)
         }
@@ -946,12 +988,14 @@ final class SessionState {
     /// Whether refilling an already-filled region replaces the existing fill or blends on top of it.
     var fillOverlapMode: FillOverlapMode {
         didSet {
+            guard fillOverlapMode != oldValue else { return }
             defaults.set(fillOverlapMode.rawValue, forKey: DefaultsKey.fillOverlapMode)
         }
     }
 
     var sharpieColor: SharpieColor {
         didSet {
+            guard sharpieColor != oldValue else { return }
             defaults.set(sharpieColor.rawValue, forKey: DefaultsKey.sharpieColor)
             onVisualConfigChanged?()
         }
@@ -960,34 +1004,53 @@ final class SessionState {
     /// When true, Sharpie strokes stay on canvas until erased or cleared; when false, they fade out after `sharpieFadeDuration`.
     var sharpiePersistent: Bool {
         didSet {
+            guard sharpiePersistent != oldValue else { return }
             defaults.set(sharpiePersistent, forKey: DefaultsKey.sharpiePersistent)
         }
     }
 
     var sharpieFadeDuration: Double {
         didSet {
-            let clamped = min(max(sharpieFadeDuration, 0.35), 3.0)
+            guard sharpieFadeDuration != oldValue else { return }
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0.35...3.0, fallback: 1.0) : 1.0
+            let clamped = Self.clampFinite(sharpieFadeDuration, to: 0.35...3.0, fallback: fallback)
             if clamped != sharpieFadeDuration { sharpieFadeDuration = clamped; return }
-            defaults.set(sharpieFadeDuration, forKey: DefaultsKey.sharpieFadeDuration)
+            let value = sharpieFadeDuration
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.sharpieFadeDuration) {
+                defaults.set(value, forKey: DefaultsKey.sharpieFadeDuration)
+            }
             onVisualConfigChanged?()
         }
     }
 
     var focusRadius: CGFloat {
         didSet {
-            let clamped = min(max(focusRadius, Self.focusRadiusRange.lowerBound), Self.focusRadiusRange.upperBound)
+            guard focusRadius != oldValue else { return }
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: Self.focusRadiusRange, fallback: 135) : 135
+            let clamped = Self.clampFinite(focusRadius, to: Self.focusRadiusRange, fallback: fallback)
             if clamped != focusRadius { focusRadius = clamped; return }
-            defaults.set(Double(focusRadius), forKey: DefaultsKey.focusRadius)
-            onVisualConfigChanged?()
+            let value = Double(focusRadius)
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.focusRadius) {
+                defaults.set(value, forKey: DefaultsKey.focusRadius)
+            }
+            (onFocusConfigChanged ?? onVisualConfigChanged)?()
         }
     }
 
     var focusDimOpacity: Double {
         didSet {
-            let clamped = min(max(focusDimOpacity, 0.20), 0.90)
+            guard focusDimOpacity != oldValue else { return }
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0.20...0.90, fallback: 0.62) : 0.62
+            let clamped = Self.clampFinite(focusDimOpacity, to: 0.20...0.90, fallback: fallback)
             if clamped != focusDimOpacity { focusDimOpacity = clamped; return }
-            defaults.set(focusDimOpacity, forKey: DefaultsKey.focusDimOpacity)
-            onVisualConfigChanged?()
+            let value = focusDimOpacity
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.focusDimOpacity) {
+                defaults.set(value, forKey: DefaultsKey.focusDimOpacity)
+            }
+            (onFocusConfigChanged ?? onVisualConfigChanged)?()
         }
     }
 
@@ -1094,6 +1157,7 @@ final class SessionState {
         didSet {
             let clamped = min(max(keystrokeMaxCount, 1), 10)
             if clamped != keystrokeMaxCount { keystrokeMaxCount = clamped; return }
+            guard keystrokeMaxCount != oldValue else { return }
             defaults.set(keystrokeMaxCount, forKey: DefaultsKey.keystrokeMaxCount)
             onKeystrokesConfigChanged?()
         }
@@ -1101,15 +1165,23 @@ final class SessionState {
 
     var keystrokeDuration: Double {
         didSet {
-            let clamped = min(max(keystrokeDuration, 0.5), 5.0)
+            guard keystrokeDuration != oldValue else { return }
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0.5...5.0, fallback: 1.8) : 1.8
+            let clamped = Self.clampFinite(keystrokeDuration, to: 0.5...5.0, fallback: fallback)
             if clamped != keystrokeDuration { keystrokeDuration = clamped; return }
-            defaults.set(keystrokeDuration, forKey: DefaultsKey.keystrokeDuration)
-            onKeystrokesConfigChanged?()
+            let value = keystrokeDuration
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.keystrokeDuration) {
+                defaults.set(value, forKey: DefaultsKey.keystrokeDuration)
+            }
+            // KeystrokeOverlay reads `state.keystrokeDuration` dynamically on each keystroke,
+            // so avoid re-running `syncKeystrokes(promptIfNeeded: true)` on every slider tick.
         }
     }
 
     var keystrokePosition: KeystrokePosition {
         didSet {
+            guard keystrokePosition != oldValue else { return }
             defaults.set(keystrokePosition.rawValue, forKey: DefaultsKey.keystrokePosition)
             onKeystrokesConfigChanged?()
         }
@@ -1118,36 +1190,37 @@ final class SessionState {
     /// Applications whose keystrokes are never displayed by the Keystroke HUD.
     var keystrokeIgnoredApps: [IgnoredKeystrokeApp] {
         didSet {
-            if let data = try? JSONEncoder().encode(keystrokeIgnoredApps) {
+            guard keystrokeIgnoredApps != oldValue else { return }
+            ignoredKeystrokeBundleIDs = Set(keystrokeIgnoredApps.map(\.bundleIdentifier))
+            if let data = try? Self.jsonEncoder.encode(keystrokeIgnoredApps) {
                 defaults.set(data, forKey: DefaultsKey.keystrokeIgnoredApps)
             }
             onKeystrokesConfigChanged?()
         }
     }
 
-    var ignoredKeystrokeBundleIDs: Set<String> {
-        Set(keystrokeIgnoredApps.map(\.bundleIdentifier))
-    }
+    private(set) var ignoredKeystrokeBundleIDs: Set<String>
 
     /// Individual keys or modifier combinations that are never displayed by the Keystroke HUD.
     var keystrokeIgnoredShortcuts: [KeyShortcut] {
         didSet {
-            if let data = try? JSONEncoder().encode(keystrokeIgnoredShortcuts) {
+            guard keystrokeIgnoredShortcuts != oldValue else { return }
+            ignoredKeystrokeShortcuts = Set(keystrokeIgnoredShortcuts)
+            if let data = try? Self.jsonEncoder.encode(keystrokeIgnoredShortcuts) {
                 defaults.set(data, forKey: DefaultsKey.keystrokeIgnoredShortcuts)
             }
             onKeystrokesConfigChanged?()
         }
     }
 
-    var ignoredKeystrokeShortcuts: Set<KeyShortcut> {
-        Set(keystrokeIgnoredShortcuts)
-    }
+    private(set) var ignoredKeystrokeShortcuts: Set<KeyShortcut>
 
     // MARK: - Camera Overlay Preferences
 
     /// Master toggle for floating camera overlays (draws above annotations).
     var showCameraOverlay: Bool {
         didSet {
+            guard showCameraOverlay != oldValue else { return }
             defaults.set(showCameraOverlay, forKey: DefaultsKey.showCameraOverlay)
             onCameraConfigChanged?()
         }
@@ -1157,14 +1230,23 @@ final class SessionState {
     /// When empty and `showCameraOverlay` is turned on, falls back to the system default camera.
     var enabledCameraIDs: [String] {
         didSet {
+            let deduped = Self.deduplicatedPreservingOrder(enabledCameraIDs)
+            if deduped != enabledCameraIDs {
+                enabledCameraIDs = deduped
+                return
+            }
+            guard enabledCameraIDs != oldValue else { return }
             defaults.set(enabledCameraIDs, forKey: DefaultsKey.enabledCameraIDs)
-            onCameraConfigChanged?()
+            if !isBatchUpdatingCamera {
+                onCameraConfigChanged?()
+            }
         }
     }
 
     /// Camera ID currently selected for configuration in Settings → Camera.
     var editingCameraID: String {
         didSet {
+            guard editingCameraID != oldValue else { return }
             defaults.set(editingCameraID, forKey: DefaultsKey.selectedCameraID)
         }
     }
@@ -1172,10 +1254,17 @@ final class SessionState {
     /// Per-camera profiles (aspect ratio, shape, edge style, size, mirror, zoom, position, hover) keyed by camera `uniqueID`.
     var cameraProfiles: [String: CameraDeviceProfile] {
         didSet {
-            if let data = try? JSONEncoder().encode(cameraProfiles) {
-                defaults.set(data, forKey: DefaultsKey.cameraProfiles)
+            guard cameraProfiles != oldValue else { return }
+            let snapshot = cameraProfiles
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.cameraProfiles) {
+                if let data = try? Self.jsonEncoder.encode(snapshot) {
+                    defaults.set(data, forKey: DefaultsKey.cameraProfiles)
+                }
             }
-            onCameraConfigChanged?()
+            if !isBatchUpdatingCamera {
+                (onCameraAppearanceChanged ?? onCameraConfigChanged)?()
+            }
         }
     }
 
@@ -1304,7 +1393,8 @@ final class SessionState {
     /// Snapshot of which sub-controls were active before ScreenScribble was disabled.
     var savedSubControlState: SavedSubControlState {
         didSet {
-            if let data = try? JSONEncoder().encode(savedSubControlState) {
+            guard savedSubControlState != oldValue else { return }
+            if let data = try? Self.jsonEncoder.encode(savedSubControlState) {
                 defaults.set(data, forKey: DefaultsKey.savedSubControlState)
             }
         }
@@ -1313,6 +1403,7 @@ final class SessionState {
     /// Persisted flag tracking whether first-install permission onboarding has completed.
     var hasCompletedOnboarding: Bool {
         didSet {
+            guard hasCompletedOnboarding != oldValue else { return }
             defaults.set(hasCompletedOnboarding, forKey: DefaultsKey.hasCompletedOnboarding)
         }
     }
@@ -1320,8 +1411,9 @@ final class SessionState {
     /// Persisted configurable keyboard shortcuts keyed by action.
     var shortcuts: [ShortcutAction: KeyShortcut] {
         didSet {
+            guard shortcuts != oldValue else { return }
             let encodedMap = Dictionary(uniqueKeysWithValues: shortcuts.map { ($0.key.rawValue, $0.value) })
-            if let data = try? JSONEncoder().encode(encodedMap) {
+            if let data = try? Self.jsonEncoder.encode(encodedMap) {
                 defaults.set(data, forKey: DefaultsKey.customShortcuts)
             }
             if let toggle = shortcuts[.toggleOverlay], toggle != oldValue[.toggleOverlay] {
@@ -1357,7 +1449,12 @@ final class SessionState {
                     try SMAppService.mainApp.unregister()
                 }
             } catch {
-                // Non-fatal in unsigned/local debug builds; ignore quietly.
+                // Non-fatal in unsigned/local debug builds; record for troubleshooting.
+                DiagnosticLogger.shared.log(
+                    "state",
+                    "launchAtLoginError",
+                    details: "target=\(newValue) error=\"\(error.localizedDescription)\""
+                )
             }
         }
     }
@@ -1377,26 +1474,30 @@ final class SessionState {
     @ObservationIgnored var onToolbarVisibilityChanged: (() -> Void)?
     @ObservationIgnored var onToolOrBoardChanged: (() -> Void)?
     @ObservationIgnored var onVisualConfigChanged: (() -> Void)?
+    @ObservationIgnored var onFocusConfigChanged: (() -> Void)?
     @ObservationIgnored var onHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onKeystrokesHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onCameraHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onCameraCyclePositionHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onRecordingHotkeyChanged: ((HotkeyShortcut) -> Void)?
+    @ObservationIgnored var onSuspendGlobalHotkeys: ((Bool) -> Void)?
     @ObservationIgnored var onToggleRecording: (() -> Void)?
     @ObservationIgnored var onDisplaySelectionChanged: (() -> Void)?
     @ObservationIgnored var onKeystrokesConfigChanged: (() -> Void)?
     @ObservationIgnored var onCameraConfigChanged: (() -> Void)?
+    @ObservationIgnored var onCameraAppearanceChanged: (() -> Void)?
     @ObservationIgnored var onCameraPositionChanged: ((String?, Bool) -> Void)?
     @ObservationIgnored var onAppEnabledChanged: ((Bool) -> Void)?
     @ObservationIgnored var onDiagnosticLoggingChanged: ((Bool) -> Void)?
     @ObservationIgnored var onOpenSettings: (() -> Void)?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, debouncePersistence: Bool? = nil) {
         self.defaults = defaults
+        self.shouldDebouncePersistence = debouncePersistence ?? (defaults === UserDefaults.standard)
         self.penColor = defaults.string(forKey: DefaultsKey.penColor).flatMap(PenColor.init(rawValue:)) ?? .red
         let loadedLightPalette: [BoardPaletteColor]
         if let paletteData = defaults.data(forKey: DefaultsKey.lightBoardPalette),
-           let decodedPalette = try? JSONDecoder().decode([BoardPaletteColor].self, from: paletteData),
+           let decodedPalette = try? Self.jsonDecoder.decode([BoardPaletteColor].self, from: paletteData),
            !decodedPalette.isEmpty {
             loadedLightPalette = decodedPalette
         } else {
@@ -1406,7 +1507,7 @@ final class SessionState {
 
         let loadedDarkPalette: [BoardPaletteColor]
         if let paletteData = defaults.data(forKey: DefaultsKey.darkBoardPalette),
-           let decodedPalette = try? JSONDecoder().decode([BoardPaletteColor].self, from: paletteData),
+           let decodedPalette = try? Self.jsonDecoder.decode([BoardPaletteColor].self, from: paletteData),
            !decodedPalette.isEmpty {
             loadedDarkPalette = decodedPalette
         } else {
@@ -1418,9 +1519,12 @@ final class SessionState {
         self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, loadedLightPalette.count - 1))
         self.penWidth = defaults.string(forKey: DefaultsKey.penWidth).flatMap(PenWidth.init(rawValue:)) ?? .medium
         let savedFillOpacity = defaults.double(forKey: DefaultsKey.fillOpacity)
-        self.fillOpacity = savedFillOpacity > 0 ? min(max(savedFillOpacity, 0.15), 1.0) : 0.25
+        self.fillOpacity = (savedFillOpacity.isFinite && savedFillOpacity > 0)
+            ? Self.clampFinite(savedFillOpacity, to: 0.15...1.0, fallback: 0.25)
+            : 0.25
         if defaults.object(forKey: DefaultsKey.fillGapTolerance) != nil {
-            self.fillGapTolerance = CGFloat(min(max(defaults.double(forKey: DefaultsKey.fillGapTolerance), 0), 8.0))
+            let savedGap = defaults.double(forKey: DefaultsKey.fillGapTolerance)
+            self.fillGapTolerance = CGFloat(Self.clampFinite(savedGap, to: 0...8.0, fallback: 2.5))
         } else {
             self.fillGapTolerance = 2.5
         }
@@ -1434,15 +1538,19 @@ final class SessionState {
         }
 
         let savedFade = defaults.double(forKey: DefaultsKey.sharpieFadeDuration)
-        self.sharpieFadeDuration = savedFade > 0 ? min(max(savedFade, 0.35), 3.0) : 1.0
+        self.sharpieFadeDuration = (savedFade.isFinite && savedFade > 0)
+            ? Self.clampFinite(savedFade, to: 0.35...3.0, fallback: 1.0)
+            : 1.0
 
         let savedRadius = defaults.double(forKey: DefaultsKey.focusRadius)
-        self.focusRadius = savedRadius > 0
-            ? CGFloat(min(max(savedRadius, Double(Self.focusRadiusRange.lowerBound)), Double(Self.focusRadiusRange.upperBound)))
+        self.focusRadius = (savedRadius.isFinite && savedRadius > 0)
+            ? Self.clampFinite(CGFloat(savedRadius), to: Self.focusRadiusRange, fallback: 135)
             : 135
 
         let savedDim = defaults.double(forKey: DefaultsKey.focusDimOpacity)
-        self.focusDimOpacity = savedDim > 0 ? min(max(savedDim, 0.20), 0.90) : 0.62
+        self.focusDimOpacity = (savedDim.isFinite && savedDim > 0)
+            ? Self.clampFinite(savedDim, to: 0.20...0.90, fallback: 0.62)
+            : 0.62
         self.autoClearOnHide = defaults.bool(forKey: DefaultsKey.autoClearOnHide)
         self.pencilOnlyMode = defaults.bool(forKey: DefaultsKey.pencilOnlyMode)
         self.diagnosticLoggingEnabled = defaults.bool(forKey: DefaultsKey.diagnosticLoggingEnabled)
@@ -1466,25 +1574,34 @@ final class SessionState {
         let savedMaxCount = defaults.integer(forKey: DefaultsKey.keystrokeMaxCount)
         self.keystrokeMaxCount = savedMaxCount > 0 ? min(max(savedMaxCount, 1), 10) : 5
         let savedDuration = defaults.double(forKey: DefaultsKey.keystrokeDuration)
-        self.keystrokeDuration = savedDuration > 0 ? min(max(savedDuration, 0.5), 5.0) : 1.8
+        self.keystrokeDuration = (savedDuration.isFinite && savedDuration > 0)
+            ? Self.clampFinite(savedDuration, to: 0.5...5.0, fallback: 1.8)
+            : 1.8
         self.keystrokePosition = defaults.string(forKey: DefaultsKey.keystrokePosition).flatMap(KeystrokePosition.init(rawValue:)) ?? .bottomCenter
+        let loadedIgnoredApps: [IgnoredKeystrokeApp]
         if let ignoredData = defaults.data(forKey: DefaultsKey.keystrokeIgnoredApps),
-           let decodedIgnored = try? JSONDecoder().decode([IgnoredKeystrokeApp].self, from: ignoredData) {
-            self.keystrokeIgnoredApps = decodedIgnored
+           let decodedIgnored = try? Self.jsonDecoder.decode([IgnoredKeystrokeApp].self, from: ignoredData) {
+            loadedIgnoredApps = decodedIgnored
         } else {
-            self.keystrokeIgnoredApps = []
+            loadedIgnoredApps = []
         }
+        self.keystrokeIgnoredApps = loadedIgnoredApps
+        self.ignoredKeystrokeBundleIDs = Set(loadedIgnoredApps.map(\.bundleIdentifier))
+
+        let loadedIgnoredShortcuts: [KeyShortcut]
         if let ignoredKeysData = defaults.data(forKey: DefaultsKey.keystrokeIgnoredShortcuts),
-           let decodedIgnoredKeys = try? JSONDecoder().decode([KeyShortcut].self, from: ignoredKeysData) {
-            self.keystrokeIgnoredShortcuts = decodedIgnoredKeys
+           let decodedIgnoredKeys = try? Self.jsonDecoder.decode([KeyShortcut].self, from: ignoredKeysData) {
+            loadedIgnoredShortcuts = decodedIgnoredKeys
         } else {
-            self.keystrokeIgnoredShortcuts = []
+            loadedIgnoredShortcuts = []
         }
+        self.keystrokeIgnoredShortcuts = loadedIgnoredShortcuts
+        self.ignoredKeystrokeShortcuts = Set(loadedIgnoredShortcuts)
 
         self.showCameraOverlay = defaults.bool(forKey: DefaultsKey.showCameraOverlay)
         let legacySelectedID = defaults.string(forKey: DefaultsKey.selectedCameraID) ?? ""
         if let savedEnabled = defaults.stringArray(forKey: DefaultsKey.enabledCameraIDs) {
-            self.enabledCameraIDs = savedEnabled
+            self.enabledCameraIDs = Self.deduplicatedPreservingOrder(savedEnabled)
         } else if !legacySelectedID.isEmpty {
             self.enabledCameraIDs = [legacySelectedID]
         } else {
@@ -1492,7 +1609,7 @@ final class SessionState {
         }
         self.editingCameraID = legacySelectedID
         if let profileData = defaults.data(forKey: DefaultsKey.cameraProfiles),
-           let decodedProfiles = try? JSONDecoder().decode([String: CameraDeviceProfile].self, from: profileData) {
+           let decodedProfiles = try? Self.jsonDecoder.decode([String: CameraDeviceProfile].self, from: profileData) {
             self.cameraProfiles = decodedProfiles.mapValues { $0.clamped() }
         } else {
             self.cameraProfiles = [:]
@@ -1504,7 +1621,7 @@ final class SessionState {
             self.isAppEnabled = true
         }
         if let savedData = defaults.data(forKey: DefaultsKey.savedSubControlState),
-           let decodedSaved = try? JSONDecoder().decode(SavedSubControlState.self, from: savedData) {
+           let decodedSaved = try? Self.jsonDecoder.decode(SavedSubControlState.self, from: savedData) {
             self.savedSubControlState = decodedSaved
         } else {
             self.savedSubControlState = SavedSubControlState()
@@ -1569,17 +1686,53 @@ final class SessionState {
             loadedShortcuts[action] = action.defaultShortcut
         }
         if let data = defaults.data(forKey: DefaultsKey.customShortcuts),
-           let decoded = try? JSONDecoder().decode([String: KeyShortcut].self, from: data) {
+           let decoded = try? Self.jsonDecoder.decode([String: KeyShortcut].self, from: data) {
             for (raw, value) in decoded {
                 if let action = ShortcutAction(rawValue: raw) {
                     loadedShortcuts[action] = value
                 }
             }
         } else if let legacyData = defaults.data(forKey: DefaultsKey.globalHotkey),
-                  let legacyToggle = try? JSONDecoder().decode(KeyShortcut.self, from: legacyData) {
+                  let legacyToggle = try? Self.jsonDecoder.decode(KeyShortcut.self, from: legacyData) {
             loadedShortcuts[.toggleOverlay] = legacyToggle
         }
         self.shortcuts = loadedShortcuts
+    }
+
+    isolated deinit {
+        flushPendingPersistence()
+    }
+
+    // MARK: - Persistence Debouncing
+
+    private func scheduleDebouncedWrite(forKey key: String, write: @escaping @MainActor () -> Void) {
+        guard shouldDebouncePersistence else {
+            write()
+            return
+        }
+        pendingWrites[key] = write
+        pendingPersistenceTask?.cancel()
+        pendingPersistenceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: Self.persistenceDebounceDuration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.flushPendingPersistence()
+        }
+    }
+
+    /// Synchronously flushes all coalesced `UserDefaults` writes immediately (call on terminate or restart).
+    func flushPendingPersistence() {
+        pendingPersistenceTask?.cancel()
+        pendingPersistenceTask = nil
+        guard !pendingWrites.isEmpty else { return }
+        let writes = pendingWrites
+        pendingWrites.removeAll()
+        for write in writes.values {
+            write()
+        }
     }
 
     // MARK: - Shortcut Helpers
@@ -1827,7 +1980,8 @@ final class SessionState {
     }
 
     func adjustFocusRadius(by delta: CGFloat) {
-        focusRadius = min(max(focusRadius + delta, Self.focusRadiusRange.lowerBound), Self.focusRadiusRange.upperBound)
+        guard delta.isFinite else { return }
+        focusRadius = Self.clampFinite(focusRadius + delta, to: Self.focusRadiusRange, fallback: focusRadius)
     }
 
     /// Selects a color by 1-based number key (1–9 on Whiteboard/Blackboard; 1–5 for Pen and 1–4 for Sharpie on screen).
@@ -1953,25 +2107,39 @@ final class SessionState {
 
     func setCameraEnabled(_ enabled: Bool, for cameraID: String) {
         guard !cameraID.isEmpty else { return }
-        if enabled {
-            if !enabledCameraIDs.contains(cameraID) {
-                // Assign an unoccupied default corner if this camera has no saved profile yet
-                if cameraProfiles[cameraID] == nil {
-                    let usedPositions = Set(enabledCameraIDs.map { profile(for: $0).position })
-                    let preferredCorner = CameraSmartPosition.cornerCycleOrder.first { !usedPositions.contains($0) }
-                        ?? CameraSmartPosition.allCases.first { !usedPositions.contains($0) }
-                        ?? .bottomRight
-                    var newProfile = CameraDeviceProfile.default
-                    newProfile.position = preferredCorner
-                    cameraProfiles[cameraID] = newProfile
+        var didChange = false
+        do {
+            isBatchUpdatingCamera = true
+            defer { isBatchUpdatingCamera = false }
+
+            if enabled {
+                if !enabledCameraIDs.contains(cameraID) {
+                    // Assign an unoccupied default corner if this camera has no saved profile yet
+                    if cameraProfiles[cameraID] == nil {
+                        let usedPositions = Set(enabledCameraIDs.map { profile(for: $0).position })
+                        let preferredCorner = CameraSmartPosition.cornerCycleOrder.first { !usedPositions.contains($0) }
+                            ?? CameraSmartPosition.allCases.first { !usedPositions.contains($0) }
+                            ?? .bottomRight
+                        var newProfile = CameraDeviceProfile.default
+                        newProfile.position = preferredCorner
+                        cameraProfiles[cameraID] = newProfile
+                    }
+                    if !enabledCameraIDs.contains(cameraID) {
+                        enabledCameraIDs.append(cameraID)
+                        didChange = true
+                    }
                 }
-                enabledCameraIDs.append(cameraID)
+                if editingCameraID.isEmpty {
+                    editingCameraID = cameraID
+                }
+            } else {
+                let previousCount = enabledCameraIDs.count
+                enabledCameraIDs.removeAll { $0 == cameraID }
+                didChange = enabledCameraIDs.count != previousCount
             }
-            if editingCameraID.isEmpty {
-                editingCameraID = cameraID
-            }
-        } else {
-            enabledCameraIDs.removeAll { $0 == cameraID }
+        }
+        if didChange {
+            onCameraConfigChanged?()
         }
     }
 
@@ -2027,10 +2195,15 @@ final class SessionState {
     }
 
     func snapCamera(_ cameraID: String, to position: CameraSmartPosition) {
-        var updated = profile(for: cameraID)
+        let key = cameraID.isEmpty ? Self.defaultCameraProfileKey : cameraID
+        var updated = profile(for: key)
         updated.position = position
         updated.customOrigin = nil
-        setProfile(updated, for: cameraID)
+        do {
+            isBatchUpdatingCamera = true
+            defer { isBatchUpdatingCamera = false }
+            cameraProfiles[key] = updated.clamped()
+        }
         onCameraPositionChanged?(cameraID, true)
     }
 
@@ -2042,12 +2215,19 @@ final class SessionState {
 
     func cycleAllCameraPositions() {
         let targets = enabledCameraIDs.isEmpty ? [Self.defaultCameraProfileKey] : enabledCameraIDs
+        var updatedProfiles = cameraProfiles
         for id in targets {
-            let current = profile(for: id)
+            let key = id.isEmpty ? Self.defaultCameraProfileKey : id
+            let current = (updatedProfiles[key] ?? .default).clamped()
             var updated = current
             updated.position = current.customOrigin != nil ? current.position : current.position.nextCorner
             updated.customOrigin = nil
-            cameraProfiles[id] = updated.clamped()
+            updatedProfiles[key] = updated.clamped()
+        }
+        do {
+            isBatchUpdatingCamera = true
+            defer { isBatchUpdatingCamera = false }
+            cameraProfiles = updatedProfiles
         }
         onCameraPositionChanged?(nil, true)
     }

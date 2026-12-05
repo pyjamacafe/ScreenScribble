@@ -5,19 +5,20 @@ import QuartzCore
 /// Floats above regular and full-screen Spaces while staying just below the menu bar and floating toolbar.
 final class CanvasPanel: NSPanel {
     /// Camera overlay with pass-through/hover OFF in transparent mode sits just below strokes so strokes draw on top.
-    static let transparentCameraUnderStrokesLevel = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+    nonisolated static let transparentCameraUnderStrokesLevel = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
     /// Transparent annotation mode sits just below the macOS menu bar (`.statusBar`).
-    static let transparentLevel: NSWindow.Level = .mainMenu
+    nonisolated static let transparentLevel: NSWindow.Level = .mainMenu
     /// Opaque Whiteboard / Blackboard backdrop sits 1 level above `.statusBar` so the macOS menu bar and Dock stay hidden behind the board.
-    static let boardBackdropLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+    nonisolated static let boardBackdropLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
     /// Camera overlay with pass-through/hover OFF in whiteboard mode sits between the opaque board backdrop and the strokes.
-    static let boardCameraUnderStrokesLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+    nonisolated static let boardCameraUnderStrokesLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
     /// Whiteboard / Blackboard strokes sit above both the opaque board backdrop and under-stroke cameras.
-    static let boardLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
+    nonisolated static let boardLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
     /// Floating presenter overlays (Toolbar, Keystrokes, hover-enabled Cameras, or Option-dragged Cameras) sit on top of everything.
-    static let floatingOverlayLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 4)
+    nonisolated static let floatingOverlayLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 4)
 
     var onKeyDown: ((NSEvent) -> Bool)?
+    private var lastUnhandledCommandKeyEquivalent: (timestamp: TimeInterval, keyCode: UInt16)?
 
     init(screenFrame: NSRect) {
         super.init(
@@ -53,6 +54,15 @@ final class CanvasPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           let last = lastUnhandledCommandKeyEquivalent,
+           last.timestamp == event.timestamp,
+           last.keyCode == event.keyCode {
+            lastUnhandledCommandKeyEquivalent = nil
+            super.keyDown(with: event)
+            return
+        }
+        lastUnhandledCommandKeyEquivalent = nil
         if let onKeyDown, onKeyDown(event) {
             return
         }
@@ -60,9 +70,14 @@ final class CanvasPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command) else {
+            return super.performKeyEquivalent(with: event)
+        }
         if let onKeyDown, onKeyDown(event) {
+            lastUnhandledCommandKeyEquivalent = nil
             return true
         }
+        lastUnhandledCommandKeyEquivalent = (event.timestamp, event.keyCode)
         return super.performKeyEquivalent(with: event)
     }
 }
@@ -79,13 +94,13 @@ final class BoardBackdropPanel: NSPanel {
             contentRect: screenFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
-            defer: false
+            defer: true
         )
 
         level = CanvasPanel.boardBackdropLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = true
-        backgroundColor = .clear
+        backgroundColor = .black
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -108,7 +123,9 @@ final class BoardBackdropPanel: NSPanel {
 final class BoardBackdropView: NSView {
     private let colorLayer = CALayer()
     private let gridLayer = CALayer()
-    private var lastGridSignature: String = ""
+    private var lastBoardMode: BoardMode?
+    private var lastPattern: BoardPattern?
+    private var lastScale: CGFloat = 0
     private var currentPanOffset: CGPoint = .zero
 
     override init(frame frameRect: NSRect) {
@@ -140,37 +157,87 @@ final class BoardBackdropView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        colorLayer.frame = bounds
-        layoutGridLayer()
+        if colorLayer.frame != bounds {
+            colorLayer.frame = bounds
+        }
+        if !gridLayer.isHidden {
+            layoutGridLayer()
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = window?.backingScaleFactor ?? 2.0
+        guard scale != lastScale else { return }
+        lastScale = scale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = scale
+        colorLayer.contentsScale = scale
+        gridLayer.contentsScale = scale
+        if let mode = lastBoardMode, let pattern = lastPattern {
+            updatePattern(boardMode: mode, pattern: pattern)
+        }
         CATransaction.commit()
     }
 
     func sync(boardMode: BoardMode, pattern: BoardPattern, panOffset: CGPoint) {
         currentPanOffset = panOffset
+        let shouldHideGrid = (pattern == .none || boardMode == .transparent)
+        let currentScale = window?.backingScaleFactor ?? 2.0
+        let modeChanged = (lastBoardMode != boardMode)
+        let patternChanged = (lastPattern != pattern)
+        let scaleChanged = (lastScale != currentScale)
+        let boundsChanged = (colorLayer.frame != bounds)
+
+        // Fast path during pan when appearance is unchanged and grid is hidden.
+        if !modeChanged && !patternChanged && !scaleChanged && !boundsChanged && shouldHideGrid && gridLayer.isHidden {
+            return
+        }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        colorLayer.frame = bounds
-        colorLayer.backgroundColor = boardMode.cgColor
-        gridLayer.isHidden = (pattern == .none || boardMode == .transparent)
-        updatePatternIfNeeded(boardMode: boardMode, pattern: pattern)
-        layoutGridLayer()
+        if boundsChanged {
+            colorLayer.frame = bounds
+        }
+        if modeChanged {
+            colorLayer.backgroundColor = boardMode.cgColor
+        }
+        if gridLayer.isHidden != shouldHideGrid {
+            gridLayer.isHidden = shouldHideGrid
+        }
+        if modeChanged || patternChanged || scaleChanged {
+            lastBoardMode = boardMode
+            lastPattern = pattern
+            lastScale = currentScale
+            layer?.contentsScale = currentScale
+            colorLayer.contentsScale = currentScale
+            gridLayer.contentsScale = currentScale
+            updatePattern(boardMode: boardMode, pattern: pattern)
+        }
+        if !shouldHideGrid {
+            layoutGridLayer()
+        }
         CATransaction.commit()
     }
 
     private func layoutGridLayer() {
+        guard !gridLayer.isHidden else { return }
         let spacing = AnnotationCanvasView.boardGridSpacing
+        let targetSize = CGSize(width: bounds.width + spacing * 2, height: bounds.height + spacing * 2)
+        if gridLayer.bounds.size != targetSize {
+            gridLayer.bounds = CGRect(origin: .zero, size: targetSize)
+        }
         let wrappedX = currentPanOffset.x.truncatingRemainder(dividingBy: spacing)
         let wrappedY = currentPanOffset.y.truncatingRemainder(dividingBy: spacing)
-        gridLayer.frame = bounds
-            .insetBy(dx: -spacing, dy: -spacing)
-            .offsetBy(dx: wrappedX, dy: wrappedY)
+        let targetPosition = CGPoint(x: bounds.midX + wrappedX, y: bounds.midY + wrappedY)
+        if gridLayer.position != targetPosition {
+            gridLayer.position = targetPosition
+        }
     }
 
-    private func updatePatternIfNeeded(boardMode: BoardMode, pattern: BoardPattern) {
-        let signature = "\(boardMode.rawValue)_\(pattern.rawValue)"
-        guard lastGridSignature != signature else { return }
-        lastGridSignature = signature
-
+    private func updatePattern(boardMode: BoardMode, pattern: BoardPattern) {
         guard pattern != .none, boardMode != .transparent else {
             gridLayer.backgroundColor = NSColor.clear.cgColor
             return

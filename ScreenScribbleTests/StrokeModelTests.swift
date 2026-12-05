@@ -983,7 +983,7 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
-    func testFloodFillFillsClosedShapeRejectsOpenShapeAndSupportsUndoAndEraser() {
+    func testFloodFillFillsClosedShapeRejectsOpenShapeAndSupportsUndoAndEraser() async {
         let suiteName = "com.screenscribble.tests.floodfill.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1010,6 +1010,7 @@ final class StrokeModelTests: XCTestCase {
         state.selectTool(.fill)
         canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        await canvas.flushPendingFloodFills()
         XCTAssertEqual(canvas.boardFillCount, 1, "Flood fill should fill a closed shape")
         XCTAssertFalse(canvas.boardFills[0].contours.isEmpty)
         XCTAssertEqual(canvas.boardFills[0].opacity, 0.40, accuracy: 0.001)
@@ -1017,6 +1018,7 @@ final class StrokeModelTests: XCTestCase {
         // Tap outside the square (open space) — bleed guard should reject
         canvas.handlePointerDown(at: CGPoint(x: 50, y: 50), isStylus: false, timestamp: 3.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 3.05)
+        await canvas.flushPendingFloodFills()
         XCTAssertEqual(canvas.boardFillCount, 1, "Flood fill must reject unbounded open regions")
 
         // Undo & Redo for fill
@@ -1038,7 +1040,7 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
-    func testScenesCaptureNavigateAndExportFillsAndScenesToWB() {
+    func testScenesCaptureNavigateAndExportFillsAndScenesToWB() async {
         let suiteName = "com.screenscribble.tests.sceneswb.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1061,6 +1063,7 @@ final class StrokeModelTests: XCTestCase {
         state.selectTool(.fill)
         canvas.handlePointerDown(at: CGPoint(x: 470, y: 350), isStylus: false, timestamp: 2.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        await canvas.flushPendingFloodFills()
         XCTAssertEqual(canvas.boardFillCount, 1)
 
         // Pan whiteboard and capture scene
@@ -1124,7 +1127,7 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
-    func testSelectionToolSelectsMovesAndDeletesPenSharpieAndFillTogether() {
+    func testSelectionToolSelectsMovesAndDeletesPenSharpieAndFillTogether() async {
         let suiteName = "com.screenscribble.tests.selectallelements.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1150,6 +1153,7 @@ final class StrokeModelTests: XCTestCase {
         state.selectTool(.fill)
         canvas.handlePointerDown(at: CGPoint(x: 270, y: 270), isStylus: false, timestamp: 2.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        await canvas.flushPendingFloodFills()
 
         // 3. Draw a persistent sharpie stroke across the square
         state.selectTool(.sharpie)
@@ -1201,7 +1205,7 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
-    func testFillSubToolbarCyclesOpacityGapClosingAndReplaceVsBlendModes() {
+    func testFillSubToolbarCyclesOpacityGapClosingAndReplaceVsBlendModes() async {
         let suiteName = "com.screenscribble.tests.filloptions.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1248,11 +1252,13 @@ final class StrokeModelTests: XCTestCase {
         state.fillOpacity = 0.25
         canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        await canvas.flushPendingFloodFills()
         XCTAssertEqual(canvas.boardFillCount, 1)
 
         state.fillOpacity = 0.75
         canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.5)
         canvas.handlePointerUp(isStylus: false, timestamp: 2.55)
+        await canvas.flushPendingFloodFills()
         XCTAssertEqual(canvas.boardFillCount, 1, "Replace mode must replace existing overlapping fill")
         XCTAssertEqual(canvas.boardFills[0].opacity, 0.75, accuracy: 0.001)
 
@@ -1265,6 +1271,7 @@ final class StrokeModelTests: XCTestCase {
         state.fillOpacity = 0.50
         canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 3.0)
         canvas.handlePointerUp(isStylus: false, timestamp: 3.05)
+        await canvas.flushPendingFloodFills()
         XCTAssertEqual(canvas.boardFillCount, 2, "Blend mode must layer new fill on top of existing fill")
     }
 
@@ -1404,5 +1411,188 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertEqual(adaptedNS.redComponent, 0.05, accuracy: 0.01)
         XCTAssertEqual(adaptedNS.greenComponent, 0.05, accuracy: 0.01)
         XCTAssertEqual(adaptedNS.blueComponent, 0.05, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testNSEventSubtypeSafetyOnEnterExitAndTabletEvents() {
+        let suiteName = "com.screenscribble.tests.subtype.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.selectTool(.focus)
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+
+        if let entered = NSEvent.enterExitEvent(
+            with: .mouseEntered,
+            location: NSPoint(x: 100, y: 100),
+            modifierFlags: [],
+            timestamp: 1.0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            trackingNumber: 1,
+            userData: nil
+        ) {
+            XCTAssertFalse(DiagnosticLogger.supportsSubtype(entered.type))
+            XCTAssertFalse(DiagnosticLogger.formatNSEvent(entered).isEmpty)
+            canvas.mouseEntered(with: entered)
+        } else {
+            XCTFail("Expected enterExitEvent(.mouseEntered)")
+        }
+
+        if let exited = NSEvent.enterExitEvent(
+            with: .mouseExited,
+            location: NSPoint(x: 100, y: 100),
+            modifierFlags: [],
+            timestamp: 1.1,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            trackingNumber: 1,
+            userData: nil
+        ) {
+            XCTAssertFalse(DiagnosticLogger.supportsSubtype(exited.type))
+            XCTAssertFalse(DiagnosticLogger.formatNSEvent(exited).isEmpty)
+        }
+
+        if let cgTab = CGEvent(source: nil) {
+            cgTab.type = .tabletPointer
+            if let ev = NSEvent(cgEvent: cgTab) {
+                XCTAssertFalse(DiagnosticLogger.supportsSubtype(ev.type))
+                XCTAssertFalse(DiagnosticLogger.formatNSEvent(ev).isEmpty)
+            }
+            cgTab.type = .tabletProximity
+            if let ev = NSEvent(cgEvent: cgTab) {
+                XCTAssertFalse(DiagnosticLogger.supportsSubtype(ev.type))
+                XCTAssertFalse(DiagnosticLogger.formatNSEvent(ev).isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testSessionStateClampsNaNAndPreventsCameraEnableReentrancyDuplication() {
+        let suiteName = "com.screenscribble.tests.nan.reentrancy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.fillOpacity = .nan
+        state.fillGapTolerance = .nan
+        state.sharpieFadeDuration = .nan
+        state.focusRadius = .nan
+        state.focusDimOpacity = .nan
+        state.keystrokeDuration = .nan
+        state.adjustFocusRadius(by: .nan)
+        state.adjustFocusRadius(by: .infinity)
+
+        XCTAssertTrue(state.fillOpacity.isFinite)
+        XCTAssertTrue(state.fillGapTolerance.isFinite)
+        XCTAssertTrue(state.sharpieFadeDuration.isFinite)
+        XCTAssertTrue(state.focusRadius.isFinite)
+        XCTAssertTrue(state.focusDimOpacity.isFinite)
+        XCTAssertTrue(state.keystrokeDuration.isFinite)
+
+        var configCallbackCount = 0
+        state.onCameraConfigChanged = { [weak state] in
+            configCallbackCount += 1
+            if let state, state.enabledCameraIDs.isEmpty {
+                state.setCameraEnabled(true, for: "cam-alpha")
+            }
+        }
+        state.setCameraEnabled(true, for: "cam-alpha")
+        XCTAssertEqual(state.enabledCameraIDs, ["cam-alpha"])
+        XCTAssertEqual(configCallbackCount, 1)
+
+        // Reload with duplicate persisted entries -> deduplicated cleanly
+        defaults.set(["cam-alpha", "cam-alpha", "cam-beta", "cam-alpha"], forKey: "enabledCameraIDs")
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-alpha", "cam-beta"])
+    }
+
+    @MainActor
+    func testMultiEventEraserSweepUndoPreservesExactZOrder() {
+        let suiteName = "com.screenscribble.tests.eraserzorder.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+        canvas.syncBoardMode()
+
+        state.selectTool(.pen)
+        for i in 0..<4 {
+            let x = CGFloat(100 + i * 80)
+            canvas.handlePointerDown(at: CGPoint(x: x, y: 200), isStylus: false, timestamp: Double(i))
+            canvas.handlePointerDragged(at: CGPoint(x: x, y: 300), isStylus: false, timestamp: Double(i) + 0.1)
+            canvas.handlePointerUp(isStylus: false, timestamp: Double(i) + 0.2)
+        }
+        let originalIDs = canvas.boardStrokes.map(\.id)
+        XCTAssertEqual(originalIDs.count, 4)
+
+        // Sweep across A (100), B (180), C (260) in separate drag events, leaving D (340)
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 250), isStylus: false, timestamp: 10.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 180, y: 250), isStylus: false, timestamp: 10.1)
+        canvas.handlePointerDragged(at: CGPoint(x: 260, y: 250), isStylus: false, timestamp: 10.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 10.3)
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), [originalIDs[3]])
+
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), originalIDs, "Undo must restore exact original Z-order")
+
+        canvas.redo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), [originalIDs[3]])
+    }
+
+    @MainActor
+    func testMidStrokeBoardSwitchCommitsToOriginatingSurfaceAndClearDropsUndo() {
+        let suiteName = "com.screenscribble.tests.midstroke.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .transparent
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), state: state)
+        state.onToolOrBoardChanged = { canvas.syncBoardMode() }
+
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 120, y: 120), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 220, y: 220), isStylus: false, timestamp: 1.1)
+        // Switch board mode mid-stroke before mouseUp
+        state.setBoardMode(.whiteboard)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+
+        XCTAssertEqual(canvas.screenStrokeCount, 1, "Mid-stroke board switch must commit stroke to originating screen surface")
+        XCTAssertEqual(canvas.boardStrokeCount, 0, "Board surface must remain untouched")
+
+        // Verify non-undoable clear still wipes history after an undoable clear
+        state.setBoardMode(.transparent)
+        canvas.clearAll(recordUndo: true)
+        XCTAssertTrue(canvas.canUndo)
+        canvas.clearAll(recordUndo: false)
+        XCTAssertFalse(canvas.canUndo, "Non-undoable clear must clear undoStack even when visible surface is empty")
+    }
+
+    @MainActor
+    func testScenesOnlyWBExportProducesFiniteCoordinates() throws {
+        let scene = BoardScene(name: "S1", centerX: -250, centerY: 180, scale: 1.0)
+        let data = WhiteboardWBExporter.exportWBData(
+            strokes: [],
+            fills: [],
+            scenes: [scene]
+        )
+        let exported = try XCTUnwrap(data, "Scenes-only .wb export should succeed with finite coordinates")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: exported) as? [String: Any])
+        let scenes = try XCTUnwrap(json["scenes"] as? [[String: Any]])
+        XCTAssertEqual(scenes.count, 1)
+        let cx = try XCTUnwrap(scenes[0]["centerX"] as? Double)
+        let cy = try XCTUnwrap(scenes[0]["centerY"] as? Double)
+        XCTAssertTrue(cx.isFinite && abs(cx) < 10_000, "Expected finite margin-aligned centerX, got \(cx)")
+        XCTAssertTrue(cy.isFinite && abs(cy) < 10_000, "Expected finite margin-aligned centerY, got \(cy)")
     }
 }

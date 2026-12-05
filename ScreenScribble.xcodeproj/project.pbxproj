@@ -11,7 +11,6 @@
 		A10000252C00000100000001 /* StatusBarMenuController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000252C00000100000001 /* StatusBarMenuController.swift */; };
 		A10000022C00000100000001 /* SessionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000022C00000100000001 /* SessionState.swift */; };
 		A10000032C00000100000001 /* HotkeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000032C00000100000001 /* HotkeyManager.swift */; };
-		A10000102C00000100000001 /* FnKeyMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000122C00000100000001 /* FnKeyMonitor.swift */; };
 		A10000112C00000100000001 /* UpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000132C00000100000001 /* UpdateManager.swift */; };
 		A10000172C00000100000001 /* AppRelauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000192C00000100000001 /* AppRelauncher.swift */; };
 		A10000192C00000100000001 /* DiagnosticLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100001B2C00000100000001 /* DiagnosticLogger.swift */; };
@@ -65,7 +64,6 @@
 		B10000252C00000100000001 /* StatusBarMenuController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarMenuController.swift; sourceTree = "<group>"; };
 		B10000022C00000100000001 /* SessionState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionState.swift; sourceTree = "<group>"; };
 		B10000032C00000100000001 /* HotkeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyManager.swift; sourceTree = "<group>"; };
-		B10000122C00000100000001 /* FnKeyMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FnKeyMonitor.swift; sourceTree = "<group>"; };
 		B10000132C00000100000001 /* UpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateManager.swift; sourceTree = "<group>"; };
 		B10000192C00000100000001 /* AppRelauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppRelauncher.swift; sourceTree = "<group>"; };
 		B100001B2C00000100000001 /* DiagnosticLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticLogger.swift; sourceTree = "<group>"; };
@@ -160,7 +158,6 @@
 				B10000252C00000100000001 /* StatusBarMenuController.swift */,
 				B10000022C00000100000001 /* SessionState.swift */,
 				B10000032C00000100000001 /* HotkeyManager.swift */,
-				B10000122C00000100000001 /* FnKeyMonitor.swift */,
 				B10000132C00000100000001 /* UpdateManager.swift */,
 				B10000192C00000100000001 /* AppRelauncher.swift */,
 				B100001B2C00000100000001 /* DiagnosticLogger.swift */,
@@ -386,7 +383,6 @@
 				A10000252C00000100000001 /* StatusBarMenuController.swift in Sources */,
 				A10000022C00000100000001 /* SessionState.swift in Sources */,
 				A10000032C00000100000001 /* HotkeyManager.swift in Sources */,
-				A10000102C00000100000001 /* FnKeyMonitor.swift in Sources */,
 				A10000112C00000100000001 /* UpdateManager.swift in Sources */,
 				A10000172C00000100000001 /* AppRelauncher.swift in Sources */,
 				A10000192C00000100000001 /* DiagnosticLogger.swift in Sources */,
@@ -474,9 +470,11 @@
 				CLANG_ENABLE_OBJC_ARC = YES;
 				COMBINE_HIDPI_IMAGES = YES;
 				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;

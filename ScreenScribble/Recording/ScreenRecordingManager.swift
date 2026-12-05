@@ -5,6 +5,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import Observation
+import os
 @preconcurrency import ScreenCaptureKit
 import VideoToolbox
 
@@ -24,11 +25,20 @@ final class RecordingAssetWriter: @unchecked Sendable {
     private let systemAudioInput: AVAssetWriterInput?
     private let microphoneAudioInput: AVAssetWriterInput?
 
-    private var isStarted: Bool = false
+    private enum WriterState {
+        case idle
+        case writing
+        case failed(Error)
+        case finishing([CheckedContinuation<Result<URL, Error>, Never>])
+        case finished(Result<URL, Error>)
+    }
+
+    private var writerState: WriterState = .idle
     private var hasStartedSession: Bool = false
-    private var isFinishing: Bool = false
     private var firstVideoPTS: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
+    private var lastSystemAudioPTS: CMTime = .invalid
+    private var lastMicrophoneAudioPTS: CMTime = .invalid
     private var writtenVideoFrames: Int = 0
     private var onFailure: (@Sendable (Error) -> Void)?
 
@@ -132,34 +142,65 @@ final class RecordingAssetWriter: @unchecked Sendable {
     func start() throws {
         var startError: Error?
         writerQueue.sync {
-            guard !isStarted else { return }
-            if assetWriter.startWriting() {
-                isStarted = true
-            } else {
-                startError = assetWriter.error ?? NSError(
-                    domain: "com.screenscribble.recording",
-                    code: -103,
-                    userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed to start writing."]
-                )
-            }
+            startError = startOnQueue()
         }
         if let startError {
             throw startError
         }
     }
 
+    func startAsync() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            writerQueue.async { [self] in
+                if let err = startOnQueue() {
+                    continuation.resume(throwing: err)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private func startOnQueue() -> Error? {
+        switch writerState {
+        case .writing:
+            return nil
+        case .idle:
+            if assetWriter.startWriting() {
+                writerState = .writing
+                return nil
+            } else {
+                let err = assetWriter.error ?? NSError(
+                    domain: "com.screenscribble.recording",
+                    code: -103,
+                    userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed to start writing."]
+                )
+                writerState = .failed(err)
+                return err
+            }
+        case .failed(let err):
+            return err
+        case .finishing, .finished:
+            return NSError(
+                domain: "com.screenscribble.recording",
+                code: -106,
+                userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter has already been finalized."]
+            )
+        }
+    }
+
     /// Appends a live `SCStream` sample buffer. Must be called on `writerQueue` (the `SCStreamOutput` queue).
     func appendStreamSampleBuffer(_ sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard isStarted, !isFinishing else { return }
+        guard case .writing = writerState else { return }
         guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         switch type {
         case .screen:
             appendScreenSampleBufferOnQueue(sampleBuffer)
         case .audio:
-            appendAudioSampleBufferOnQueue(sampleBuffer, to: systemAudioInput)
+            appendAudioSampleBufferOnQueue(sampleBuffer, to: systemAudioInput, isMicrophone: false)
         case .microphone:
-            appendAudioSampleBufferOnQueue(sampleBuffer, to: microphoneAudioInput)
+            appendAudioSampleBufferOnQueue(sampleBuffer, to: microphoneAudioInput, isMicrophone: true)
         @unknown default:
             break
         }
@@ -188,38 +229,92 @@ final class RecordingAssetWriter: @unchecked Sendable {
     func finish() async -> Result<URL, Error> {
         await withCheckedContinuation { continuation in
             writerQueue.async { [self] in
-                guard !isFinishing else {
-                    continuation.resume(returning: .success(outputURL))
-                    return
-                }
-                isFinishing = true
+                switch writerState {
+                case .finishing(var waiters):
+                    waiters.append(continuation)
+                    writerState = .finishing(waiters)
 
-                guard isStarted, hasStartedSession, assetWriter.status == .writing else {
+                case .finished(let result):
+                    continuation.resume(returning: result)
+
+                case .failed(let err):
+                    onFailure = nil
+                    if writtenVideoFrames == 0 {
+                        if assetWriter.status == .writing {
+                            assetWriter.cancelWriting()
+                        }
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
+                    // Preserve `outputURL` when `writtenVideoFrames > 0` so flushed 5s moof fragments stay intact.
+                    let result: Result<URL, Error> = .failure(err)
+                    writerState = .finished(result)
+                    continuation.resume(returning: result)
+
+                case .idle:
+                    onFailure = nil
                     assetWriter.cancelWriting()
-                    try? FileManager.default.removeItem(at: outputURL)
+                    if writtenVideoFrames == 0 {
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
                     let err = assetWriter.error ?? NSError(
                         domain: "com.screenscribble.recording",
                         code: -104,
                         userInfo: [NSLocalizedDescriptionKey: "No video frames were captured before stopping."]
                     )
-                    continuation.resume(returning: .failure(err))
-                    return
-                }
+                    let result: Result<URL, Error> = .failure(err)
+                    writerState = .finished(result)
+                    continuation.resume(returning: result)
 
-                videoInput.markAsFinished()
-                systemAudioInput?.markAsFinished()
-                microphoneAudioInput?.markAsFinished()
-
-                assetWriter.finishWriting { [assetWriter, outputURL] in
-                    if assetWriter.status == .completed {
-                        continuation.resume(returning: .success(outputURL))
-                    } else {
+                case .writing:
+                    onFailure = nil
+                    guard hasStartedSession, writtenVideoFrames > 0, assetWriter.status == .writing else {
+                        if writtenVideoFrames == 0 {
+                            assetWriter.cancelWriting()
+                            try? FileManager.default.removeItem(at: outputURL)
+                        }
+                        let fallbackMessage = writtenVideoFrames == 0
+                            ? "No video frames were captured before stopping."
+                            : "Recording ended unexpectedly before finalization."
                         let err = assetWriter.error ?? NSError(
                             domain: "com.screenscribble.recording",
-                            code: -105,
-                            userInfo: [NSLocalizedDescriptionKey: "Failed to finalize recording file."]
+                            code: -104,
+                            userInfo: [NSLocalizedDescriptionKey: fallbackMessage]
                         )
-                        continuation.resume(returning: .failure(err))
+                        let result: Result<URL, Error> = .failure(err)
+                        writerState = .finished(result)
+                        continuation.resume(returning: result)
+                        return
+                    }
+
+                    videoInput.markAsFinished()
+                    systemAudioInput?.markAsFinished()
+                    microphoneAudioInput?.markAsFinished()
+                    writerState = .finishing([continuation])
+
+                    assetWriter.finishWriting { [self] in
+                        self.writerQueue.async {
+                            let result: Result<URL, Error>
+                            if self.assetWriter.status == .completed {
+                                result = .success(self.outputURL)
+                            } else {
+                                let err = self.assetWriter.error ?? NSError(
+                                    domain: "com.screenscribble.recording",
+                                    code: -105,
+                                    userInfo: [NSLocalizedDescriptionKey: "Failed to finalize recording file."]
+                                )
+                                result = .failure(err)
+                            }
+                            let waiters: [CheckedContinuation<Result<URL, Error>, Never>]
+                            if case .finishing(let pending) = self.writerState {
+                                waiters = pending
+                            } else {
+                                waiters = []
+                            }
+                            self.writerState = .finished(result)
+                            for waiter in waiters {
+                                waiter.resume(returning: result)
+                            }
+                        }
                     }
                 }
             }
@@ -227,6 +322,14 @@ final class RecordingAssetWriter: @unchecked Sendable {
     }
 
     // MARK: - Queue-Isolated Append Helpers
+
+    private func transitionToFailedOnQueue(_ error: Error) {
+        guard case .writing = writerState else { return }
+        writerState = .failed(error)
+        let handler = onFailure
+        onFailure = nil
+        handler?(error)
+    }
 
     private func appendScreenSampleBufferOnQueue(_ sampleBuffer: CMSampleBuffer) {
         // ScreenCaptureKit delivers idle/blank status buffers with no pixel data; skip anything other than `.complete`.
@@ -244,48 +347,88 @@ final class RecordingAssetWriter: @unchecked Sendable {
     }
 
     private func appendPixelBufferOnQueue(_ pixelBuffer: CVPixelBuffer, presentationTime pts: CMTime) -> Bool {
+        guard case .writing = writerState else { return false }
         guard pts.isValid, !pts.isIndefinite else { return false }
         guard assetWriter.status == .writing else {
-            if let err = assetWriter.error {
-                isFinishing = true
-                onFailure?(err)
-            }
+            let err = assetWriter.error ?? NSError(
+                domain: "com.screenscribble.recording",
+                code: -107,
+                userInfo: [NSLocalizedDescriptionKey: "Video writer entered an unexpected state (status: \(assetWriter.status.rawValue))."]
+            )
+            transitionToFailedOnQueue(err)
             return false
         }
 
-        if !hasStartedSession {
-            assetWriter.startSession(atSourceTime: pts)
-            firstVideoPTS = pts
-            hasStartedSession = true
-        } else if lastVideoPTS.isValid && CMTimeCompare(pts, lastVideoPTS) <= 0 {
+        if hasStartedSession, lastVideoPTS.isValid, CMTimeCompare(pts, lastVideoPTS) <= 0 {
             // Drop duplicate or out-of-order timestamps to keep AVAssetWriter strictly monotonic.
             return false
         }
 
         guard videoInput.isReadyForMoreMediaData else { return false }
 
+        if !hasStartedSession {
+            assetWriter.startSession(atSourceTime: pts)
+            firstVideoPTS = pts
+            hasStartedSession = true
+        }
+
         let appended = pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: pts)
         if appended {
             lastVideoPTS = pts
             writtenVideoFrames += 1
-        } else if let err = assetWriter.error {
-            isFinishing = true
-            onFailure?(err)
+        } else if assetWriter.status != .writing || assetWriter.error != nil {
+            let err = assetWriter.error ?? NSError(
+                domain: "com.screenscribble.recording",
+                code: -108,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to append video frame to recording."]
+            )
+            transitionToFailedOnQueue(err)
         }
         return appended
     }
 
-    private func appendAudioSampleBufferOnQueue(_ sampleBuffer: CMSampleBuffer, to input: AVAssetWriterInput?) {
-        guard let input, hasStartedSession, assetWriter.status == .writing else { return }
+    private func appendAudioSampleBufferOnQueue(
+        _ sampleBuffer: CMSampleBuffer,
+        to input: AVAssetWriterInput?,
+        isMicrophone: Bool
+    ) {
+        guard case .writing = writerState else { return }
+        guard let input, hasStartedSession else { return }
+        guard assetWriter.status == .writing else {
+            let err = assetWriter.error ?? NSError(
+                domain: "com.screenscribble.recording",
+                code: -107,
+                userInfo: [NSLocalizedDescriptionKey: "Video writer entered an unexpected state (status: \(assetWriter.status.rawValue))."]
+            )
+            transitionToFailedOnQueue(err)
+            return
+        }
+        guard CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isValid, !pts.isIndefinite else { return }
         // Never append audio earlier than the initial video session timestamp.
         guard CMTimeCompare(pts, firstVideoPTS) >= 0 else { return }
+
+        let lastPTS = isMicrophone ? lastMicrophoneAudioPTS : lastSystemAudioPTS
+        if lastPTS.isValid, CMTimeCompare(pts, lastPTS) <= 0 {
+            return
+        }
+
         guard input.isReadyForMoreMediaData else { return }
 
-        if !input.append(sampleBuffer), let err = assetWriter.error {
-            isFinishing = true
-            onFailure?(err)
+        if input.append(sampleBuffer) {
+            if isMicrophone {
+                lastMicrophoneAudioPTS = pts
+            } else {
+                lastSystemAudioPTS = pts
+            }
+        } else if assetWriter.status != .writing || assetWriter.error != nil {
+            let err = assetWriter.error ?? NSError(
+                domain: "com.screenscribble.recording",
+                code: -109,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to append audio samples to recording."]
+            )
+            transitionToFailedOnQueue(err)
         }
     }
 }
@@ -294,10 +437,11 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
 private final class RecordingStreamBridge: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
     let writer: RecordingAssetWriter
-    var onStreamStopped: (@Sendable (Error?) -> Void)?
+    let onStreamStopped: (@Sendable (Error?) -> Void)?
 
-    init(writer: RecordingAssetWriter) {
+    init(writer: RecordingAssetWriter, onStreamStopped: (@Sendable (Error?) -> Void)? = nil) {
         self.writer = writer
+        self.onStreamStopped = onStreamStopped
         super.init()
     }
 
@@ -333,10 +477,13 @@ final class ScreenRecordingManager {
     @ObservationIgnored private var assetWriter: RecordingAssetWriter?
     @ObservationIgnored private var streamBridge: RecordingStreamBridge?
     @ObservationIgnored private var elapsedTask: Task<Void, Never>?
+    @ObservationIgnored private var microphoneDiscoveryTask: Task<Void, Never>?
     @ObservationIgnored private var activeConfig: RecordingConfigurationSnapshot?
     @ObservationIgnored private var autoEnabledVirtualDisplay: Bool = false
+    @ObservationIgnored private var autoVirtualDisplayGeneration: UInt64?
     @ObservationIgnored private var virtualDisplayManagerRef: VirtualDisplayManager?
     @ObservationIgnored private var currentRecordingURL: URL?
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
 
     var isRecording: Bool { state.isRecording }
     var isBusy: Bool { state.isBusy }
@@ -354,6 +501,11 @@ final class ScreenRecordingManager {
             refreshPermissionStatus()
             refreshMicrophones()
         }
+    }
+
+    isolated deinit {
+        elapsedTask?.cancel()
+        microphoneDiscoveryTask?.cancel()
     }
 
     // MARK: - Permissions & Device Discovery
@@ -391,28 +543,59 @@ final class ScreenRecordingManager {
 
     func resetStaleScreenCapturePermissionAndRePrompt() async {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
-        await Task.detached(priority: .userInitiated) {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             proc.arguments = ["reset", "ScreenCapture", bundleID]
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
-            try? proc.run()
-            proc.waitUntilExit()
-        }.value
+
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finishOnce: @Sendable () -> Void = {
+                let shouldResume = resumed.withLock { already in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+
+            proc.terminationHandler = { _ in
+                finishOnce()
+            }
+            do {
+                try proc.run()
+            } catch {
+                proc.terminationHandler = nil
+                finishOnce()
+            }
+        }
 
         _ = requestScreenRecordingPermission()
     }
 
     func refreshMicrophones() {
+        microphoneDiscoveryTask?.cancel()
+        microphoneDiscoveryTask = Task { @MainActor [weak self] in
+            let devices = await Task.detached(priority: .utility) {
+                Self.discoverMicrophones()
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.availableMicrophones = devices
+        }
+    }
+
+    private nonisolated static func discoverMicrophones() -> [RecordingAudioDevice] {
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone, .external],
             mediaType: .audio,
             position: .unspecified
         )
         let defaultID = AVCaptureDevice.default(for: .audio)?.uniqueID
-        availableMicrophones = discovery.devices
+        return discovery.devices
             .map { device in
                 RecordingAudioDevice(
                     id: device.uniqueID,
@@ -451,11 +634,15 @@ final class ScreenRecordingManager {
     ) async {
         guard !isRecording, !isBusy else { return }
 
+        sessionGeneration &+= 1
+        let expectedGen = sessionGeneration
+
         lastError = nil
         state = .starting
         activeConfig = configuration
         virtualDisplayManagerRef = virtualDisplayManager
         autoEnabledVirtualDisplay = false
+        autoVirtualDisplayGeneration = nil
 
         // 1. Check / request Screen Recording permission lazily on first record attempt.
         refreshPermissionStatus()
@@ -475,6 +662,7 @@ final class ScreenRecordingManager {
             if status == .notDetermined {
                 let allowed = await AVCaptureDevice.requestAccess(for: .audio)
                 microphoneAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                guard self.sessionGeneration == expectedGen, self.state == .starting else { return }
                 if !allowed {
                     useMicrophone = false
                 }
@@ -488,8 +676,15 @@ final class ScreenRecordingManager {
            let vdManager = virtualDisplayManager,
            !vdManager.isActive {
             vdManager.enable(preset: .hd720, autoMirror: configuration.virtualDisplayAutoMirror)
-            autoEnabledVirtualDisplay = true
-            try? await Task.sleep(for: .milliseconds(550))
+            if vdManager.isActive {
+                autoEnabledVirtualDisplay = true
+                autoVirtualDisplayGeneration = expectedGen
+                await vdManager.waitUntilReady()
+                guard self.sessionGeneration == expectedGen, self.state == .starting else {
+                    restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
+                    return
+                }
+            }
         }
 
         // 4. Query shareable displays & windows.
@@ -498,8 +693,16 @@ final class ScreenRecordingManager {
             shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             hasScreenRecordingPermission = true
         } catch {
-            restoreAutoVirtualDisplayIfNeeded()
+            guard self.sessionGeneration == expectedGen, self.state == .starting else {
+                restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
+                return
+            }
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             failStart(message: "Unable to access screen capture: \(error.localizedDescription)")
+            return
+        }
+        guard self.sessionGeneration == expectedGen, self.state == .starting else {
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             return
         }
 
@@ -513,7 +716,7 @@ final class ScreenRecordingManager {
             cursorPoint: cursorPoint,
             mainDisplayID: mainDisplayID
         ) else {
-            restoreAutoVirtualDisplayIfNeeded()
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             failStart(message: "No active display found to record.")
             return
         }
@@ -534,7 +737,7 @@ final class ScreenRecordingManager {
                 withIntermediateDirectories: true
             )
         } catch {
-            restoreAutoVirtualDisplayIfNeeded()
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             failStart(message: "Could not create recordings folder: \(error.localizedDescription)")
             return
         }
@@ -565,14 +768,23 @@ final class ScreenRecordingManager {
                 captureMicrophone: useMicrophone,
                 onFailure: { [weak self] error in
                     Task { @MainActor [weak self] in
-                        await self?.handleWriterFailure(error: error)
+                        await self?.handleWriterFailure(error: error, generation: expectedGen)
                     }
                 }
             )
-            try writer.start()
+            try await writer.startAsync()
         } catch {
-            restoreAutoVirtualDisplayIfNeeded()
+            guard self.sessionGeneration == expectedGen, self.state == .starting else {
+                restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
+                return
+            }
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             failStart(message: "Could not initialize video writer: \(error.localizedDescription)")
+            return
+        }
+        guard self.sessionGeneration == expectedGen, self.state == .starting else {
+            _ = await writer.finish()
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             return
         }
 
@@ -599,14 +811,16 @@ final class ScreenRecordingManager {
         streamConfig.capturesAudio = configuration.captureSystemAudio
         streamConfig.excludesCurrentProcessAudio = true
         streamConfig.captureMicrophone = useMicrophone
-        if useMicrophone, let micID = configuration.microphoneDeviceID, !micID.isEmpty {
+        if useMicrophone,
+           let micID = configuration.microphoneDeviceID,
+           !micID.isEmpty,
+           AVCaptureDevice(uniqueID: micID) != nil {
             streamConfig.microphoneCaptureDeviceID = micID
         }
 
-        let bridge = RecordingStreamBridge(writer: writer)
-        bridge.onStreamStopped = { [weak self] error in
+        let bridge = RecordingStreamBridge(writer: writer) { [weak self] error in
             Task { @MainActor [weak self] in
-                await self?.handleStreamDidStop(error: error)
+                await self?.handleStreamDidStop(error: error, generation: expectedGen)
             }
         }
 
@@ -623,8 +837,19 @@ final class ScreenRecordingManager {
             try await newStream.startCapture()
         } catch {
             _ = await writer.finish()
-            restoreAutoVirtualDisplayIfNeeded()
+            guard self.sessionGeneration == expectedGen, self.state == .starting else {
+                restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
+                return
+            }
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             failStart(message: "Failed to start recording: \(error.localizedDescription)")
+            return
+        }
+
+        guard self.sessionGeneration == expectedGen, self.state == .starting else {
+            try? await newStream.stopCapture()
+            _ = await writer.finish()
+            restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             return
         }
 
@@ -645,11 +870,12 @@ final class ScreenRecordingManager {
         state = .recording(startedAt: startedAt, fileURL: outputURL, width: pixelSize.width, height: pixelSize.height)
         elapsedSeconds = 0
         recordedFileSizeBytes = 0
-        startElapsedTimer(startedAt: startedAt, outputURL: outputURL)
+        startElapsedTimer(outputURL: outputURL, generation: expectedGen)
     }
 
     func stopRecording() async {
         guard isRecording || state == .starting else { return }
+        sessionGeneration &+= 1
         guard let activeStream = stream else {
             cleanupSession(resetToIdle: true)
             return
@@ -703,8 +929,12 @@ final class ScreenRecordingManager {
 
     // MARK: - Error / Unexpected Stop Handlers
 
-    private func handleWriterFailure(error: Error) async {
-        guard state != .stopping else { return }
+    private func handleWriterFailure(error: Error, generation expectedGen: UInt64) async {
+        guard sessionGeneration == expectedGen, (isRecording || state == .starting) else { return }
+        sessionGeneration &+= 1
+        state = .stopping
+        stopElapsedTimer()
+
         let message = "Recording error: \(error.localizedDescription)"
         DiagnosticLogger.shared.log("recording", "writerFailed", details: message)
         if let activeStream = stream {
@@ -718,8 +948,12 @@ final class ScreenRecordingManager {
         state = .error(message)
     }
 
-    private func handleStreamDidStop(error: Error?) async {
-        guard state != .stopping else { return }
+    private func handleStreamDidStop(error: Error?, generation expectedGen: UInt64) async {
+        guard sessionGeneration == expectedGen, (isRecording || state == .starting) else { return }
+        sessionGeneration &+= 1
+        state = .stopping
+        stopElapsedTimer()
+
         if let error {
             let message = "Recording stopped: \(error.localizedDescription)"
             DiagnosticLogger.shared.log("recording", "streamStopped", details: message)
@@ -738,23 +972,28 @@ final class ScreenRecordingManager {
 
     // MARK: - Timer & Cleanup
 
-    private func startElapsedTimer(startedAt: Date, outputURL: URL) {
+    private func startElapsedTimer(outputURL: URL, generation expectedGen: UInt64) {
         stopElapsedTimer()
+        let startInstant = ContinuousClock.now
         elapsedTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled, let self, self.isRecording else { break }
-                if let writer = self.assetWriter {
-                    let stats = writer.currentStats()
-                    self.elapsedSeconds = stats.durationSeconds > 0
-                        ? stats.durationSeconds
-                        : Date().timeIntervalSince(startedAt)
-                } else {
-                    self.elapsedSeconds = Date().timeIntervalSince(startedAt)
-                }
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path),
-                   let size = attrs[.size] as? NSNumber {
-                    self.recordedFileSizeBytes = size.int64Value
+                guard !Task.isCancelled, let self, self.isRecording, self.sessionGeneration == expectedGen else { break }
+                let duration = ContinuousClock.now - startInstant
+                let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+                self.elapsedSeconds = max(0, seconds)
+
+                let sizeBytes = await Task.detached(priority: .utility) { () -> Int64? in
+                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path),
+                          let size = attrs[.size] as? NSNumber else {
+                        return nil
+                    }
+                    return size.int64Value
+                }.value
+
+                guard !Task.isCancelled, self.isRecording, self.sessionGeneration == expectedGen else { break }
+                if let sizeBytes {
+                    self.recordedFileSizeBytes = sizeBytes
                 }
             }
         }
@@ -772,9 +1011,13 @@ final class ScreenRecordingManager {
         state = .error(message)
     }
 
-    private func restoreAutoVirtualDisplayIfNeeded() {
+    private func restoreAutoVirtualDisplayIfNeeded(forGeneration generation: UInt64? = nil) {
+        if let generation, autoVirtualDisplayGeneration != generation {
+            return
+        }
         if autoEnabledVirtualDisplay {
             autoEnabledVirtualDisplay = false
+            autoVirtualDisplayGeneration = nil
             virtualDisplayManagerRef?.disable()
         }
     }

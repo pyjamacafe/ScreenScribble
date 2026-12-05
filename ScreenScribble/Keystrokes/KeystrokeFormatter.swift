@@ -3,6 +3,13 @@ import Carbon.HIToolbox
 
 /// Pure formatter converting key events into clean, readable macOS keycap labels.
 enum KeystrokeFormatter {
+    private static let controlCharacters = CharacterSet.controlCharacters
+
+    private static func isPrintableScalar(_ scalar: UnicodeScalar) -> Bool {
+        guard !controlCharacters.contains(scalar) else { return false }
+        return !(0xF700...0xF8FF).contains(scalar.value)
+    }
+
     static func format(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
@@ -22,8 +29,7 @@ enum KeystrokeFormatter {
             let keyLabel: String
             if let base = charactersIgnoringModifiers,
                base.count == 1,
-               let scalar = base.unicodeScalars.first,
-               !CharacterSet.controlCharacters.contains(scalar) {
+               base.unicodeScalars.allSatisfy(isPrintableScalar) {
                 keyLabel = base.uppercased()
             } else {
                 keyLabel = KeyShortcut.keyLabel(for: UInt32(keyCode))
@@ -34,7 +40,7 @@ enum KeystrokeFormatter {
         // Plain typing (with or without Shift): display the actual typed character directly (e.g. "a", "A", "!").
         if let chars = characters,
            !chars.isEmpty,
-           chars.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
+           chars.unicodeScalars.allSatisfy(isPrintableScalar) {
             if chars == " " {
                 return "␣"
             }
@@ -81,6 +87,16 @@ enum KeystrokeFormatter {
         case kVK_F10: return "F10"
         case kVK_F11: return "F11"
         case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
+        case kVK_Help: return "Help"
+        case kVK_ANSI_KeypadClear: return "⌧"
         default: return nil
         }
     }

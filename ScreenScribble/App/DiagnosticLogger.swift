@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 
 /// Opt-in, zero-overhead-when-disabled diagnostic logger for troubleshooting Sidecar/iPad touch,
 /// Apple Pencil, Focus spotlight, and overlay lifecycle issues.
@@ -16,6 +17,194 @@ final class DiagnosticLogger {
 
     private static let maxLogFileBytes: UInt64 = 10 * 1024 * 1024 // 10 MB
     private static let highFrequencyThrottleInterval: TimeInterval = 0.05 // ~20 Hz for steady-state drags/moves
+    private nonisolated static let maxPendingWrites: Int = 2048
+    private nonisolated static let statCheckIntervalWrites: Int = 64
+
+    private struct ContinuousThrottleEntry {
+        var lastTime: TimeInterval
+        var lastSubtypeRaw: Int16?
+        var lastWindowNumber: Int
+        var droppedCount: Int
+    }
+
+    private struct BacklogState {
+        var pendingCount: Int = 0
+        var droppedCount: Int = 0
+    }
+
+    /// Queue-isolated log file writer accessed exclusively on `DiagnosticLogger.writeQueue`.
+    private final class FileWriter: @unchecked Sendable {
+        let dirURL: URL
+        let fileURL: URL
+        let rotatedURL: URL
+        let maxBytes: UInt64
+
+        private var fileHandle: FileHandle?
+        private var currentFileSize: UInt64 = 0
+        private var currentInode: UInt64?
+        private var writesSinceStatCheck: Int = 0
+        private lazy var isoFormatter: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            formatter.timeZone = .current
+            return formatter
+        }()
+
+        init(dirURL: URL, fileURL: URL, rotatedURL: URL, maxBytes: UInt64) {
+            self.dirURL = dirURL
+            self.fileURL = fileURL
+            self.rotatedURL = rotatedURL
+            self.maxBytes = maxBytes
+        }
+
+        deinit {
+            close()
+        }
+
+        func close() {
+            if let handle = fileHandle {
+                try? handle.close()
+                fileHandle = nil
+            }
+            currentInode = nil
+            writesSinceStatCheck = 0
+        }
+
+        func clear() {
+            close()
+            let fm = FileManager.default
+            try? fm.removeItem(at: fileURL)
+            try? fm.removeItem(at: rotatedURL)
+            currentFileSize = 0
+        }
+
+        func currentFileSizeString() -> String {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                  let size = attrs[.size] as? UInt64,
+                  size > 0 else {
+                return "Empty"
+            }
+            return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        }
+
+        func prepareForReveal() -> Bool {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: fileURL.path) {
+                return true
+            }
+            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            return false
+        }
+
+        func write(date: Date, category: String, event: String, details: String, droppedCount: Int) {
+            let timestamp = isoFormatter.string(from: date)
+            var output = ""
+            if droppedCount > 0 {
+                output += "\(timestamp) [logger] dropped count=\(droppedCount) reason=backlogCap\n"
+            }
+            if details.isEmpty {
+                output += "\(timestamp) [\(category)] \(event)\n"
+            } else {
+                output += "\(timestamp) [\(category)] \(event) \(details)\n"
+            }
+            guard let data = output.data(using: .utf8) else { return }
+
+            let fm = FileManager.default
+            if fileHandle != nil && writesSinceStatCheck >= DiagnosticLogger.statCheckIntervalWrites {
+                writesSinceStatCheck = 0
+                if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                   let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value {
+                    if let currentInode, currentInode != inode {
+                        close()
+                    } else if let size = attrs[.size] as? UInt64 {
+                        currentFileSize = size
+                    }
+                } else {
+                    close()
+                }
+            }
+
+            if fileHandle != nil && currentFileSize >= maxBytes {
+                rotateLocked(fm: fm)
+            }
+
+            if fileHandle == nil {
+                guard openHandleLocked(fm: fm) else { return }
+            }
+
+            guard let handle = fileHandle else { return }
+            do {
+                try handle.write(contentsOf: data)
+                currentFileSize += UInt64(data.count)
+                writesSinceStatCheck += 1
+            } catch {
+                close()
+                if openHandleLocked(fm: fm), let retryHandle = fileHandle {
+                    do {
+                        try retryHandle.write(contentsOf: data)
+                        currentFileSize += UInt64(data.count)
+                        writesSinceStatCheck += 1
+                    } catch {
+                        close()
+                    }
+                }
+            }
+        }
+
+        private func openHandleLocked(fm: FileManager) -> Bool {
+            if !fm.fileExists(atPath: dirURL.path) {
+                try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            }
+
+            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+               let size = attrs[.size] as? UInt64,
+               size >= maxBytes {
+                rotateLocked(fm: fm)
+            }
+
+            if !fm.fileExists(atPath: fileURL.path) {
+                guard fm.createFile(atPath: fileURL.path, contents: nil) else {
+                    return false
+                }
+            }
+
+            guard let handle = try? FileHandle(forWritingTo: fileURL) else {
+                return false
+            }
+
+            do {
+                let endOffset = try handle.seekToEnd()
+                fileHandle = handle
+                currentFileSize = endOffset
+                let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
+                currentInode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
+                writesSinceStatCheck = 0
+                return true
+            } catch {
+                try? handle.close()
+                return false
+            }
+        }
+
+        private func rotateLocked(fm: FileManager) {
+            close()
+            try? fm.removeItem(at: rotatedURL)
+            do {
+                try fm.moveItem(at: fileURL, to: rotatedURL)
+            } catch {
+                // Keep log file size strictly bounded even if moveItem fails.
+                if let handle = try? FileHandle(forWritingTo: fileURL) {
+                    try? handle.truncate(atOffset: 0)
+                    try? handle.close()
+                } else {
+                    _ = fm.createFile(atPath: fileURL.path, contents: nil)
+                }
+            }
+            currentFileSize = 0
+            currentInode = nil
+            writesSinceStatCheck = 0
+        }
+    }
 
     let logDirectoryURL: URL
     let logFileURL: URL
@@ -24,27 +213,27 @@ final class DiagnosticLogger {
     private(set) var isEnabled: Bool = false
 
     @ObservationIgnored private let writeQueue = DispatchQueue(label: "com.screenscribble.diagnostics", qos: .utility)
-    @ObservationIgnored private let isoFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        formatter.timeZone = .current
-        return formatter
-    }()
+    @ObservationIgnored private let fileWriter: FileWriter
+    @ObservationIgnored private let backlogLock = OSAllocatedUnfairLock(initialState: BacklogState())
 
     @ObservationIgnored private var localEventMonitor: Any?
     @ObservationIgnored private var notificationObservers: [NSObjectProtocol] = []
 
-    // Throttling state for continuous high-frequency streams (mouseMoved / mouseDragged / tabletPoint)
-    @ObservationIgnored private var lastContinuousLogTime: TimeInterval = 0
-    @ObservationIgnored private var lastContinuousEventType: NSEvent.EventType?
-    @ObservationIgnored private var lastContinuousSubtypeRaw: Int16?
-    @ObservationIgnored private var lastContinuousWindowNumber: Int = 0
-    @ObservationIgnored private var suppressedContinuousCount: Int = 0
+    // Per-event-type throttling state so interleaved streams (e.g. Apple Pencil + mouse drag) don't reset each other.
+    @ObservationIgnored private var continuousThrottleState: [NSEvent.EventType: ContinuousThrottleEntry] = [:]
 
     init(logDirectoryURL: URL = DiagnosticLogger.defaultLogDirectoryURL) {
         self.logDirectoryURL = logDirectoryURL
-        self.logFileURL = logDirectoryURL.appendingPathComponent("ScreenScribble-diagnostics.log", isDirectory: false)
-        self.rotatedLogFileURL = logDirectoryURL.appendingPathComponent("ScreenScribble-diagnostics.prev.log", isDirectory: false)
+        let fileURL = logDirectoryURL.appendingPathComponent("ScreenScribble-diagnostics.log", isDirectory: false)
+        let rotatedURL = logDirectoryURL.appendingPathComponent("ScreenScribble-diagnostics.prev.log", isDirectory: false)
+        self.logFileURL = fileURL
+        self.rotatedLogFileURL = rotatedURL
+        self.fileWriter = FileWriter(
+            dirURL: logDirectoryURL,
+            fileURL: fileURL,
+            rotatedURL: rotatedURL,
+            maxBytes: Self.maxLogFileBytes
+        )
     }
 
     // MARK: - Enable / Disable
@@ -61,8 +250,13 @@ final class DiagnosticLogger {
             }
         } else {
             flushSuppressedContinuousSummaryIfNeeded()
+            resetThrottleState()
             removeMonitors()
-            writeLine(category: "session", event: "stop", details: "diagnosticLogging=false")
+            writeLine(category: "session", event: "stop", details: "diagnosticLogging=false", bypassBacklogCap: true)
+            let writer = fileWriter
+            writeQueue.async {
+                writer.close()
+            }
             isEnabled = false
         }
     }
@@ -81,15 +275,14 @@ final class DiagnosticLogger {
     }
 
     func clearLog() {
-        let fileURL = logFileURL
-        let rotatedURL = rotatedLogFileURL
+        let writer = fileWriter
+        let backlog = backlogLock
         writeQueue.async {
-            let fm = FileManager.default
-            try? fm.removeItem(at: fileURL)
-            try? fm.removeItem(at: rotatedURL)
+            backlog.withLock { $0.droppedCount = 0 }
+            writer.clear()
         }
         if isEnabled {
-            writeLine(category: "session", event: "cleared", details: "log cleared while active")
+            writeLine(category: "session", event: "cleared", details: "log cleared while active", bypassBacklogCap: true)
         }
     }
 
@@ -100,6 +293,22 @@ final class DiagnosticLogger {
             NSWorkspace.shared.activateFileViewerSelecting([logFileURL])
         } else {
             try? fm.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(logDirectoryURL)
+        }
+    }
+
+    /// Asynchronously waits for queued writes to settle on `writeQueue` before revealing the log in Finder
+    /// without blocking `@MainActor` (avoids QoS inversion with `.utility` `writeQueue`).
+    func revealLogInFinderAsync() async {
+        let writer = fileWriter
+        let exists = await withCheckedContinuation { continuation in
+            writeQueue.async {
+                continuation.resume(returning: writer.prepareForReveal())
+            }
+        }
+        if exists {
+            NSWorkspace.shared.activateFileViewerSelecting([logFileURL])
+        } else {
             NSWorkspace.shared.open(logDirectoryURL)
         }
     }
@@ -150,6 +359,17 @@ final class DiagnosticLogger {
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
 
+    /// Reads the log file size asynchronously on `writeQueue` (after any previously queued writes)
+    /// without blocking `@MainActor` via `writeQueue.sync`.
+    func loadLogFileSizeString() async -> String {
+        let writer = fileWriter
+        return await withCheckedContinuation { continuation in
+            writeQueue.async {
+                continuation.resume(returning: writer.currentFileSizeString())
+            }
+        }
+    }
+
     // MARK: - Session Header
 
     private func writeSessionHeader(state: SessionState?) {
@@ -160,7 +380,8 @@ final class DiagnosticLogger {
         writeLine(
             category: "session",
             event: "start",
-            details: "version=v\(version) build=\(build) os=\"\(osVersion)\""
+            details: "version=v\(version) build=\(build) os=\"\(osVersion)\"",
+            bypassBacklogCap: true
         )
 
         let displays = NSScreen.screens.enumerated().map { idx, screen -> String in
@@ -244,19 +465,28 @@ final class DiagnosticLogger {
         let winNum = event.windowNumber
 
         if isContinuous {
-            let sameStream = (lastContinuousEventType == event.type)
-                && (lastContinuousSubtypeRaw == subtypeRaw)
-                && (lastContinuousWindowNumber == winNum)
-            let dt = event.timestamp - lastContinuousLogTime
-            if sameStream && dt >= 0 && dt < Self.highFrequencyThrottleInterval {
-                suppressedContinuousCount += 1
-                return
+            if var entry = continuousThrottleState[event.type] {
+                let sameStream = (entry.lastSubtypeRaw == subtypeRaw) && (entry.lastWindowNumber == winNum)
+                let dt = event.timestamp - entry.lastTime
+                if sameStream && dt >= 0 && dt < Self.highFrequencyThrottleInterval {
+                    entry.droppedCount += 1
+                    continuousThrottleState[event.type] = entry
+                    return
+                }
+                if entry.droppedCount > 0 {
+                    writeLine(
+                        category: "nsevent",
+                        event: "throttled",
+                        details: "type=\(Self.eventTypeName(event.type)) skipped=\(entry.droppedCount)"
+                    )
+                }
             }
-            flushSuppressedContinuousSummaryIfNeeded()
-            lastContinuousLogTime = event.timestamp
-            lastContinuousEventType = event.type
-            lastContinuousSubtypeRaw = subtypeRaw
-            lastContinuousWindowNumber = winNum
+            continuousThrottleState[event.type] = ContinuousThrottleEntry(
+                lastTime: event.timestamp,
+                lastSubtypeRaw: subtypeRaw,
+                lastWindowNumber: winNum,
+                droppedCount: 0
+            )
         } else {
             flushSuppressedContinuousSummaryIfNeeded()
             resetThrottleState()
@@ -267,37 +497,39 @@ final class DiagnosticLogger {
     }
 
     private func flushSuppressedContinuousSummaryIfNeeded() {
-        guard suppressedContinuousCount > 0 else { return }
-        let count = suppressedContinuousCount
-        let typeName = lastContinuousEventType.map(Self.eventTypeName) ?? "unknown"
-        suppressedContinuousCount = 0
-        writeLine(category: "nsevent", event: "throttled", details: "type=\(typeName) skipped=\(count)")
+        let typesWithDrops = continuousThrottleState
+            .filter { $0.value.droppedCount > 0 }
+            .keys
+            .sorted { $0.rawValue < $1.rawValue }
+        for type in typesWithDrops {
+            guard var entry = continuousThrottleState[type], entry.droppedCount > 0 else { continue }
+            let count = entry.droppedCount
+            entry.droppedCount = 0
+            continuousThrottleState[type] = entry
+            writeLine(category: "nsevent", event: "throttled", details: "type=\(Self.eventTypeName(type)) skipped=\(count)")
+        }
     }
 
     private func resetThrottleState() {
-        lastContinuousLogTime = 0
-        lastContinuousEventType = nil
-        lastContinuousSubtypeRaw = nil
-        lastContinuousWindowNumber = 0
-        suppressedContinuousCount = 0
+        continuousThrottleState.removeAll()
     }
 
     private static func isContinuousEventType(_ type: NSEvent.EventType) -> Bool {
         switch type {
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .tabletPoint:
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+             .tabletPoint, .scrollWheel, .gesture, .directTouch, .magnify, .rotate, .pressure:
             return true
         default:
             return false
         }
     }
 
-    private static func supportsSubtype(_ type: NSEvent.EventType) -> Bool {
+    static func supportsSubtype(_ type: NSEvent.EventType) -> Bool {
         switch type {
         case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
              .rightMouseDown, .rightMouseUp, .rightMouseDragged,
              .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-             .mouseMoved, .mouseEntered, .mouseExited,
-             .tabletPoint, .tabletProximity,
+             .mouseMoved,
              .appKitDefined, .systemDefined, .applicationDefined:
             return true
         default:
@@ -345,8 +577,6 @@ final class DiagnosticLogger {
             parts.append("clicks=\(event.clickCount)")
             parts.append(String(format: "p=%.2f", event.pressure))
             if event.subtype == .tabletPoint {
-                parts.append("devType=\(event.pointingDeviceType.rawValue)")
-                parts.append("ptDevID=\(event.pointingDeviceID)")
                 parts.append("devID=\(event.deviceID)")
                 parts.append(String(format: "tilt=(%.2f,%.2f)", event.tilt.x, event.tilt.y))
             } else if event.subtype == .tabletProximity {
@@ -358,8 +588,6 @@ final class DiagnosticLogger {
 
         case .tabletPoint:
             parts.append(String(format: "p=%.2f", event.pressure))
-            parts.append("devType=\(event.pointingDeviceType.rawValue)")
-            parts.append("ptDevID=\(event.pointingDeviceID)")
             parts.append("devID=\(event.deviceID)")
             parts.append(String(format: "tilt=(%.2f,%.2f)", event.tilt.x, event.tilt.y))
 
@@ -453,6 +681,7 @@ final class DiagnosticLogger {
         case .pressure: return "pressure"
         case .directTouch: return "directTouch"
         case .changeMode: return "changeMode"
+        case .mouseCancelled: return "mouseCancelled"
         @unknown default: return "unknown(\(type.rawValue))"
         }
     }
@@ -500,44 +729,28 @@ final class DiagnosticLogger {
 
     // MARK: - Async File Writer with Size Rotation
 
-    private func writeLine(category: String, event: String, details: String) {
-        let timestamp = isoFormatter.string(from: Date())
-        let line: String
-        if details.isEmpty {
-            line = "\(timestamp) [\(category)] \(event)\n"
-        } else {
-            line = "\(timestamp) [\(category)] \(event) \(details)\n"
+    private func writeLine(category: String, event: String, details: String, bypassBacklogCap: Bool = false) {
+        let shouldEnqueue = backlogLock.withLock { state -> Bool in
+            if !bypassBacklogCap && state.pendingCount >= Self.maxPendingWrites {
+                state.droppedCount += 1
+                return false
+            }
+            state.pendingCount += 1
+            return true
         }
+        guard shouldEnqueue else { return }
 
-        guard let data = line.data(using: .utf8) else { return }
-        let dirURL = logDirectoryURL
-        let fileURL = logFileURL
-        let rotatedURL = rotatedLogFileURL
-        let maxBytes = Self.maxLogFileBytes
-
+        let now = Date()
+        let writer = fileWriter
+        let backlog = backlogLock
         writeQueue.async {
-            let fm = FileManager.default
-            if !fm.fileExists(atPath: dirURL.path) {
-                try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            let dropped = backlog.withLock { state -> Int in
+                state.pendingCount = max(0, state.pendingCount - 1)
+                let count = state.droppedCount
+                state.droppedCount = 0
+                return count
             }
-
-            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-               let size = attrs[.size] as? UInt64,
-               size >= maxBytes {
-                try? fm.removeItem(at: rotatedURL)
-                try? fm.moveItem(at: fileURL, to: rotatedURL)
-            }
-
-            if !fm.fileExists(atPath: fileURL.path) {
-                fm.createFile(atPath: fileURL.path, contents: data)
-                return
-            }
-
-            if let handle = try? FileHandle(forWritingTo: fileURL) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-            }
+            writer.write(date: now, category: category, event: event, details: details, droppedCount: dropped)
         }
     }
 }

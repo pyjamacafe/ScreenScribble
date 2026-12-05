@@ -16,7 +16,7 @@ final class ToolbarPanel: NSPanel {
         )
 
         level = CanvasPanel.floatingOverlayLevel
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -38,14 +38,50 @@ final class ToolbarPanel: NSPanel {
     func positionAtBottomCenter(of screen: NSScreen) {
         contentView?.layoutSubtreeIfNeeded()
         let size = contentView?.fittingSize ?? frame.size
+        let width = ceil(size.width)
+        let height = ceil(size.height)
         let visible = screen.visibleFrame
-        let x = visible.midX - size.width * 0.5
-        let y = visible.minY + 28
-        hasPositionedInitially = true
-        setFrame(
-            NSRect(x: round(x), y: round(y), width: ceil(size.width), height: ceil(size.height)),
-            display: true
+        let candidate = NSRect(
+            x: round(visible.midX - width * 0.5),
+            y: round(visible.minY + 28),
+            width: width,
+            height: height
         )
+        hasPositionedInitially = true
+        setFrame(Self.clampedFrame(candidate, within: visible), display: true)
+    }
+
+    func clampToVisibleFrame(fallbackScreen: NSScreen) {
+        let visible = (screen ?? fallbackScreen).visibleFrame
+        let clamped = Self.clampedFrame(frame, within: visible)
+        if clamped != frame {
+            setFrame(clamped, display: true)
+        }
+    }
+
+    static func clampedFrame(_ candidate: NSRect, within visible: NSRect, inset: CGFloat = 8) -> NSRect {
+        let horizontalInset = min(inset, max(0, (visible.width - candidate.width) * 0.5))
+        let verticalInset = min(inset, max(0, (visible.height - candidate.height) * 0.5))
+
+        let x: CGFloat
+        if candidate.width >= visible.width {
+            x = visible.midX - candidate.width * 0.5
+        } else {
+            let minX = visible.minX + horizontalInset
+            let maxX = visible.maxX - candidate.width - horizontalInset
+            x = min(max(candidate.minX, minX), maxX)
+        }
+
+        let y: CGFloat
+        if candidate.height >= visible.height {
+            y = visible.minY
+        } else {
+            let minY = visible.minY + verticalInset
+            let maxY = visible.maxY - candidate.height - verticalInset
+            y = min(max(candidate.minY, minY), maxY)
+        }
+
+        return NSRect(x: round(x), y: round(y), width: candidate.width, height: candidate.height)
     }
 
     /// Resizes upward while keeping the bottom-center of the main toolbar capsule anchored under the cursor.
@@ -56,17 +92,19 @@ final class ToolbarPanel: NSPanel {
         guard abs(frame.width - targetWidth) > 0.5 || abs(frame.height - targetHeight) > 0.5 else { return }
 
         if hasPositionedInitially {
-            let midX = frame.midX
-            let minY = frame.minY
-            setFrame(
-                NSRect(
-                    x: round(midX - targetWidth * 0.5),
-                    y: round(minY),
-                    width: targetWidth,
-                    height: targetHeight
-                ),
-                display: false
+            let candidate = NSRect(
+                x: round(frame.midX - targetWidth * 0.5),
+                y: round(frame.minY),
+                width: targetWidth,
+                height: targetHeight
             )
+            let target: NSRect
+            if let visible = (screen ?? NSScreen.main)?.visibleFrame {
+                target = Self.clampedFrame(candidate, within: visible)
+            } else {
+                target = candidate
+            }
+            setFrame(target, display: false)
         } else {
             setContentSize(NSSize(width: targetWidth, height: targetHeight))
         }

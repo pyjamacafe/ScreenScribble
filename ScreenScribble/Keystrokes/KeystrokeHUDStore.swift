@@ -15,14 +15,23 @@ struct KeystrokeEntry: Identifiable, Equatable, Sendable {
     var displayText: String { label }
 }
 
-/// Event-driven store for visible keystroke pills with per-entry async expiry tasks (zero polling timers).
+/// Event-driven store for visible keystroke pills backed by a single coalesced expiry task (zero polling timers).
 @MainActor
 @Observable
 final class KeystrokeHUDStore {
-    private(set) var entries: [KeystrokeEntry] = []
+    private static let expiryCoalesceWindow: Duration = .milliseconds(16)
 
-    @ObservationIgnored private var expiryTasks: [UUID: Task<Void, Never>] = [:]
+    private(set) var entries: [KeystrokeEntry] = []
+    private(set) var revision: UInt64 = 0
+
+    @ObservationIgnored private var expiryDeadlines: [UUID: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var nextExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledWakeup: ContinuousClock.Instant?
     @ObservationIgnored var onEntriesChanged: (() -> Void)?
+
+    isolated deinit {
+        cancelAllExpiryTasks()
+    }
 
     func record(
         label: String,
@@ -39,14 +48,16 @@ final class KeystrokeHUDStore {
         if entries.count > clampedLimit {
             let overflow = entries.count - clampedLimit
             for removed in entries.prefix(overflow) {
-                expiryTasks.removeValue(forKey: removed.id)?.cancel()
+                expiryDeadlines.removeValue(forKey: removed.id)
             }
             entries.removeFirst(overflow)
         }
 
         if scheduleExpiry {
-            scheduleRemoval(for: entry.id, after: clampedDuration)
+            expiryDeadlines[entry.id] = ContinuousClock.now.advanced(by: .seconds(clampedDuration))
         }
+        rescheduleNextExpiry()
+        revision &+= 1
         onEntriesChanged?()
     }
 
@@ -55,9 +66,11 @@ final class KeystrokeHUDStore {
         guard entries.count > clampedLimit else { return }
         let overflow = entries.count - clampedLimit
         for removed in entries.prefix(overflow) {
-            expiryTasks.removeValue(forKey: removed.id)?.cancel()
+            expiryDeadlines.removeValue(forKey: removed.id)
         }
         entries.removeFirst(overflow)
+        rescheduleNextExpiry()
+        revision &+= 1
         onEntriesChanged?()
     }
 
@@ -65,30 +78,55 @@ final class KeystrokeHUDStore {
         cancelAllExpiryTasks()
         guard !entries.isEmpty else { return }
         entries.removeAll()
+        revision &+= 1
         onEntriesChanged?()
     }
 
-    private func scheduleRemoval(for id: UUID, after duration: Double) {
-        expiryTasks.removeValue(forKey: id)?.cancel()
-        expiryTasks[id] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(duration))
+    private func rescheduleNextExpiry() {
+        guard let earliest = expiryDeadlines.values.min() else {
+            nextExpiryTask?.cancel()
+            nextExpiryTask = nil
+            scheduledWakeup = nil
+            return
+        }
+        if nextExpiryTask != nil && scheduledWakeup == earliest {
+            return
+        }
+        nextExpiryTask?.cancel()
+        scheduledWakeup = earliest
+        nextExpiryTask = Task { [weak self] in
+            try? await Task.sleep(until: earliest, clock: .continuous)
             guard !Task.isCancelled else { return }
-            self?.removeEntry(id: id)
+            self?.drainExpiredEntries()
         }
     }
 
-    private func removeEntry(id: UUID) {
-        expiryTasks.removeValue(forKey: id)
-        if let idx = entries.firstIndex(where: { $0.id == id }) {
-            entries.remove(at: idx)
+    private func drainExpiredEntries() {
+        nextExpiryTask = nil
+        scheduledWakeup = nil
+        let cutoff = ContinuousClock.now.advanced(by: Self.expiryCoalesceWindow)
+
+        var removedAny = false
+        entries.removeAll { entry in
+            guard let expiresAt = expiryDeadlines[entry.id], expiresAt <= cutoff else {
+                return false
+            }
+            expiryDeadlines.removeValue(forKey: entry.id)
+            removedAny = true
+            return true
+        }
+
+        if removedAny {
+            revision &+= 1
             onEntriesChanged?()
         }
+        rescheduleNextExpiry()
     }
 
     private func cancelAllExpiryTasks() {
-        for task in expiryTasks.values {
-            task.cancel()
-        }
-        expiryTasks.removeAll()
+        nextExpiryTask?.cancel()
+        nextExpiryTask = nil
+        scheduledWakeup = nil
+        expiryDeadlines.removeAll()
     }
 }

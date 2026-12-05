@@ -21,9 +21,43 @@ final class KeystrokeMonitor {
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
     @ObservationIgnored private var onKeystroke: (@MainActor (String) -> Void)?
     @ObservationIgnored private var lastEventTimestamp: TimeInterval = -1
-    @ObservationIgnored var ignoredBundleIdentifiers: Set<String> = []
-    @ObservationIgnored var ignoredBundlePaths: Set<String> = []
+    @ObservationIgnored private var lastEventKeyCode: UInt16?
+    @ObservationIgnored private var lowercasedIgnoredBundleIDs: Set<String> = []
+    @ObservationIgnored private var normalizedIgnoredBundlePaths: [(exact: String, prefix: String)] = []
+
+    @ObservationIgnored var ignoredBundleIdentifiers: Set<String> = [] {
+        didSet {
+            guard ignoredBundleIdentifiers != oldValue else { return }
+            lowercasedIgnoredBundleIDs = Set(ignoredBundleIdentifiers.map { $0.lowercased() })
+        }
+    }
+    @ObservationIgnored var ignoredBundlePaths: Set<String> = [] {
+        didSet {
+            guard ignoredBundlePaths != oldValue else { return }
+            normalizedIgnoredBundlePaths = ignoredBundlePaths.compactMap { path in
+                guard !path.isEmpty else { return nil }
+                let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+                return (exact: trimmed, prefix: trimmed + "/")
+            }
+        }
+    }
     @ObservationIgnored var shouldIgnoreEvent: (@MainActor (NSEvent) -> Bool)?
+
+    private nonisolated static let globalActions: [ShortcutAction] = [
+        .toggleOverlay,
+        .toggleKeystrokes,
+        .toggleCamera,
+        .cycleCameraPosition,
+        .toggleRecording
+    ]
+
+    private static let safeShellBundleIDCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    )
+
+    isolated deinit {
+        stop()
+    }
 
     nonisolated static func shouldIgnoreKeystroke(
         frontmostBundleID: String?,
@@ -47,6 +81,38 @@ final class KeystrokeMonitor {
         return false
     }
 
+    nonisolated static func carbonModifiers(from modifiers: NSEvent.ModifierFlags) -> UInt32 {
+        let relevantFlags = modifiers.intersection([.command, .shift, .option, .control])
+        var carbonMods: UInt32 = 0
+        if relevantFlags.contains(.command) { carbonMods |= UInt32(cmdKey) }
+        if relevantFlags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
+        if relevantFlags.contains(.option) { carbonMods |= UInt32(optionKey) }
+        if relevantFlags.contains(.control) { carbonMods |= UInt32(controlKey) }
+        return carbonMods
+    }
+
+    /// Evaluates both ScreenScribble global shortcuts and user-ignored keystrokes with a single
+    /// modifier-mask conversion per key event.
+    nonisolated static func shouldIgnoreShortcut(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isOverlayVisible: Bool,
+        shortcuts: [ShortcutAction: KeyShortcut],
+        ignoredShortcuts: Set<KeyShortcut>
+    ) -> Bool {
+        if isOverlayVisible {
+            return true
+        }
+        let pressed = KeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonModifiers(from: modifiers))
+        for action in globalActions {
+            let configured = shortcuts[action] ?? action.defaultShortcut
+            if configured == pressed {
+                return true
+            }
+        }
+        return !ignoredShortcuts.isEmpty && ignoredShortcuts.contains(pressed)
+    }
+
     /// Returns `true` if ScreenScribble's annotation overlay is currently active (all key presses ignored),
     /// or if the key event matches any ScreenScribble global shortcut (always ignored).
     nonisolated static func isScreenScribbleShortcut(
@@ -60,23 +126,9 @@ final class KeystrokeMonitor {
             return true
         }
 
-        let relevantFlags = modifiers.intersection([.command, .shift, .option, .control])
-        var carbonMods: UInt32 = 0
-        if relevantFlags.contains(.command) { carbonMods |= UInt32(cmdKey) }
-        if relevantFlags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
-        if relevantFlags.contains(.option) { carbonMods |= UInt32(optionKey) }
-        if relevantFlags.contains(.control) { carbonMods |= UInt32(controlKey) }
-
-        let pressed = KeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonMods)
+        let pressed = KeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonModifiers(from: modifiers))
 
         // Global shortcuts are ALWAYS ignored regardless of overlay visibility.
-        let globalActions: [ShortcutAction] = [
-            .toggleOverlay,
-            .toggleKeystrokes,
-            .toggleCamera,
-            .cycleCameraPosition,
-            .toggleRecording
-        ]
         for action in globalActions {
             let configured = shortcuts[action] ?? action.defaultShortcut
             if configured == pressed {
@@ -94,20 +146,19 @@ final class KeystrokeMonitor {
         ignoredShortcuts: Set<KeyShortcut>
     ) -> Bool {
         guard !ignoredShortcuts.isEmpty else { return false }
-        let relevantFlags = modifiers.intersection([.command, .shift, .option, .control])
-        var carbonMods: UInt32 = 0
-        if relevantFlags.contains(.command) { carbonMods |= UInt32(cmdKey) }
-        if relevantFlags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
-        if relevantFlags.contains(.option) { carbonMods |= UInt32(optionKey) }
-        if relevantFlags.contains(.control) { carbonMods |= UInt32(controlKey) }
-        let pressed = KeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonMods)
+        let pressed = KeyShortcut(keyCode: UInt32(keyCode), carbonModifiers: carbonModifiers(from: modifiers))
         return ignoredShortcuts.contains(pressed)
     }
 
     func refreshPermissionStatus() {
         hasAccessibility = AXIsProcessTrusted()
 
-        if isRunning && hasAccessibility && globalMonitor == nil {
+        if !hasAccessibility {
+            if let gm = globalMonitor {
+                NSEvent.removeMonitor(gm)
+                globalMonitor = nil
+            }
+        } else if isRunning && globalMonitor == nil {
             installGlobalNSEventMonitor()
         }
     }
@@ -140,8 +191,16 @@ final class KeystrokeMonitor {
     static func tccResetTerminalCommand(
         bundleID: String = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
     ) -> String {
-        tccResetServices
-            .map { "tccutil reset \($0) \(bundleID)" }
+        let arg: String
+        if !bundleID.isEmpty,
+           bundleID.unicodeScalars.allSatisfy({ safeShellBundleIDCharacters.contains($0) }) {
+            arg = bundleID
+        } else {
+            let escaped = bundleID.replacingOccurrences(of: "'", with: "'\\''")
+            arg = "'\(escaped)'"
+        }
+        return tccResetServices
+            .map { "tccutil reset \($0) \(arg)" }
             .joined(separator: " && ")
     }
 
@@ -158,8 +217,12 @@ final class KeystrokeMonitor {
                 proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice
-                try? proc.run()
-                proc.waitUntilExit()
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                } catch {
+                    continue
+                }
             }
         }.value
 
@@ -176,8 +239,12 @@ final class KeystrokeMonitor {
             requestPermissions()
         }
 
-        // Local monitor captures keystrokes while ScreenScribble windows are active.
+        // Local monitor captures keystrokes while ScreenScribble windows are active
+        // (ignoring titled utility windows like Settings, Updater, and Onboarding).
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if let window = event.window, window.styleMask.contains(.titled), !(window is CanvasPanel) {
+                return event
+            }
             self?.processNSEvent(event)
             return event
         }
@@ -191,7 +258,7 @@ final class KeystrokeMonitor {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.refreshPermissionStatus()
             }
         }
@@ -213,15 +280,22 @@ final class KeystrokeMonitor {
         }
         onKeystroke = nil
         lastEventTimestamp = -1
+        lastEventKeyCode = nil
     }
 
     // MARK: - Global Capture Backend
 
     private func installGlobalNSEventMonitor() {
-        guard globalMonitor == nil else { return }
+        guard hasAccessibility, globalMonitor == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.processNSEvent(event)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.processNSEvent(event)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.processNSEvent(event)
+                }
             }
         }
     }
@@ -230,14 +304,18 @@ final class KeystrokeMonitor {
 
     private func processNSEvent(_ event: NSEvent) {
         guard !IsSecureEventInputEnabled() else { return }
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        if Self.shouldIgnoreKeystroke(
-            frontmostBundleID: frontApp?.bundleIdentifier,
-            frontmostBundlePath: frontApp?.bundleURL?.path,
-            ignoredBundleIDs: ignoredBundleIdentifiers,
-            ignoredBundlePaths: ignoredBundlePaths
-        ) {
-            return
+        if !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty {
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            if let bundleID = frontApp?.bundleIdentifier,
+               !lowercasedIgnoredBundleIDs.isEmpty,
+               lowercasedIgnoredBundleIDs.contains(bundleID.lowercased()) {
+                return
+            }
+            if let bundlePath = frontApp?.bundleURL?.path,
+               !normalizedIgnoredBundlePaths.isEmpty,
+               normalizedIgnoredBundlePaths.contains(where: { bundlePath == $0.exact || bundlePath.hasPrefix($0.prefix) }) {
+                return
+            }
         }
         if shouldIgnoreEvent?(event) == true {
             return
@@ -258,11 +336,14 @@ final class KeystrokeMonitor {
         characters: String?,
         charactersIgnoringModifiers: String?
     ) {
-        // Deduplicate identical events delivered by multiple active monitors (local / global NSEvent / CGEventTap).
-        guard abs(timestamp - lastEventTimestamp) > 0.0001 else { return }
+        // Deduplicate identical events delivered by multiple active monitors (local / global NSEvent)
+        // without dropping distinct simultaneous keys sharing a HID timestamp.
+        if abs(timestamp - lastEventTimestamp) <= 0.0001 && lastEventKeyCode == keyCode {
+            return
+        }
         lastEventTimestamp = timestamp
+        lastEventKeyCode = keyCode
 
-        guard !IsSecureEventInputEnabled() else { return }
         guard let formatted = KeystrokeFormatter.format(
             keyCode: keyCode,
             modifiers: modifiers,

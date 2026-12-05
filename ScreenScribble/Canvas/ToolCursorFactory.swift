@@ -5,8 +5,18 @@ import CoreGraphics
 /// and Sharpie (glowing dot matching the stroke diameter). Zero runtime allocation after first use.
 @MainActor
 enum ToolCursorFactory {
-    private static var penCache: [String: NSCursor] = [:]
-    private static var sharpieCache: [String: NSCursor] = [:]
+    private static let penCache: NSCache<NSString, NSCursor> = {
+        let cache = NSCache<NSString, NSCursor>()
+        cache.countLimit = 64
+        return cache
+    }()
+    private static let sharpieCache: NSCache<NSString, NSCursor> = {
+        let cache = NSCache<NSString, NSCursor>()
+        cache.countLimit = 64
+        return cache
+    }()
+    private static let fallbackSRGBBlack = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+    nonisolated private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
     static func cursor(for state: SessionState) -> NSCursor {
         switch state.activeTool {
@@ -28,9 +38,9 @@ enum ToolCursorFactory {
     }
 
     static func penCursor(nsColor: NSColor) -> NSCursor {
-        let srgb = nsColor.usingColorSpace(.sRGB) ?? nsColor
-        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent)
-        if let cached = penCache[key] {
+        let srgb = nsColor.usingColorSpace(.sRGB) ?? fallbackSRGBBlack
+        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent) as NSString
+        if let cached = penCache.object(forKey: key) {
             return cached
         }
 
@@ -39,12 +49,12 @@ enum ToolCursorFactory {
         let hotSpot = arrow.hotSpot
 
         guard let recolored = recolorNativeArrowImage(arrowImage, fillNS: srgb) else {
-            penCache[key] = arrow
+            penCache.setObject(arrow, forKey: key)
             return arrow
         }
 
         let cursor = NSCursor(image: recolored, hotSpot: hotSpot)
-        penCache[key] = cursor
+        penCache.setObject(cursor, forKey: key)
         return cursor
     }
 
@@ -52,67 +62,71 @@ enum ToolCursorFactory {
     /// while preserving its exact native size, silhouette, hotspot, Retina anti-aliasing, and drop shadow.
     private static func recolorNativeArrowImage(_ source: NSImage, fillNS: NSColor) -> NSImage? {
         let size = source.size
-        guard size.width > 0, size.height > 0 else { return nil }
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
 
         let scale: CGFloat = 2.0
         let pixelW = max(1, Int((size.width * scale).rounded()))
         let pixelH = max(1, Int((size.height * scale).rounded()))
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        var pixels = [UInt8](repeating: 0, count: pixelW * pixelH * 4)
-
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: pixelW,
-            height: pixelH,
-            bitsPerComponent: 8,
-            bytesPerRow: pixelW * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-
-        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = nsCtx
-        ctx.scaleBy(x: scale, y: scale)
-        source.draw(
-            in: NSRect(origin: .zero, size: size),
-            from: .zero,
-            operation: .copy,
-            fraction: 1.0
-        )
-        NSGraphicsContext.restoreGraphicsState()
-
-        let fr = Double(fillNS.redComponent)
-        let fg = Double(fillNS.greenComponent)
-        let fb = Double(fillNS.blueComponent)
-
+        let srgbFill = fillNS.usingColorSpace(.sRGB) ?? fallbackSRGBBlack
+        let fr = Double(srgbFill.redComponent)
+        let fg = Double(srgbFill.greenComponent)
+        let fb = Double(srgbFill.blueComponent)
         let (br, bg, bb): (Double, Double, Double) = (1.0, 1.0, 1.0)
 
-        for i in stride(from: 0, to: pixels.count, by: 4) {
-            let aByte = pixels[i + 3]
-            guard aByte >= 180 else { continue } // Keep transparent background & soft outer drop shadow untouched
+        var pixels = [UInt8](repeating: 0, count: pixelW * pixelH * 4)
+        let cgImage: CGImage? = pixels.withUnsafeMutableBytes { rawBuf in
+            guard let baseAddress = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: baseAddress,
+                      width: pixelW,
+                      height: pixelH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: pixelW * 4,
+                      space: Self.sRGBColorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return nil
+            }
 
-            let a = Double(aByte) / 255.0
-            let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
-            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
-            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            ctx.scaleBy(x: scale, y: scale)
+            source.draw(
+                in: NSRect(origin: .zero, size: size),
+                from: .zero,
+                operation: .copy,
+                fraction: 1.0
+            )
+            NSGraphicsContext.restoreGraphicsState()
 
-            // Native arrow maps interior fill -> lum ≈ 0.0 and white outline -> lum ≈ 1.0.
-            // Linearly blending between `fill` and `border` by luminance preserves exact Retina anti-aliasing.
-            let lum = min(1.0, max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b))
-            let outR = fr * (1.0 - lum) + br * lum
-            let outG = fg * (1.0 - lum) + bg * lum
-            let outB = fb * (1.0 - lum) + bb * lum
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            for i in stride(from: 0, to: bytes.count, by: 4) {
+                let aByte = bytes[i + 3]
+                guard aByte >= 180 else { continue } // Keep transparent background & soft outer drop shadow untouched
 
-            pixels[i] = UInt8(min(255, max(0, (outR * a * 255.0).rounded())))
-            pixels[i + 1] = UInt8(min(255, max(0, (outG * a * 255.0).rounded())))
-            pixels[i + 2] = UInt8(min(255, max(0, (outB * a * 255.0).rounded())))
+                let a = Double(aByte) / 255.0
+                let r = min(1.0, (Double(bytes[i]) / 255.0) / a)
+                let g = min(1.0, (Double(bytes[i + 1]) / 255.0) / a)
+                let b = min(1.0, (Double(bytes[i + 2]) / 255.0) / a)
+
+                // Native arrow maps interior fill -> lum ≈ 0.0 and white outline -> lum ≈ 1.0.
+                // Linearly blending between `fill` and `border` by luminance preserves exact Retina anti-aliasing.
+                let lum = min(1.0, max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b))
+                let outR = fr * (1.0 - lum) + br * lum
+                let outG = fg * (1.0 - lum) + bg * lum
+                let outB = fb * (1.0 - lum) + bb * lum
+
+                bytes[i] = UInt8(min(255, max(0, (outR * a * 255.0).rounded())))
+                bytes[i + 1] = UInt8(min(255, max(0, (outG * a * 255.0).rounded())))
+                bytes[i + 2] = UInt8(min(255, max(0, (outB * a * 255.0).rounded())))
+            }
+
+            return ctx.makeImage()
         }
 
-        guard let cgImage = ctx.makeImage() else { return nil }
+        guard let cgImage else { return nil }
         let rep = NSBitmapImageRep(cgImage: cgImage)
         rep.size = size
         let result = NSImage(size: size)
@@ -125,9 +139,9 @@ enum ToolCursorFactory {
     }
 
     static func sharpieCursor(nsColor: NSColor) -> NSCursor {
-        let srgb = nsColor.usingColorSpace(.sRGB) ?? nsColor
-        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent)
-        if let cached = sharpieCache[key] {
+        let srgb = nsColor.usingColorSpace(.sRGB) ?? fallbackSRGBBlack
+        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent) as NSString
+        if let cached = sharpieCache.object(forKey: key) {
             return cached
         }
 
@@ -136,11 +150,11 @@ enum ToolCursorFactory {
         let strokeDiameter = SharpieStrokeLayer.baseLineWidth
         let coreDiameter = max(2.0, strokeDiameter * 0.42)
         let glowRadius: CGFloat = 11.5
+        let colorSpace = Self.sRGBColorSpace
+        let baseColor = srgb.cgColor
 
         let image = NSImage(size: NSSize(width: canvasSide, height: canvasSide), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            let baseColor = srgb.cgColor
 
             // 1. Soft radial outer glow matching Sharpie's luminous shadow halo.
             let glowStart = baseColor.copy(alpha: 0.60) ?? baseColor
@@ -178,14 +192,14 @@ enum ToolCursorFactory {
                 width: coreDiameter,
                 height: coreDiameter
             )
-            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.95))
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95))
             ctx.fillEllipse(in: coreRect)
 
             return true
         }
 
         let cursor = NSCursor(image: image, hotSpot: NSPoint(x: center.x, y: center.y))
-        sharpieCache[key] = cursor
+        sharpieCache.setObject(cursor, forKey: key)
         return cursor
     }
 }

@@ -11,10 +11,10 @@ final class KeystrokeHUDPanel: NSPanel {
 
     init(state: SessionState, store: KeystrokeHUDStore) {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 108),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
-            defer: false
+            defer: true
         )
 
         level = CanvasPanel.floatingOverlayLevel
@@ -42,7 +42,7 @@ final class KeystrokeHUDPanel: NSPanel {
         let marginX: CGFloat = 24
         let marginY: CGFloat = 28
         let panelW = min(max(360, visible.width - marginX * 2), 780)
-        let panelH = min(max(120, visible.height - marginY * 2), 540)
+        let panelH = min(max(72, visible.height - marginY * 2), 108)
 
         let x: CGFloat
         let y: CGFloat
@@ -118,7 +118,7 @@ struct KeystrokeHUDView: View {
             }
             .animation(
                 reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.20, dampingFraction: 1.0),
-                value: store.entries
+                value: store.revision
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: frameAlignment)
@@ -128,11 +128,13 @@ struct KeystrokeHUDView: View {
         Text(entry.displayText)
             .font(.system(size: 19, weight: .semibold, design: .rounded))
             .monospaced()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .glassEffect(.regular, in: Capsule())
-            .glassEffectID(entry.id.uuidString, in: glassNamespace)
+            .glassEffectID(entry.id, in: glassNamespace)
             .transition(pillTransition)
     }
 }

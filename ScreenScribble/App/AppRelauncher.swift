@@ -4,7 +4,12 @@ import Foundation
 /// Cleanly restarts the running ScreenScribble.app bundle via a detached shell helper.
 @MainActor
 enum AppRelauncher {
+    private static var isRelaunching = false
+
     static func relaunch() {
+        guard !isRelaunching else { return }
+        isRelaunching = true
+
         let appPath = Bundle.main.bundleURL.path
         let pid = ProcessInfo.processInfo.processIdentifier
 
@@ -16,6 +21,7 @@ enum AppRelauncher {
           sleep 0.1
           i=$((i + 1))
         done
+        if kill -0 "$PID" 2>/dev/null; then exit 0; fi
         /usr/bin/open -n "$APP"
         """
 
@@ -31,7 +37,18 @@ enum AppRelauncher {
             NSApplication.shared.terminate(nil)
         } catch {
             // Fallback: attempt direct open if spawning helper fails
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: NSWorkspace.OpenConfiguration())
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, openError in
+                let succeeded = (openError == nil)
+                Task { @MainActor in
+                    if succeeded {
+                        NSApplication.shared.terminate(nil)
+                    } else {
+                        isRelaunching = false
+                    }
+                }
+            }
         }
     }
 }

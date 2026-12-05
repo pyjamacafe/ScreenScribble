@@ -391,19 +391,23 @@ enum CameraTuckEdge: String, Codable, Equatable, Sendable {
     static let handlePeekWidth: CGFloat = 28
 
     /// Detects whether a dragged camera frame was pushed far enough past an outer left/right
-    /// display edge to tuck. Avoids tucking on edges that border another connected display.
+    /// display edge to tuck. Avoids tucking on edges that border another connected display
+    /// (checking neighbor adjacency against `screenFrame` when provided so a Dock-inset
+    /// `visibleFrame` never hides an adjacent monitor).
     static func detectedTuckEdge(
         for frame: NSRect,
         in visibleFrame: NSRect,
-        allScreenFrames: [NSRect]
+        allScreenFrames: [NSRect],
+        screenFrame: NSRect? = nil
     ) -> CameraTuckEdge? {
         let threshold = min(frame.width * 0.28, 68)
         let midY = frame.midY
+        let boundaryFrame = screenFrame ?? visibleFrame
 
         let leftOverflow = visibleFrame.minX - frame.minX
         if leftOverflow >= threshold {
             let hasLeftNeighbor = allScreenFrames.contains { other in
-                abs(other.maxX - visibleFrame.minX) <= 4 && midY >= other.minY && midY <= other.maxY
+                abs(other.maxX - boundaryFrame.minX) <= 4 && midY >= other.minY && midY <= other.maxY
             }
             if !hasLeftNeighbor {
                 return .left
@@ -413,7 +417,7 @@ enum CameraTuckEdge: String, Codable, Equatable, Sendable {
         let rightOverflow = frame.maxX - visibleFrame.maxX
         if rightOverflow >= threshold {
             let hasRightNeighbor = allScreenFrames.contains { other in
-                abs(other.minX - visibleFrame.maxX) <= 4 && midY >= other.minY && midY <= other.maxY
+                abs(other.minX - boundaryFrame.maxX) <= 4 && midY >= other.minY && midY <= other.maxY
             }
             if !hasRightNeighbor {
                 return .right

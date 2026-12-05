@@ -12,6 +12,11 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     private var menuActions: [@MainActor () -> Void] = []
     private var isObservingIcon = false
+    private var lastStatusIconKey: String?
+
+    private static var symbolImageCache: [String: NSImage] = [:]
+    private static var colorSwatchCache: [String: NSImage] = [:]
+    private static let maxColorSwatchCacheEntries = 128
 
     init(controller: AppController) {
         self.controller = controller
@@ -28,6 +33,15 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
         updateStatusIcon()
         startObservingStatusIcon()
+    }
+
+    isolated deinit {
+        menuActions.removeAll()
+        menu.delegate = nil
+        if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+            self.statusItem = nil
+        }
     }
 
     // MARK: - Live Status Bar Icon Observation
@@ -53,7 +67,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
-        if controller.recordingManager.isRecording {
+        let isRecording = controller.recordingManager.isRecording
+        let symbolName = controller.state.menuBarSymbolName
+        let iconKey = isRecording ? "recording" : "idle:\(symbolName)"
+        guard iconKey != lastStatusIconKey else { return }
+        lastStatusIconKey = iconKey
+
+        if isRecording {
             let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
             if let img = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")?
                 .withSymbolConfiguration(config) {
@@ -61,7 +81,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 button.image = img
             }
         } else {
-            if let img = NSImage(systemSymbolName: controller.state.menuBarSymbolName, accessibilityDescription: "ScreenScribble") {
+            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ScreenScribble") {
                 img.isTemplate = true
                 button.image = img
             }
@@ -73,12 +93,15 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         controller.updateManager.checkIfStale()
-        controller.state.refreshConnectedDisplays()
-        controller.windowManager.cameraCaptureManager.refreshDevices()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        let props = menu.propertiesToUpdate
+        if !props.isEmpty && props.isDisjoint(with: [.propertyItemTitle, .propertyItemImage]) && !menu.items.isEmpty {
+            return
+        }
+        controller.state.refreshConnectedDisplays()
         rebuildMenu(menu)
     }
 
@@ -99,7 +122,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         root.addItem(makeItem(
             title: toolsEnabled ? "Deactivate Tools" : "Activate Tools",
             symbol: toolsEnabled ? "power.circle.fill" : "power.circle",
-            action: { [controller] in
+            action: { [weak controller] in
+                guard let controller else { return }
                 controller.setAppEnabled(!controller.state.isAppEnabled)
             }
         ))
@@ -138,7 +162,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             symbol: recManager.isRecording ? "stop.circle.fill" : "record.circle",
             shortcut: state.shortcut(for: .toggleRecording),
             isEnabled: toolsEnabled && !recManager.isBusy,
-            action: { [controller] in controller.toggleRecording() }
+            action: { [weak controller] in
+                guard let controller else { return }
+                controller.toggleRecording()
+            }
         ))
 
         root.addItem(.separator())
@@ -163,7 +190,11 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             root.addItem(makeItem(
                 title: "Reveal Debug Log…",
                 symbol: "doc.text.magnifyingglass",
-                action: { DiagnosticLogger.shared.revealLogInFinder() }
+                action: {
+                    Task {
+                        await DiagnosticLogger.shared.revealLogInFinderAsync()
+                    }
+                }
             ))
         }
 
@@ -180,15 +211,16 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             title: controller.updateManager.menuItemTitle,
             symbol: controller.updateManager.availableRelease != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath",
             isEnabled: !controller.updateManager.isBusy,
-            action: { [controller] in
+            action: { [weak controller] in
+                guard let controller else { return }
                 controller.updaterWindowController.present(updateManager: controller.updateManager)
                 if let release = controller.updateManager.availableRelease {
-                    Task {
-                        await controller.updateManager.installAndRelaunch(release)
+                    Task { [weak controller] in
+                        await controller?.updateManager.installAndRelaunch(release)
                     }
                 } else {
-                    Task {
-                        await controller.updateManager.checkForUpdates(userInitiated: true)
+                    Task { [weak controller] in
+                        await controller?.updateManager.checkForUpdates(userInitiated: true)
                     }
                 }
             }
@@ -198,7 +230,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             title: "Settings…",
             symbol: "gearshape",
             shortcut: state.shortcut(for: .openSettings),
-            action: { [controller] in
+            action: { [weak controller] in
+                guard let controller else { return }
                 controller.openSettingsWindow()
             }
         ))
@@ -206,17 +239,9 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         root.addItem(makeItem(
             title: "Restart ScreenScribble",
             symbol: "arrow.clockwise",
-            action: { [controller] in
-                if controller.recordingManager.isRecording {
-                    Task { @MainActor in
-                        await controller.recordingManager.stopRecording()
-                        controller.virtualDisplayManager.disable()
-                        AppRelauncher.relaunch()
-                    }
-                } else {
-                    controller.virtualDisplayManager.disable()
-                    AppRelauncher.relaunch()
-                }
+            action: { [weak controller] in
+                guard let controller else { return }
+                controller.restartApplication()
             }
         ))
 
@@ -224,7 +249,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             title: "Quit ScreenScribble",
             symbol: "power",
             shortcut: state.shortcut(for: .quit),
-            action: { [controller] in
+            action: { [weak controller] in
+                guard let controller else { return }
                 controller.quitApplication()
             }
         ))
@@ -421,7 +447,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 boardMenu.addItem(makeItem(
                     title: "Open Whiteboards Folder…",
                     symbol: "folder",
-                    action: { [controller] in controller.openWhiteboardsFolder() }
+                    action: { [weak controller] in
+                        guard let controller else { return }
+                        controller.openWhiteboardsFolder()
+                    }
                 ))
 
                 boardMenu.addItem(makeItem(
@@ -516,7 +545,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 symbol: recManager.isRecording ? "stop.circle.fill" : "record.circle",
                 shortcut: state.shortcut(for: .toggleRecording),
                 isEnabled: !recManager.isBusy,
-                action: { [controller] in controller.toggleRecording() }
+                action: { [weak controller] in
+                    guard let controller else { return }
+                    controller.toggleRecording()
+                }
             ))
 
             if recManager.isRecording {
@@ -645,7 +677,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             submenu.addItem(makeItem(
                 title: "Open Recordings Folder…",
                 symbol: "folder",
-                action: { [controller] in controller.openRecordingsFolder() }
+                action: { [weak controller] in
+                    guard let controller else { return }
+                    controller.openRecordingsFolder()
+                }
             ))
         }
     }
@@ -900,19 +935,33 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     }
 
     private static func symbolImage(named name: String) -> NSImage? {
+        if let cached = symbolImageCache[name] {
+            return cached
+        }
         let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
-        image?.isTemplate = true
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+        image.isTemplate = true
+        symbolImageCache[name] = image
         return image
     }
 
     private static func colorSwatchImage(_ color: NSColor) -> NSImage {
+        let srgb = color.usingColorSpace(.sRGB) ?? NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let key = "\(Int((r * 255).rounded()))_\(Int((g * 255).rounded()))_\(Int((b * 255).rounded()))_\(Int((a * 255).rounded()))"
+        if let cached = colorSwatchCache[key] {
+            return cached
+        }
+
         let size = NSSize(width: 12, height: 12)
         let image = NSImage(size: size, flipped: false) { rect in
             let inset = rect.insetBy(dx: 1, dy: 1)
             let path = NSBezierPath(ovalIn: inset)
-            color.setFill()
+            srgb.setFill()
             path.fill()
             NSColor.labelColor.withAlphaComponent(0.25).setStroke()
             path.lineWidth = 0.8
@@ -920,6 +969,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return true
         }
         image.isTemplate = false
+        if colorSwatchCache.count >= maxColorSwatchCacheEntries {
+            colorSwatchCache.removeAll(keepingCapacity: true)
+        }
+        colorSwatchCache[key] = image
         return image
     }
 

@@ -6,6 +6,18 @@ import QuartzCore
 /// rendered with the even-odd fill rule behind pen/sharpie strokes.
 @MainActor
 final class CommittedFill {
+    private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let noActions: [String: CAAction] = [
+        "path": NSNull(),
+        "frame": NSNull(),
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "transform": NSNull(),
+        "fillColor": NSNull(),
+        "opacity": NSNull()
+    ]
+
     let id: UUID
     private(set) var contours: [[CGPoint]]
     private(set) var boundingBox: CGRect
@@ -33,13 +45,7 @@ final class CommittedFill {
 
         let localPath = Self.makeCGPath(from: contours, offset: bounds.origin)
         let shape = CAShapeLayer()
-        shape.actions = [
-            "path": NSNull(),
-            "frame": NSNull(),
-            "bounds": NSNull(),
-            "position": NSNull(),
-            "opacity": NSNull()
-        ]
+        shape.actions = Self.noActions
         shape.frame = bounds
         shape.contentsScale = contentsScale
         shape.fillColor = color.copy(alpha: CGFloat(opacity)) ?? color
@@ -50,9 +56,13 @@ final class CommittedFill {
     }
 
     func translate(by delta: CGPoint) {
+        guard delta.x.isFinite, delta.y.isFinite else { return }
         guard abs(delta.x) > 0.0001 || abs(delta.y) > 0.0001 else { return }
-        contours = contours.map { loop in
-            loop.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) }
+        for li in contours.indices {
+            for pi in contours[li].indices {
+                contours[li][pi].x += delta.x
+                contours[li][pi].y += delta.y
+            }
         }
         boundingBox = boundingBox.offsetBy(dx: delta.x, dy: delta.y)
         layer.frame = boundingBox
@@ -60,8 +70,22 @@ final class CommittedFill {
 
     /// Updates the rendered fill color in place (used for live Light/Dark board palette adaptation).
     func updateColor(_ newColor: CGColor) {
+        if Self.colorsEqual(color, newColor) { return }
         color = newColor
         layer.fillColor = newColor.copy(alpha: CGFloat(opacity)) ?? newColor
+    }
+
+    private static func colorsEqual(_ lhs: CGColor, _ rhs: CGColor) -> Bool {
+        if lhs == rhs { return true }
+        guard let lc = lhs.converted(to: sRGBColorSpace, intent: .defaultIntent, options: nil)?.components,
+              let rc = rhs.converted(to: sRGBColorSpace, intent: .defaultIntent, options: nil)?.components,
+              lc.count == 4, rc.count == 4 else {
+            return false
+        }
+        return abs(lc[0] - rc[0]) < 0.0005
+            && abs(lc[1] - rc[1]) < 0.0005
+            && abs(lc[2] - rc[2]) < 0.0005
+            && abs(lc[3] - rc[3]) < 0.0005
     }
 
     func contains(worldPoint: CGPoint) -> Bool {
@@ -78,6 +102,7 @@ final class CommittedFill {
         var found = false
         for loop in contours {
             for p in loop {
+                guard p.x.isFinite, p.y.isFinite else { continue }
                 if p.x < minX { minX = p.x }
                 if p.x > maxX { maxX = p.x }
                 if p.y < minY { minY = p.y }
@@ -126,7 +151,18 @@ nonisolated enum FloodFillEngine {
         strokes: [BarrierStroke],
         gapTolerance: CGFloat = 2.5
     ) -> [[CGPoint]]? {
-        let barrierStrokes = strokes.filter { $0.points.count >= 2 }
+        guard tapPoint.x.isFinite, tapPoint.y.isFinite, gapTolerance.isFinite else { return nil }
+        let safeGapTolerance = max(0, gapTolerance)
+        let barrierStrokes = strokes.filter {
+            $0.points.count >= 2
+                && !$0.boundingBox.isNull
+                && !$0.boundingBox.isInfinite
+                && $0.boundingBox.origin.x.isFinite
+                && $0.boundingBox.origin.y.isFinite
+                && $0.boundingBox.size.width.isFinite
+                && $0.boundingBox.size.height.isFinite
+                && $0.lineWidth.isFinite
+        }
         guard !barrierStrokes.isEmpty else { return nil }
 
         let initialRadius: CGFloat = 600
@@ -158,14 +194,34 @@ nonisolated enum FloodFillEngine {
 
         guard !unionBounds.isNull, unionBounds.contains(tapPoint) else { return nil }
 
-        let margin: CGFloat = max(12, gapTolerance * 2 + 6)
+        let margin: CGFloat = max(12, safeGapTolerance * 2 + 6)
+        guard margin.isFinite else { return nil }
         let region = unionBounds.insetBy(dx: -margin, dy: -margin)
-        guard region.width > 2, region.height > 2 else { return nil }
+        guard !region.isNull,
+              !region.isInfinite,
+              region.origin.x.isFinite,
+              region.origin.y.isFinite,
+              region.width.isFinite,
+              region.height.isFinite,
+              region.width > 2,
+              region.height > 2 else {
+            return nil
+        }
 
         let maxDim = max(region.width, region.height)
+        guard maxDim.isFinite, maxDim > 0 else { return nil }
         let gridScale = min(2.0, maxGridDimension / maxDim)
-        let w = Int((region.width * gridScale).rounded(.up))
-        let h = Int((region.height * gridScale).rounded(.up))
+        guard gridScale.isFinite, gridScale > 0 else { return nil }
+        let rawW = (region.width * gridScale).rounded(.up)
+        let rawH = (region.height * gridScale).rounded(.up)
+        guard rawW.isFinite, rawH.isFinite,
+              rawW >= 4, rawH >= 4,
+              rawW <= maxGridDimension * 2 + 4,
+              rawH <= maxGridDimension * 2 + 4 else {
+            return nil
+        }
+        let w = Int(rawW)
+        let h = Int(rawH)
         guard w >= 4, h >= 4 else { return nil }
 
         // 1. Rasterize barrier strokes into a 1-byte-per-pixel grayscale buffer (Y-up world space).
@@ -192,7 +248,7 @@ nonisolated enum FloodFillEngine {
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
 
-            let extraWidth = max(0, gapTolerance) * 2
+            let extraWidth = safeGapTolerance * 2
             for s in localStrokes {
                 let path = StrokeGeometry.buildSmoothedPath(from: s.points)
                 ctx.setLineWidth(max(s.lineWidth + extraWidth, 1.5 / gridScale))
@@ -204,8 +260,15 @@ nonisolated enum FloodFillEngine {
         guard rasterOK else { return nil }
 
         // 2. Locate open seed pixel in buffer coordinates (row 0 = top = world maxY)
-        let rawSeedX = Int(((tapPoint.x - region.minX) * gridScale).rounded())
-        let rawSeedY = h - 1 - Int(((tapPoint.y - region.minY) * gridScale).rounded())
+        let rawSeedXF = ((tapPoint.x - region.minX) * gridScale).rounded()
+        let rawSeedYF = ((tapPoint.y - region.minY) * gridScale).rounded()
+        guard rawSeedXF.isFinite, rawSeedYF.isFinite,
+              rawSeedXF >= -16, rawSeedXF <= CGFloat(w + 16),
+              rawSeedYF >= -16, rawSeedYF <= CGFloat(h + 16) else {
+            return nil
+        }
+        let rawSeedX = Int(rawSeedXF)
+        let rawSeedY = h - 1 - Int(rawSeedYF)
         guard let (seedX, seedY) = findOpenSeed(near: (rawSeedX, rawSeedY), barrier: barrier, width: w, height: h) else {
             return nil
         }
@@ -259,8 +322,12 @@ nonisolated enum FloodFillEngine {
             }
         }
 
+        // Release barrier buffer immediately once scanline flood fill finishes.
+        barrier.removeAll(keepingCapacity: false)
+
         // 4. Expand mask slightly under stroke centerline to eliminate anti-aliasing halo
-        let expandRadius = min(max(Int(((gapTolerance + 1.0) * gridScale).rounded(.up)), 1), 24)
+        let rawExpand = ((safeGapTolerance + 1.0) * gridScale).rounded(.up)
+        let expandRadius = rawExpand.isFinite ? Int(min(max(rawExpand, 1), 24)) : 24
         let cropMinX = max(0, minFX - expandRadius - 1)
         let cropMaxX = min(w - 1, maxFX + expandRadius + 1)
         let cropMinY = max(0, minFY - expandRadius - 1)
@@ -279,6 +346,8 @@ nonisolated enum FloodFillEngine {
                 mask[dstRow + x] = filled[srcRow + x]
             }
         }
+        // Release full-region filled buffer before dilation and contour tracing.
+        filled.removeAll(keepingCapacity: false)
 
         if expandRadius > 0 {
             mask = dilateSeparable(mask, width: pw, height: ph, radius: expandRadius)
@@ -286,10 +355,12 @@ nonisolated enum FloodFillEngine {
 
         // 5. Trace closed vector contours
         let gridLoops = traceContours(mask: mask, width: pw, height: ph)
+        mask.removeAll(keepingCapacity: false)
         guard !gridLoops.isEmpty else { return nil }
 
         // 6. Map buffer grid coordinates back to Y-up world coordinates, smooth & simplify
         let invScale = 1.0 / gridScale
+        guard invScale.isFinite else { return nil }
         var contours: [[CGPoint]] = []
         contours.reserveCapacity(gridLoops.count)
 
@@ -382,71 +453,131 @@ nonisolated enum FloodFillEngine {
         let y: Int
     }
 
+    /// Compact inline outgoing edge storage (each vertex in a 4-connected binary pixel grid has at most 2 outgoing edges).
+    private struct OutgoingEdges {
+        var count: UInt8 = 0
+        var first: Int64 = 0
+        var second: Int64 = 0
+
+        @inline(__always)
+        mutating func append(_ target: Int64) {
+            if count == 0 {
+                first = target
+                count = 1
+            } else if count == 1 {
+                second = target
+                count = 2
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func packPoint(x: Int, y: Int) -> Int64 {
+        (Int64(x) << 32) | Int64(UInt32(bitPattern: Int32(y)))
+    }
+
+    @inline(__always)
+    private static func unpackX(_ packed: Int64) -> Int {
+        Int(packed >> 32)
+    }
+
+    @inline(__always)
+    private static func unpackY(_ packed: Int64) -> Int {
+        Int(Int32(truncatingIfNeeded: packed))
+    }
+
     private static func traceContours(mask: [UInt8], width w: Int, height h: Int) -> [[GridPoint]] {
-        var outgoing: [GridPoint: [GridPoint]] = [:]
+        var outgoing: [Int64: OutgoingEdges] = [:]
+        outgoing.reserveCapacity(min(w * h, (w + h) * 4))
+
+        @inline(__always)
+        func addEdge(fromX: Int, fromY: Int, toX: Int, toY: Int) {
+            let from = packPoint(x: fromX, y: fromY)
+            let to = packPoint(x: toX, y: toY)
+            outgoing[from, default: OutgoingEdges()].append(to)
+        }
 
         for y in 1..<(h - 1) {
             let row = y * w
             for x in 1..<(w - 1) where mask[row + x] != 0 {
                 if mask[(y - 1) * w + x] == 0 {
-                    outgoing[GridPoint(x: x, y: y), default: []].append(GridPoint(x: x + 1, y: y))
+                    addEdge(fromX: x, fromY: y, toX: x + 1, toY: y)
                 }
                 if mask[row + (x + 1)] == 0 {
-                    outgoing[GridPoint(x: x + 1, y: y), default: []].append(GridPoint(x: x + 1, y: y + 1))
+                    addEdge(fromX: x + 1, fromY: y, toX: x + 1, toY: y + 1)
                 }
                 if mask[(y + 1) * w + x] == 0 {
-                    outgoing[GridPoint(x: x + 1, y: y + 1), default: []].append(GridPoint(x: x, y: y + 1))
+                    addEdge(fromX: x + 1, fromY: y + 1, toX: x, toY: y + 1)
                 }
                 if mask[row + (x - 1)] == 0 {
-                    outgoing[GridPoint(x: x, y: y + 1), default: []].append(GridPoint(x: x, y: y))
+                    addEdge(fromX: x, fromY: y + 1, toX: x, toY: y)
                 }
             }
         }
 
+        let keys = Array(outgoing.keys)
+        var keyCursor = 0
         var loops: [[GridPoint]] = []
-        while let (start, nextList) = outgoing.first {
-            guard !nextList.isEmpty else {
+
+        while keyCursor < keys.count {
+            let start = keys[keyCursor]
+            guard let startEdges = outgoing[start], startEdges.count > 0 else {
                 outgoing.removeValue(forKey: start)
+                keyCursor += 1
                 continue
             }
 
-            var loop: [GridPoint] = [start]
+            let startPt = GridPoint(x: unpackX(start), y: unpackY(start))
+            var loop: [GridPoint] = [startPt]
             var curr = start
-            var prevDir = (0, 0)
+            var currX = startPt.x
+            var currY = startPt.y
+            var prevDirX = 0
+            var prevDirY = 0
 
-            while true {
-                guard var candidates = outgoing[curr], !candidates.isEmpty else { break }
-                let chosenIdx: Int
-                if candidates.count == 1 || prevDir == (0, 0) {
-                    chosenIdx = 0
+            while let edges = outgoing.removeValue(forKey: curr), edges.count > 0 {
+                let next: Int64
+                if edges.count == 1 {
+                    next = edges.first
+                } else if prevDirX == 0 && prevDirY == 0 {
+                    next = edges.first
+                    outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
                 } else {
-                    let rightDir = (-prevDir.1, prevDir.0)
-                    chosenIdx = candidates.firstIndex(where: {
-                        ($0.x - curr.x, $0.y - curr.y) == rightDir
-                    }) ?? 0
-                }
-                let next = candidates.remove(at: chosenIdx)
-                if candidates.isEmpty {
-                    outgoing.removeValue(forKey: curr)
-                } else {
-                    outgoing[curr] = candidates
+                    let rightDirX = -prevDirY
+                    let rightDirY = prevDirX
+                    if (unpackX(edges.first) - currX) == rightDirX && (unpackY(edges.first) - currY) == rightDirY {
+                        next = edges.first
+                        outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
+                    } else if (unpackX(edges.second) - currX) == rightDirX && (unpackY(edges.second) - currY) == rightDirY {
+                        next = edges.second
+                        outgoing[curr] = OutgoingEdges(count: 1, first: edges.first, second: 0)
+                    } else {
+                        next = edges.first
+                        outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
+                    }
                 }
 
-                prevDir = (next.x - curr.x, next.y - curr.y)
+                let nextX = unpackX(next)
+                let nextY = unpackY(next)
+                prevDirX = nextX - currX
+                prevDirY = nextY - currY
                 if next == start { break }
 
+                let nextPt = GridPoint(x: nextX, y: nextY)
                 if loop.count >= 2 {
                     let a = loop[loop.count - 2]
                     let b = loop[loop.count - 1]
-                    if (b.x - a.x) * (next.y - b.y) == (b.y - a.y) * (next.x - b.x) {
-                        loop[loop.count - 1] = next
+                    if (b.x - a.x) * (nextPt.y - b.y) == (b.y - a.y) * (nextPt.x - b.x) {
+                        loop[loop.count - 1] = nextPt
                     } else {
-                        loop.append(next)
+                        loop.append(nextPt)
                     }
                 } else {
-                    loop.append(next)
+                    loop.append(nextPt)
                 }
                 curr = next
+                currX = nextX
+                currY = nextY
             }
 
             if loop.count >= 3 {
@@ -479,27 +610,41 @@ nonisolated enum FloodFillEngine {
     }
 
     private static func simplifyRDP(_ points: [CGPoint], tolerance: CGFloat) -> [CGPoint] {
-        guard points.count > 2 else { return points }
+        let count = points.count
+        guard count > 2 else { return points }
         let tolSq = tolerance * tolerance
-        let first = points[0]
-        let last = points[points.count - 1]
+        var keep = [Bool](repeating: false, count: count)
+        keep[0] = true
+        keep[count - 1] = true
 
-        var maxDistSq: CGFloat = 0
-        var splitIndex = 0
-        for i in 1..<(points.count - 1) {
-            let dSq = StrokeGeometry.pointToSegmentDistanceSquared(point: points[i], segmentStart: first, segmentEnd: last)
-            if dSq > maxDistSq {
-                maxDistSq = dSq
-                splitIndex = i
+        var stack: [(start: Int, end: Int)] = [(0, count - 1)]
+        while let (start, end) = stack.popLast() {
+            guard end - start > 1 else { continue }
+            let first = points[start]
+            let last = points[end]
+
+            var maxDistSq: CGFloat = 0
+            var splitIndex = start
+            for i in (start + 1)..<end {
+                let dSq = StrokeGeometry.pointToSegmentDistanceSquared(point: points[i], segmentStart: first, segmentEnd: last)
+                if dSq > maxDistSq {
+                    maxDistSq = dSq
+                    splitIndex = i
+                }
+            }
+
+            if maxDistSq > tolSq, splitIndex > start, splitIndex < end {
+                keep[splitIndex] = true
+                stack.append((splitIndex, end))
+                stack.append((start, splitIndex))
             }
         }
 
-        if maxDistSq > tolSq {
-            let left = simplifyRDP(Array(points[0...splitIndex]), tolerance: tolerance)
-            let right = simplifyRDP(Array(points[splitIndex..<points.count]), tolerance: tolerance)
-            return Array(left.dropLast()) + right
-        } else {
-            return [first, last]
+        var result: [CGPoint] = []
+        result.reserveCapacity(count)
+        for i in 0..<count where keep[i] {
+            result.append(points[i])
         }
+        return result
     }
 }

@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import Observation
+import os
 import SwiftUI
 
 // MARK: - SemVer & Checksum Parsing (Pure, Unit-Testable)
@@ -15,14 +16,50 @@ struct SemanticVersion: Comparable, Equatable, Sendable, CustomStringConvertible
     init?(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let stripped = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
-        let parts = stripped.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        let coreParts = parts[0].split(separator: ".").compactMap { Int($0) }
-        guard !coreParts.isEmpty, coreParts.count <= 3 else { return nil }
+        guard !stripped.isEmpty else { return nil }
+
+        // Strip SemVer 2.0 build metadata (`+...`) before splitting pre-release and core segments.
+        let buildSplit = stripped.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        if buildSplit.count > 1 && buildSplit[1].isEmpty {
+            return nil
+        }
+        let withoutBuild = buildSplit[0]
+        guard !withoutBuild.isEmpty else { return nil }
+
+        let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let rawCoreSegments = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(rawCoreSegments.count) else { return nil }
+
+        var coreParts: [Int] = []
+        coreParts.reserveCapacity(rawCoreSegments.count)
+        for segment in rawCoreSegments {
+            guard !segment.isEmpty,
+                  segment.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = Int(segment) else {
+                return nil
+            }
+            coreParts.append(value)
+        }
+
+        if parts.count > 1 {
+            let pre = parts[1]
+            guard !pre.isEmpty else { return nil }
+            let preSegments = pre.split(separator: ".", omittingEmptySubsequences: false)
+            guard preSegments.allSatisfy({ seg in
+                !seg.isEmpty && seg.allSatisfy { ch in
+                    ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")
+                }
+            }) else {
+                return nil
+            }
+            self.preRelease = String(pre)
+        } else {
+            self.preRelease = nil
+        }
 
         self.major = coreParts[0]
         self.minor = coreParts.count > 1 ? coreParts[1] : 0
         self.patch = coreParts.count > 2 ? coreParts[2] : 0
-        self.preRelease = parts.count > 1 && !parts[1].isEmpty ? String(parts[1]) : nil
     }
 
     var description: String {
@@ -32,17 +69,54 @@ struct SemanticVersion: Comparable, Equatable, Sendable, CustomStringConvertible
         return "\(major).\(minor).\(patch)"
     }
 
+    static func == (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+        lhs.major == rhs.major
+            && lhs.minor == rhs.minor
+            && lhs.patch == rhs.patch
+            && comparePreRelease(lhs.preRelease, rhs.preRelease) == .orderedSame
+    }
+
     static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
         if lhs.major != rhs.major { return lhs.major < rhs.major }
         if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
         if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+        return comparePreRelease(lhs.preRelease, rhs.preRelease) == .orderedAscending
+    }
 
+    private static func comparePreRelease(_ lhs: String?, _ rhs: String?) -> ComparisonResult {
         // Stable release > pre-release with the same major.minor.patch
-        switch (lhs.preRelease, rhs.preRelease) {
-        case (nil, nil): return false
-        case (_?, nil): return true
-        case (nil, _?): return false
-        case (let l?, let r?): return l.localizedStandardCompare(r) == .orderedAscending
+        switch (lhs, rhs) {
+        case (nil, nil): return .orderedSame
+        case (_?, nil): return .orderedAscending
+        case (nil, _?): return .orderedDescending
+        case (let l?, let r?):
+            let lParts = l.split(separator: ".", omittingEmptySubsequences: false)
+            let rParts = r.split(separator: ".", omittingEmptySubsequences: false)
+            let commonCount = min(lParts.count, rParts.count)
+            for idx in 0..<commonCount {
+                let lSeg = lParts[idx]
+                let rSeg = rParts[idx]
+                let lIsNum = lSeg.allSatisfy { $0.isASCII && $0.isNumber }
+                let rIsNum = rSeg.allSatisfy { $0.isASCII && $0.isNumber }
+                if lIsNum && rIsNum {
+                    let lTrim = lSeg.drop(while: { $0 == "0" })
+                    let rTrim = rSeg.drop(while: { $0 == "0" })
+                    if lTrim.count != rTrim.count {
+                        return lTrim.count < rTrim.count ? .orderedAscending : .orderedDescending
+                    }
+                    if lTrim != rTrim {
+                        return lTrim.utf8.lexicographicallyPrecedes(rTrim.utf8) ? .orderedAscending : .orderedDescending
+                    }
+                } else if lIsNum {
+                    return .orderedAscending
+                } else if rIsNum {
+                    return .orderedDescending
+                } else if lSeg != rSeg {
+                    return lSeg.utf8.lexicographicallyPrecedes(rSeg.utf8) ? .orderedAscending : .orderedDescending
+                }
+            }
+            if lParts.count == rParts.count { return .orderedSame }
+            return lParts.count < rParts.count ? .orderedAscending : .orderedDescending
         }
     }
 }
@@ -50,14 +124,27 @@ struct SemanticVersion: Comparable, Equatable, Sendable, CustomStringConvertible
 enum ChecksumParser {
     /// Parses standard `shasum -a 256` output (`<hex>  <filename>`) and returns the expected lowercase SHA-256 hex digest for `filename`.
     static func expectedSHA256(for filename: String, in checksumFileContents: String) -> String? {
+        guard !filename.isEmpty else { return nil }
         for rawLine in checksumFileContents.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            let line = rawLine
+                .replacingOccurrences(of: "\r", with: "")
+                .trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             let components = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
             guard components.count == 2 else { continue }
             let digest = String(components[0]).lowercased()
-            let name = String(components[1]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "*", with: "")
-            if name == filename && digest.count == 64 {
+            guard digest.count == 64,
+                  digest.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else {
+                continue
+            }
+            var name = String(components[1]).trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("*") {
+                name.removeFirst()
+            }
+            if name.hasPrefix("./") {
+                name.removeFirst(2)
+            }
+            if name == filename {
                 return digest
             }
         }
@@ -119,6 +206,13 @@ final class UpdateManager {
 
     private let defaults: UserDefaults
     private let session: URLSession
+
+    @ObservationIgnored private var isSilentCheckInFlight = false
+    @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
+
+    /// Invoked right before launching the detached swap script so active recordings and pending
+    /// persistence finalize before the 15-second process-exit wait timer begins.
+    @ObservationIgnored var onBeforeTerminate: (@MainActor () async -> Void)?
 
     var status: Status = .idle
     var installProgress: Double? = nil
@@ -200,14 +294,35 @@ final class UpdateManager {
     /// Performs a silent background check if automatic checks are enabled and `minimumInterval` has elapsed.
     func checkIfStale(minimumInterval: TimeInterval = 60 * 30) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        guard checkAutomatically, !isBusy else { return }
+        guard checkAutomatically, !isBusy, !isSilentCheckInFlight else { return }
         if let lastCheck = defaults.object(forKey: DefaultsKey.lastUpdateCheckDate) as? Date,
            Date().timeIntervalSince(lastCheck) < minimumInterval {
             return
         }
-        Task {
-            await checkForUpdates(userInitiated: false)
+        activeCheckTask = Task { [weak self] in
+            await self?.checkForUpdates(userInitiated: false)
         }
+    }
+
+    static func isAllowedGitHubURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        let suffix = ".githubusercontent.com"
+        return host == "github.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+            || (host.count > suffix.count && host.hasSuffix(suffix))
+    }
+
+    static func isSafeAssetName(_ name: String) -> Bool {
+        !name.isEmpty
+            && !name.contains("/")
+            && !name.contains("\\")
+            && !name.contains("..")
+            && !name.contains("\0")
     }
 
     private func fetchLatestRelease() async throws -> GitHubReleaseInfo {
@@ -226,20 +341,34 @@ final class UpdateManager {
         }
 
         let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
+        guard dto.draft != true, dto.prerelease != true else {
+            throw UpdateError.network("Latest release '\(dto.tag_name)' is a draft or pre-release.")
+        }
         defaults.set(Date(), forKey: DefaultsKey.lastUpdateCheckDate)
 
         guard let latestVersion = SemanticVersion(dto.tag_name) else {
             throw UpdateError.network("Could not parse release version '\(dto.tag_name)'.")
         }
         guard let zipAsset = dto.assets.first(where: { $0.name.hasSuffix(".zip") }),
+              Self.isSafeAssetName(zipAsset.name),
               let zipURL = URL(string: zipAsset.browser_download_url),
               let htmlURL = URL(string: dto.html_url) else {
             throw UpdateError.network("Release \(dto.tag_name) is still building or missing its .zip asset.")
         }
+        guard Self.isAllowedGitHubURL(zipURL), Self.isAllowedGitHubURL(htmlURL) else {
+            throw UpdateError.untrustedURL
+        }
 
-        let checksumURL = dto.assets
-            .first(where: { $0.name.localizedCaseInsensitiveContains("SHA256") })
-            .flatMap { URL(string: $0.browser_download_url) }
+        let checksumURL: URL?
+        if let checksumAsset = dto.assets.first(where: { $0.name.localizedCaseInsensitiveContains("SHA256") }) {
+            guard let parsed = URL(string: checksumAsset.browser_download_url),
+                  Self.isAllowedGitHubURL(parsed) else {
+                throw UpdateError.untrustedURL
+            }
+            checksumURL = parsed
+        } else {
+            checksumURL = nil
+        }
 
         return GitHubReleaseInfo(
             tagName: dto.tag_name,
@@ -253,13 +382,27 @@ final class UpdateManager {
     }
 
     func checkForUpdates(userInitiated: Bool) async {
-        guard !isBusy else { return }
         if userInitiated {
+            guard !isBusy else { return }
+            activeCheckTask?.cancel()
+            activeCheckTask = nil
             status = .checking
+        } else {
+            guard !isBusy, !isSilentCheckInFlight else { return }
+            isSilentCheckInFlight = true
+        }
+
+        defer {
+            if !userInitiated {
+                isSilentCheckInFlight = false
+            }
         }
 
         do {
             let info = try await fetchLatestRelease()
+            guard !Task.isCancelled, !isInstalling else { return }
+            if !userInitiated && isChecking { return }
+
             guard let currentVersion = SemanticVersion(currentVersionString) else {
                 if userInitiated {
                     status = .failed("Could not parse current version '\(currentVersionString)'.")
@@ -279,16 +422,22 @@ final class UpdateManager {
                 }
             }
         } catch {
+            if error is CancellationError || Task.isCancelled || isInstalling {
+                return
+            }
             if userInitiated {
                 status = .failed(error.localizedDescription)
             }
         }
     }
 
-    /// Always resolves the newest GitHub release before downloading, verifies SHA-256 (when published),
+    /// Always resolves the newest GitHub release before downloading, verifies SHA-256 checksum and code signature,
     /// strips quarantine xattr, swaps the installed `.app` atomically, and relaunches ScreenScribble.
     func installAndRelaunch(_ release: GitHubReleaseInfo) async {
         guard !isBusy else { return }
+        activeCheckTask?.cancel()
+        activeCheckTask = nil
+
         installProgress = 0.08
         status = .installing("Checking latest release…")
 
@@ -305,14 +454,34 @@ final class UpdateManager {
 
         let fm = FileManager.default
         let stagingDir = fm.temporaryDirectory.appendingPathComponent("ScreenScribbleUpdate-\(UUID().uuidString)", isDirectory: true)
-        let zipDest = stagingDir.appendingPathComponent(targetRelease.zipAssetName)
+        let zipDest = stagingDir.appendingPathComponent("release.zip", isDirectory: false)
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
 
         do {
+            guard Self.isSafeAssetName(targetRelease.zipAssetName) else {
+                throw UpdateError.invalidAssetName
+            }
+            guard Self.isAllowedGitHubURL(targetRelease.zipDownloadURL) else {
+                throw UpdateError.untrustedURL
+            }
+            guard let checksumURL = targetRelease.checksumURL else {
+                throw UpdateError.checksumUnavailable("Release \(targetRelease.tagName) is missing a SHA-256 checksum asset.")
+            }
+            guard Self.isAllowedGitHubURL(checksumURL) else {
+                throw UpdateError.untrustedURL
+            }
+
             try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
             // 1. Download release ZIP
-            let (downloadedTempURL, zipResponse) = try await session.download(from: targetRelease.zipDownloadURL)
+            var zipRequest = URLRequest(url: targetRelease.zipDownloadURL)
+            zipRequest.cachePolicy = .reloadIgnoringLocalCacheData
+            zipRequest.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
+            zipRequest.timeoutInterval = 120
+
+            let (downloadedTempURL, zipResponse) = try await session.download(for: zipRequest)
+            defer { try? fm.removeItem(at: downloadedTempURL) }
+
             guard let http = zipResponse as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw UpdateError.downloadFailed
             }
@@ -322,43 +491,61 @@ final class UpdateManager {
             try fm.moveItem(at: downloadedTempURL, to: zipDest)
             installProgress = 0.62
 
-            // 2. Verify SHA-256 checksum if SHA256.txt asset exists on the release
-            if let checksumURL = targetRelease.checksumURL {
-                status = .installing("Verifying SHA-256 checksum…")
-                let (checksumData, checksumResp) = try await session.data(from: checksumURL)
-                if let csHTTP = checksumResp as? HTTPURLResponse, (200...299).contains(csHTTP.statusCode),
-                   let checksumText = String(data: checksumData, encoding: .utf8),
-                   let expectedDigest = ChecksumParser.expectedSHA256(for: targetRelease.zipAssetName, in: checksumText) {
-                    let actualDigest = try Self.sha256Hex(of: zipDest)
-                    guard actualDigest == expectedDigest else {
-                        throw UpdateError.checksumMismatch
-                    }
-                }
+            // 2. Verify SHA-256 checksum (fail closed if missing, unreadable, or mismatched)
+            status = .installing("Verifying SHA-256 checksum…")
+            var checksumRequest = URLRequest(url: checksumURL)
+            checksumRequest.cachePolicy = .reloadIgnoringLocalCacheData
+            checksumRequest.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
+            checksumRequest.timeoutInterval = 20
+
+            let (checksumData, checksumResp) = try await session.data(for: checksumRequest)
+            guard let csHTTP = checksumResp as? HTTPURLResponse, (200...299).contains(csHTTP.statusCode) else {
+                throw UpdateError.checksumUnavailable("Could not download the SHA-256 checksum file.")
+            }
+            guard let checksumText = String(data: checksumData, encoding: .utf8),
+                  let expectedDigest = ChecksumParser.expectedSHA256(for: targetRelease.zipAssetName, in: checksumText) else {
+                throw UpdateError.checksumUnavailable("No valid SHA-256 entry found for \(targetRelease.zipAssetName).")
+            }
+
+            let actualDigest = try await Task.detached(priority: .utility) {
+                try Self.sha256Hex(of: zipDest)
+            }.value
+            guard actualDigest == expectedDigest else {
+                throw UpdateError.checksumMismatch
             }
             installProgress = 0.76
 
             // 3. Extract archive using macOS ditto (preserves bundle signatures & symlinks)
             status = .installing("Extracting \(targetRelease.tagName)…")
             try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipDest.path, extractDir.path])
-            installProgress = 0.90
+            installProgress = 0.86
 
             let extractedApp = extractDir.appendingPathComponent("ScreenScribble.app", isDirectory: true)
-            guard fm.fileExists(atPath: extractedApp.path) else {
+            let resourceValues = try? extractedApp.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard resourceValues?.isDirectory == true,
+                  resourceValues?.isSymbolicLink != true else {
                 throw UpdateError.appBundleNotFound
             }
 
-            // Validate bundle identifier matches ScreenScribble
-            if let newBundle = Bundle(url: extractedApp),
-               let expectedID = Bundle.main.bundleIdentifier,
-               let newID = newBundle.bundleIdentifier,
-               newID != expectedID {
+            // Fail-closed bundle identifier and executable validation
+            guard let expectedID = Bundle.main.bundleIdentifier, !expectedID.isEmpty,
+                  let newBundle = Bundle(url: extractedApp),
+                  let newID = newBundle.bundleIdentifier, !newID.isEmpty,
+                  newID == expectedID,
+                  let executableURL = newBundle.executableURL,
+                  fm.isExecutableFile(atPath: executableURL.path) else {
                 throw UpdateError.bundleIdentifierMismatch
             }
 
-            // 4. Clear quarantine xattr so Gatekeeper allows relaunch seamlessly
+            // 4. Verify code signature integrity (ad-hoc signed builds also pass --verify --deep --strict)
+            status = .installing("Verifying code signature…")
+            try await runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
+            installProgress = 0.92
+
+            // 5. Clear quarantine xattr so Gatekeeper allows relaunch seamlessly
             _ = try? await runProcess("/usr/bin/xattr", arguments: ["-cr", extractedApp.path])
 
-            // 5. Determine install target (current app path if writable, else /Applications/ScreenScribble.app)
+            // 6. Determine install target (current app path if writable, else /Applications/ScreenScribble.app)
             let currentAppURL = Bundle.main.bundleURL
             let targetAppURL: URL
             if currentAppURL.pathExtension == "app",
@@ -372,9 +559,11 @@ final class UpdateManager {
                 throw UpdateError.destinationNotWritable(targetAppURL.deletingLastPathComponent().path)
             }
 
-            // 6. Launch detached swap-and-relaunch helper and terminate current process
+            // 7. Finalize recordings/state before launching detached swap helper (starts 15s wait timer)
             installProgress = 1.0
             status = .installing("Relaunching \(targetRelease.tagName)…")
+            await onBeforeTerminate?()
+
             defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
             defaults.synchronize()
 
@@ -383,7 +572,7 @@ final class UpdateManager {
                 sourceAppPath: extractedApp.path,
                 targetAppPath: targetAppURL.path,
                 stagingDirPath: stagingDir.path,
-                bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
+                bundleIdentifier: expectedID
             )
 
             NSApplication.shared.terminate(nil)
@@ -396,7 +585,8 @@ final class UpdateManager {
     }
 
     func openReleasesPage() {
-        let url = availableRelease?.htmlURL ?? Self.releasesPageURL
+        let candidate = availableRelease?.htmlURL
+        let url = candidate.flatMap { Self.isAllowedGitHubURL($0) ? $0 : nil } ?? Self.releasesPageURL
         NSWorkspace.shared.open(url)
     }
 
@@ -415,28 +605,63 @@ final class UpdateManager {
     }
 
     private func runProcess(_ executablePath: String, arguments: [String]) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-            process.terminationHandler = { proc in
-                if proc.terminationStatus == 0 {
-                    continuation.resume()
-                } else {
-                    continuation.resume(throwing: UpdateError.processFailed(executablePath, proc.terminationStatus))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        let resumed = OSAllocatedUnfairLock(initialState: false)
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+                    let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                        if alreadyResumed { return false }
+                        alreadyResumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    continuation.resume(with: result)
+                }
+
+                if cancelled.withLock({ $0 }) || Task.isCancelled {
+                    resumeOnce(.failure(CancellationError()))
+                    return
+                }
+
+                process.terminationHandler = { proc in
+                    if cancelled.withLock({ $0 }) {
+                        resumeOnce(.failure(CancellationError()))
+                    } else if proc.terminationStatus == 0 {
+                        resumeOnce(.success(()))
+                    } else {
+                        resumeOnce(.failure(UpdateError.processFailed(executablePath, proc.terminationStatus)))
+                    }
+                }
+                do {
+                    try process.run()
+                    if cancelled.withLock({ $0 }) {
+                        process.terminate()
+                    }
+                } catch {
+                    process.terminationHandler = nil
+                    resumeOnce(.failure(error))
                 }
             }
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+            if process.isRunning {
+                process.terminate()
             }
         }
     }
 
     /// Shell script executed in a detached `nohup` subshell after the current app terminates.
-    /// Swaps the `.app` bundle, clears quarantine xattrs, resets stale ad-hoc Accessibility TCC entries
-    /// so the new version registers a clean toggleable entry on launch, then relaunches.
+    /// Swaps the `.app` bundle using a same-volume backup, clears quarantine xattrs, resets stale ad-hoc
+    /// Accessibility TCC entries so the new version registers a clean toggleable entry on launch, then relaunches.
     static let swapScriptContents: String = """
     #!/bin/sh
     PID="$1"
@@ -444,7 +669,7 @@ final class UpdateManager {
     DST="$3"
     STAGE="$4"
     BUNDLE_ID="$5"
-    BACKUP="${STAGE}/ScreenScribble-backup.app"
+    BACKUP="$(dirname "$DST")/.ScreenScribble-backup-${PID}.app"
 
     # Wait up to 15s for the current process to exit cleanly
     i=0
@@ -453,21 +678,47 @@ final class UpdateManager {
       i=$((i + 1))
     done
 
-    if [ -d "$DST" ]; then
-      mv "$DST" "$BACKUP" || exit 1
+    # Never swap over a live process
+    if kill -0 "$PID" 2>/dev/null; then
+      rm -rf "$STAGE"
+      exit 1
     fi
 
-    if mv "$SRC" "$DST"; then
+    HAD_EXISTING=0
+    BACKUP_OK=1
+    if [ -e "$DST" ] || [ -L "$DST" ]; then
+      HAD_EXISTING=1
+      rm -rf "$BACKUP"
+      if ! mv "$DST" "$BACKUP"; then
+        BACKUP_OK=0
+      fi
+    fi
+
+    if [ "$BACKUP_OK" -eq 1 ] && mv "$SRC" "$DST"; then
       /usr/bin/xattr -cr "$DST" 2>/dev/null || true
       if [ -n "$BUNDLE_ID" ]; then
         /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
       fi
-      /usr/bin/open -n "$DST"
-      rm -rf "$STAGE"
-    else
-      if [ -d "$BACKUP" ]; then
-        mv "$BACKUP" "$DST"
+      if /usr/bin/open -n "$DST"; then
+        rm -rf "$BACKUP" "$STAGE"
+        exit 0
       fi
+      if [ "$HAD_EXISTING" -eq 1 ] && [ -e "$BACKUP" ]; then
+        rm -rf "$DST"
+        mv "$BACKUP" "$DST" 2>/dev/null || true
+        /usr/bin/open -n "$DST" 2>/dev/null || true
+      fi
+      rm -rf "$STAGE"
+      exit 1
+    else
+      if [ "$BACKUP_OK" -eq 1 ] && [ "$HAD_EXISTING" -eq 1 ] && [ -e "$BACKUP" ]; then
+        rm -rf "$DST"
+        mv "$BACKUP" "$DST" 2>/dev/null || true
+      fi
+      if [ -e "$DST" ]; then
+        /usr/bin/open -n "$DST" 2>/dev/null || true
+      fi
+      rm -rf "$STAGE"
       exit 1
     fi
     """
@@ -494,7 +745,10 @@ final class UpdateManager {
 
     private enum UpdateError: LocalizedError {
         case network(String)
+        case untrustedURL
+        case invalidAssetName
         case downloadFailed
+        case checksumUnavailable(String)
         case checksumMismatch
         case appBundleNotFound
         case bundleIdentifierMismatch
@@ -505,8 +759,14 @@ final class UpdateManager {
             switch self {
             case .network(let message):
                 return message
+            case .untrustedURL:
+                return "Refused update URL outside trusted GitHub HTTPS hosts."
+            case .invalidAssetName:
+                return "Refused release archive with an invalid asset filename."
             case .downloadFailed:
                 return "Failed to download the release archive from GitHub."
+            case .checksumUnavailable(let message):
+                return "\(message) Refusing unverified update."
             case .checksumMismatch:
                 return "SHA-256 verification failed. The download may be corrupted."
             case .appBundleNotFound:
@@ -525,7 +785,7 @@ final class UpdateManager {
 // MARK: - Standalone Menu Bar Updater Progress Window
 
 @MainActor
-final class UpdaterWindowController {
+final class UpdaterWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
     func present(updateManager: UpdateManager) {
@@ -544,19 +804,10 @@ final class UpdaterWindowController {
         win.styleMask = [.titled, .closable]
         win.isReleasedWhenClosed = false
         win.titlebarAppearsTransparent = true
+        win.delegate = self
         win.setContentSize(NSSize(width: 390, height: 184))
         win.center()
         win.level = .floating
-
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: win,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.window = nil
-            }
-        }
 
         self.window = win
         win.makeKeyAndOrderFront(nil)
@@ -564,8 +815,15 @@ final class UpdaterWindowController {
     }
 
     func dismiss() {
-        window?.close()
+        let current = window
         window = nil
+        current?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === window {
+            window = nil
+        }
     }
 }
 

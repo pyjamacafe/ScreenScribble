@@ -2,7 +2,8 @@
 //  CGVirtualDisplayPrivate.h
 //  ScreenScribble
 //
-//  Private CoreGraphics declarations for CGVirtualDisplay (macOS virtual displays).
+//  Dynamic protocol facades and ARC-safe runtime helpers for CoreGraphics'
+//  private CGVirtualDisplay API (zero hard OBJC_CLASS_$_CGVirtualDisplay* linkage).
 //
 
 #ifndef CGVirtualDisplayPrivate_h
@@ -13,26 +14,28 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface CGVirtualDisplayMode : NSObject
+typedef NS_SWIFT_SENDABLE void (^SSVirtualDisplayTerminationHandler)(id _Nullable display, NSError * _Nullable error);
 
-@property (readonly, nonatomic) CGFloat refreshRate;
-@property (readonly, nonatomic) NSUInteger width;
-@property (readonly, nonatomic) NSUInteger height;
+@protocol SSVirtualDisplayModeProtocol <NSObject>
 
-- (instancetype)initWithWidth:(NSUInteger)width
-                       height:(NSUInteger)height
-                  refreshRate:(CGFloat)refreshRate;
+@property (readonly, nonatomic) double refreshRate;
+@property (readonly, nonatomic) unsigned int width;
+@property (readonly, nonatomic) unsigned int height;
+
+- (nullable instancetype)initWithWidth:(unsigned int)width
+                                height:(unsigned int)height
+                           refreshRate:(double)refreshRate;
 
 @end
 
-@interface CGVirtualDisplaySettings : NSObject
+@protocol SSVirtualDisplaySettingsProtocol <NSObject>
 
 @property (nonatomic) unsigned int hiDPI;
-@property (retain, nonatomic) NSArray<CGVirtualDisplayMode *> *modes;
+@property (retain, nonatomic) NSArray<id> *modes;
 
 @end
 
-@interface CGVirtualDisplayDescriptor : NSObject
+@protocol SSVirtualDisplayDescriptorProtocol <NSObject>
 
 @property (retain, nonatomic) dispatch_queue_t queue;
 @property (retain, nonatomic) NSString *name;
@@ -46,18 +49,97 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) CGPoint greenPrimary;
 @property (nonatomic) CGPoint bluePrimary;
 @property (nonatomic) CGPoint whitePoint;
-@property (copy, nonatomic, nullable) void (^terminationHandler)(id, id);
+@property (copy, nonatomic, nullable) SSVirtualDisplayTerminationHandler terminationHandler;
 
 @end
 
-@interface CGVirtualDisplay : NSObject
+@protocol SSVirtualDisplayProtocol <NSObject>
 
 @property (readonly, nonatomic) CGDirectDisplayID displayID;
 
-- (nullable instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
-- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+- (nullable instancetype)initWithDescriptor:(id)descriptor;
+- (BOOL)applySettings:(id)settings;
 
 @end
+
+/// Dynamically instantiates `CGVirtualDisplayMode` via `NSClassFromString` with exact
+/// 32-bit `unsigned int` dimensions and `double` refresh rate (`@32@0:8I16I20d24`).
+static inline id<SSVirtualDisplayModeProtocol> _Nullable SSCreateVirtualDisplayMode(
+    unsigned int width,
+    unsigned int height,
+    double refreshRate
+) {
+    Class _Nullable cls = NSClassFromString(@"CGVirtualDisplayMode");
+    if (cls == Nil || ![cls instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)]) {
+        return nil;
+    }
+    id allocated = [cls alloc];
+    return [(id<SSVirtualDisplayModeProtocol>)allocated initWithWidth:width
+                                                               height:height
+                                                          refreshRate:refreshRate];
+}
+
+/// Dynamically instantiates `CGVirtualDisplaySettings` via `NSClassFromString`.
+static inline id<SSVirtualDisplaySettingsProtocol> _Nullable SSCreateVirtualDisplaySettings(void) {
+    Class _Nullable cls = NSClassFromString(@"CGVirtualDisplaySettings");
+    if (cls == Nil
+        || ![cls instancesRespondToSelector:@selector(setHiDPI:)]
+        || ![cls instancesRespondToSelector:@selector(setModes:)]) {
+        return nil;
+    }
+    id instance = [[cls alloc] init];
+    return (id<SSVirtualDisplaySettingsProtocol>)instance;
+}
+
+/// Dynamically instantiates `CGVirtualDisplayDescriptor` via `NSClassFromString`.
+static inline id<SSVirtualDisplayDescriptorProtocol> _Nullable SSCreateVirtualDisplayDescriptor(void) {
+    Class _Nullable cls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+    if (cls == Nil
+        || ![cls instancesRespondToSelector:@selector(setQueue:)]
+        || ![cls instancesRespondToSelector:@selector(setName:)]
+        || ![cls instancesRespondToSelector:@selector(setMaxPixelsWide:)]
+        || ![cls instancesRespondToSelector:@selector(setMaxPixelsHigh:)]
+        || ![cls instancesRespondToSelector:@selector(setSizeInMillimeters:)]
+        || ![cls instancesRespondToSelector:@selector(setSerialNum:)]
+        || ![cls instancesRespondToSelector:@selector(setProductID:)]
+        || ![cls instancesRespondToSelector:@selector(setVendorID:)]
+        || ![cls instancesRespondToSelector:@selector(setRedPrimary:)]
+        || ![cls instancesRespondToSelector:@selector(setGreenPrimary:)]
+        || ![cls instancesRespondToSelector:@selector(setBluePrimary:)]
+        || ![cls instancesRespondToSelector:@selector(setWhitePoint:)]
+        || ![cls instancesRespondToSelector:@selector(setTerminationHandler:)]) {
+        return nil;
+    }
+    id instance = [[cls alloc] init];
+    return (id<SSVirtualDisplayDescriptorProtocol>)instance;
+}
+
+/// Dynamically instantiates `CGVirtualDisplay` via `NSClassFromString`.
+static inline id<SSVirtualDisplayProtocol> _Nullable SSCreateVirtualDisplay(id descriptor) {
+    Class _Nullable cls = NSClassFromString(@"CGVirtualDisplay");
+    if (cls == Nil
+        || ![cls instancesRespondToSelector:@selector(initWithDescriptor:)]
+        || ![cls instancesRespondToSelector:@selector(applySettings:)]
+        || ![cls instancesRespondToSelector:@selector(displayID)]) {
+        return nil;
+    }
+    id allocated = [cls alloc];
+    return [(id<SSVirtualDisplayProtocol>)allocated initWithDescriptor:descriptor];
+}
+
+static inline CGDirectDisplayID SSVirtualDisplayGetDisplayID(id display) {
+    if (![display respondsToSelector:@selector(displayID)]) {
+        return kCGNullDirectDisplay;
+    }
+    return [(id<SSVirtualDisplayProtocol>)display displayID];
+}
+
+static inline BOOL SSVirtualDisplayApplySettings(id display, id settings) {
+    if (![display respondsToSelector:@selector(applySettings:)]) {
+        return NO;
+    }
+    return [(id<SSVirtualDisplayProtocol>)display applySettings:settings];
+}
 
 NS_ASSUME_NONNULL_END
 

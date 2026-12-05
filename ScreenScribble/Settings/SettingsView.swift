@@ -72,7 +72,6 @@ struct SettingsView: View {
     @Bindable var cameraCaptureManager: CameraCaptureManager
     @Bindable var recordingManager: ScreenRecordingManager
     @State private var selectedTab: SettingsTab = .general
-    @State private var hoveredTab: SettingsTab? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -83,15 +82,6 @@ struct SettingsView: View {
         }
         .frame(width: 780, height: 620)
         .background(SettingsWindowConfigurator())
-        .onAppear {
-            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-            NSApplication.shared.setActivationPolicy(.regular)
-            NSApplication.shared.activate()
-        }
-        .onDisappear {
-            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-            NSApplication.shared.setActivationPolicy(.accessory)
-        }
     }
 
     private var sidebar: some View {
@@ -112,48 +102,19 @@ struct SettingsView: View {
             .padding(.top, 12)
             .padding(.bottom, 16)
 
-            // Vertical tab list
+            // Vertical tab list (hover state isolated per row so hovering never redraws detailPane)
             VStack(spacing: 3) {
                 ForEach(SettingsTab.allCases) { tab in
-                    let isSelected = (selectedTab == tab)
-                    let isHovered = (hoveredTab == tab)
-                    Button {
+                    SettingsSidebarTabButton(
+                        title: tab.title,
+                        symbolName: tab.symbolName,
+                        isSelected: selectedTab == tab,
+                        showBadge: tab == .about && updateManager.availableRelease != nil
+                    ) {
                         selectedTab = tab
-                    } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: tab.symbolName)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                .frame(width: 18, alignment: .center)
-                            Text(tab.title)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                            Spacer(minLength: 0)
-                            if tab == .about && updateManager.availableRelease != nil {
-                                Circle()
-                                    .fill(Color.accentColor)
-                                    .frame(width: 6, height: 6)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.accentColor.opacity(0.15))
-                            } else if isHovered {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.primary.opacity(0.06))
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.98))
-                    .onHover { hovering in
-                        hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
                     }
                 }
             }
-            .animation(.easeOut(duration: 0.12), value: hoveredTab)
             .padding(.horizontal, 10)
 
             Spacer(minLength: 8)
@@ -333,31 +294,115 @@ struct SettingsView: View {
     }
 }
 
+/// Sidebar tab row isolating hover state so pointer movement only updates the hovered row.
+private struct SettingsSidebarTabButton: View {
+    let title: String
+    let symbolName: String
+    let isSelected: Bool
+    let showBadge: Bool
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: symbolName)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .frame(width: 18, alignment: .center)
+                Text(title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                Spacer(minLength: 0)
+                if showBadge {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.15))
+                } else if isHovered {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.98))
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .onDisappear { isHovered = false }
+    }
+}
+
+/// Presents an `NSOpenPanel` asynchronously as a sheet on the Settings window (falling back to modeless `begin`).
+@MainActor
+private func presentOpenPanel(_ panel: NSOpenPanel) async -> NSApplication.ModalResponse {
+    if let hostWindow = NSApplication.shared.keyWindow
+        ?? NSApplication.shared.windows.first(where: { $0.isVisible && $0.title == "ScreenScribble Settings" }) {
+        return await panel.beginSheetModal(for: hostWindow)
+    }
+    return await panel.begin()
+}
+
 /// Ensures the Settings window floats cleanly on top with a full-size transparent titlebar for the sidebar.
+/// Configures each backing `NSWindow` once via its `Coordinator` to avoid mutating style masks on every update.
 private struct SettingsWindowConfigurator: NSViewRepresentable {
+    @MainActor
+    final class Coordinator {
+        var configuredWindowID: ObjectIdentifier?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        DispatchQueue.main.async {
-            configure(window: view.window, bringToFront: true)
+        let coordinator = context.coordinator
+        Task { @MainActor in
+            Self.configureIfNeeded(window: view.window, coordinator: coordinator, bringToFront: true)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            configure(window: nsView.window, bringToFront: false)
+        guard let window = nsView.window else { return }
+        let id = ObjectIdentifier(window)
+        guard context.coordinator.configuredWindowID != id else { return }
+        let coordinator = context.coordinator
+        Task { @MainActor in
+            Self.configureIfNeeded(window: window, coordinator: coordinator, bringToFront: false)
         }
     }
 
-    private func configure(window: NSWindow?, bringToFront: Bool) {
+    @MainActor
+    private static func configureIfNeeded(window: NSWindow?, coordinator: Coordinator, bringToFront: Bool) {
         guard let window else { return }
+        let id = ObjectIdentifier(window)
+        guard coordinator.configuredWindowID != id else { return }
+        coordinator.configuredWindowID = id
+
         if window.level != .floating {
             window.level = .floating
         }
-        window.collectionBehavior.insert(.moveToActiveSpace)
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask.insert(.fullSizeContentView)
+        if !window.collectionBehavior.contains(.moveToActiveSpace) {
+            window.collectionBehavior.insert(.moveToActiveSpace)
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
         if bringToFront {
             window.makeKeyAndOrderFront(nil)
         }
@@ -456,19 +501,25 @@ private struct GeneralSettingsPane: View {
                         color: .blue
                     )
                     Spacer()
-                    HotkeyRecorderView(shortcut: $state.globalHotkey)
+                    HotkeyRecorderView(
+                        shortcut: $state.globalHotkey,
+                        onSuspendGlobalHotkeys: { state.onSuspendGlobalHotkeys?($0) }
+                    )
                 }
 
-                Toggle(isOn: $launchAtLogin) {
+                Toggle(isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { newValue in
+                        state.launchAtLogin = newValue
+                        launchAtLogin = state.launchAtLogin
+                    }
+                )) {
                     SettingsRowLabel(
                         title: "Launch at Login",
                         subtitle: "Keep ScreenScribble ready in the menu bar when you sign in.",
                         symbol: "power.circle",
                         color: .green
                     )
-                }
-                .onChange(of: launchAtLogin) { _, newValue in
-                    state.launchAtLogin = newValue
                 }
             }
 
@@ -543,7 +594,9 @@ private struct GeneralSettingsPane: View {
                     )
                 }
                 .onChange(of: state.diagnosticLoggingEnabled) { _, _ in
-                    logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
+                    Task {
+                        logFileSizeText = await DiagnosticLogger.shared.loadLogFileSizeString()
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -564,7 +617,9 @@ private struct GeneralSettingsPane: View {
                     Spacer()
 
                     Button {
-                        DiagnosticLogger.shared.revealLogInFinder()
+                        Task {
+                            await DiagnosticLogger.shared.revealLogInFinderAsync()
+                        }
                     } label: {
                         Label("Reveal", systemImage: "folder")
                     }
@@ -585,7 +640,9 @@ private struct GeneralSettingsPane: View {
 
                     Button {
                         DiagnosticLogger.shared.clearLog()
-                        logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
+                        Task {
+                            logFileSizeText = await DiagnosticLogger.shared.loadLogFileSizeString()
+                        }
                     } label: {
                         Label("Clear", systemImage: "trash")
                     }
@@ -620,7 +677,9 @@ private struct GeneralSettingsPane: View {
         .onAppear {
             launchAtLogin = state.launchAtLogin
             state.refreshConnectedDisplays()
-            logFileSizeText = DiagnosticLogger.shared.currentLogFileSizeString
+        }
+        .task {
+            logFileSizeText = await DiagnosticLogger.shared.loadLogFileSizeString()
         }
     }
 }
@@ -1060,8 +1119,10 @@ private struct WhiteboardSettingsPane: View {
                         panel.canCreateDirectories = true
                         panel.allowsMultipleSelection = false
                         panel.directoryURL = state.resolvedWhiteboardSaveDirectoryURL
-                        if panel.runModal() == .OK, let url = panel.url {
-                            state.whiteboardSaveDirectoryPath = url.path
+                        Task { @MainActor in
+                            if await presentOpenPanel(panel) == .OK, let url = panel.url {
+                                state.whiteboardSaveDirectoryPath = url.path
+                            }
                         }
                     } label: {
                         Label("Choose…", systemImage: "folder.badge.gearshape")
@@ -1094,8 +1155,11 @@ private struct KeystrokesSettingsPane: View {
     @State private var isResettingPermissions = false
     @State private var didCopyResetCommand = false
     @State private var isRecordingIgnoredKey = false
-    @State private var ignoredKeyMonitor: Any?
+    @State private var ignoredKeyCaptureToken: UUID?
+    @State private var iconCache: [String: NSImage] = [:]
+    @State private var cachedRunningApps: [IgnoredKeystrokeApp] = []
 
+    private static let fallbackAppIcon: NSImage = NSWorkspace.shared.icon(for: .applicationBundle)
     private let previewTokens = ["⌘⇧P", "g", "↩"]
 
     var body: some View {
@@ -1160,6 +1224,7 @@ private struct KeystrokesSettingsPane: View {
                                 .buttonStyle(.bordered)
 
                                 Button("Restart App") {
+                                    state.flushPendingPersistence()
                                     AppRelauncher.relaunch()
                                 }
                                 .buttonStyle(.bordered)
@@ -1232,7 +1297,7 @@ private struct KeystrokesSettingsPane: View {
                 } else {
                     ForEach(state.keystrokeIgnoredApps) { app in
                         HStack(spacing: 10) {
-                            Image(nsImage: iconForIgnoredApp(app))
+                            Image(nsImage: iconCache[app.bundleIdentifier] ?? Self.fallbackAppIcon)
                                 .resizable()
                                 .frame(width: 20, height: 20)
 
@@ -1265,12 +1330,11 @@ private struct KeystrokesSettingsPane: View {
                     }
                     .buttonStyle(.bordered)
 
-                    let runningApps = availableRunningAppsToIgnore()
                     Menu {
-                        if runningApps.isEmpty {
+                        if cachedRunningApps.isEmpty {
                             Text("All running apps are already ignored")
                         } else {
-                            ForEach(runningApps) { app in
+                            ForEach(cachedRunningApps) { app in
                                 Button(app.name) {
                                     state.addIgnoredKeystrokeApp(app)
                                 }
@@ -1419,6 +1483,18 @@ private struct KeystrokesSettingsPane: View {
         .formStyle(.grouped)
         .onAppear {
             keystrokeMonitor.refreshPermissionStatus()
+            refreshIconCache()
+            refreshRunningApps()
+        }
+        .onChange(of: state.keystrokeIgnoredApps) { _, _ in
+            refreshIconCache()
+            refreshRunningApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            refreshRunningApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            refreshRunningApps()
         }
         .onDisappear {
             stopRecordingIgnoredKeystroke()
@@ -1443,34 +1519,54 @@ private struct KeystrokesSettingsPane: View {
     }
 
     private func startRecordingIgnoredKeystroke() {
-        stopRecordingIgnoredKeystroke()
         isRecordingIgnoredKey = true
-        ignoredKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            let carbonMods = KeyShortcut.carbonModifiers(from: flags)
-            let shortcut = KeyShortcut(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
-            state.addIgnoredKeystroke(shortcut)
-            stopRecordingIgnoredKeystroke()
-            return nil
-        }
+        ignoredKeyCaptureToken = HotkeyCaptureSession.shared.begin(
+            onSuspendGlobalHotkeys: { state.onSuspendGlobalHotkeys?($0) },
+            onKeyDown: { event in
+                let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                let carbonMods = KeyShortcut.carbonModifiers(from: flags)
+                let shortcut = KeyShortcut(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
+                state.addIgnoredKeystroke(shortcut)
+                ignoredKeyCaptureToken = nil
+                isRecordingIgnoredKey = false
+                return true
+            },
+            onCancel: {
+                ignoredKeyCaptureToken = nil
+                isRecordingIgnoredKey = false
+            }
+        )
     }
 
     private func stopRecordingIgnoredKeystroke() {
-        if let monitor = ignoredKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            ignoredKeyMonitor = nil
+        if let token = ignoredKeyCaptureToken {
+            ignoredKeyCaptureToken = nil
+            HotkeyCaptureSession.shared.cancel(token: token)
         }
         isRecordingIgnoredKey = false
     }
 
-    private func iconForIgnoredApp(_ app: IgnoredKeystrokeApp) -> NSImage {
+    private func refreshIconCache() {
+        let activeIDs = state.ignoredKeystrokeBundleIDs
+        var updated = iconCache.filter { activeIDs.contains($0.key) }
+        for app in state.keystrokeIgnoredApps where updated[app.bundleIdentifier] == nil {
+            updated[app.bundleIdentifier] = resolveIconForIgnoredApp(app)
+        }
+        iconCache = updated
+    }
+
+    private func resolveIconForIgnoredApp(_ app: IgnoredKeystrokeApp) -> NSImage {
         if let path = app.bundlePath, FileManager.default.fileExists(atPath: path) {
             return NSWorkspace.shared.icon(forFile: path)
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier) {
             return NSWorkspace.shared.icon(forFile: url.path)
         }
-        return NSWorkspace.shared.icon(for: .applicationBundle)
+        return Self.fallbackAppIcon
+    }
+
+    private func refreshRunningApps() {
+        cachedRunningApps = availableRunningAppsToIgnore()
     }
 
     private func availableRunningAppsToIgnore() -> [IgnoredKeystrokeApp] {
@@ -1506,20 +1602,22 @@ private struct KeystrokesSettingsPane: View {
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
 
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            guard let bundle = Bundle(url: url),
-                  let bundleID = bundle.bundleIdentifier else { continue }
-            let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                ?? url.deletingPathExtension().lastPathComponent
-            state.addIgnoredKeystrokeApp(
-                IgnoredKeystrokeApp(
-                    bundleIdentifier: bundleID,
-                    name: displayName,
-                    bundlePath: url.path
+        Task { @MainActor in
+            guard await presentOpenPanel(panel) == .OK else { return }
+            for url in panel.urls {
+                guard let bundle = Bundle(url: url),
+                      let bundleID = bundle.bundleIdentifier else { continue }
+                let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                    ?? url.deletingPathExtension().lastPathComponent
+                state.addIgnoredKeystrokeApp(
+                    IgnoredKeystrokeApp(
+                        bundleIdentifier: bundleID,
+                        name: displayName,
+                        bundlePath: url.path
+                    )
                 )
-            )
+            }
         }
     }
 }
@@ -1530,44 +1628,36 @@ private struct CameraSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var cameraCaptureManager: CameraCaptureManager
 
-    private var activeEditingID: String {
+    private func resolvedEditingID(in devices: [CameraDeviceInfo]) -> String {
         if !state.editingCameraID.isEmpty,
-           cameraCaptureManager.availableDevices.contains(where: { $0.id == state.editingCameraID }) {
+           devices.contains(where: { $0.id == state.editingCameraID }) {
             return state.editingCameraID
         }
         if let firstEnabled = state.enabledCameraIDs.first(where: { id in
-            cameraCaptureManager.availableDevices.contains(where: { $0.id == id })
+            devices.contains(where: { $0.id == id })
         }) {
             return firstEnabled
         }
-        return cameraCaptureManager.availableDevices.first?.id ?? SessionState.defaultCameraProfileKey
-    }
-
-    private var activeEditingProfile: CameraDeviceProfile {
-        state.profile(for: activeEditingID)
-    }
-
-    private var editingCameraDisplayName: String {
-        cameraCaptureManager.availableDevices.first(where: { $0.id == activeEditingID })?.name ?? "Default Camera"
+        return devices.first?.id ?? SessionState.defaultCameraProfileKey
     }
 
     @State private var selectedOrientation: CameraOrientation = .landscape
 
-    private var activeOrientation: CameraOrientation {
-        if activeEditingProfile.aspectRatio == .ratio1x1 {
-            return selectedOrientation
-        }
-        return activeEditingProfile.aspectRatio.orientation
-    }
-
-    private func updateEditingProfile(_ mutate: (inout CameraDeviceProfile) -> Void) {
-        let id = activeEditingID
+    private func updateProfile(for id: String, _ mutate: (inout CameraDeviceProfile) -> Void) {
         var updated = state.profile(for: id)
         mutate(&updated)
         state.setProfile(updated, for: id)
     }
 
     var body: some View {
+        let devices = cameraCaptureManager.availableDevices
+        let editingID = resolvedEditingID(in: devices)
+        let profile = state.profile(for: editingID)
+        let editingName = devices.first(where: { $0.id == editingID })?.name ?? "Default Camera"
+        let orientation: CameraOrientation = profile.aspectRatio == .ratio1x1
+            ? selectedOrientation
+            : profile.aspectRatio.orientation
+
         Form {
             Section("Floating Camera Overlays") {
                 Toggle(isOn: $state.showCameraOverlay) {
@@ -1652,15 +1742,15 @@ private struct CameraSettingsPane: View {
             }
 
             Section("Active Cameras (Multi-Select)") {
-                if cameraCaptureManager.availableDevices.isEmpty {
+                if devices.isEmpty {
                     Text("No cameras detected. Connect a webcam or iPhone (Continuity Camera) to configure it here.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(cameraCaptureManager.availableDevices) { device in
+                    ForEach(devices) { device in
                         let isEnabled = state.isCameraEnabled(device.id)
-                        let isSelectedForEdit = (activeEditingID == device.id)
-                        let deviceProfile = state.profile(for: device.id)
+                        let isSelectedForEdit = (editingID == device.id)
+                        let deviceProfile = isSelectedForEdit ? profile : state.profile(for: device.id)
                         let isPhone = device.name.localizedCaseInsensitiveContains("iphone")
 
                         HStack(spacing: 10) {
@@ -1716,46 +1806,46 @@ private struct CameraSettingsPane: View {
                 }
             }
 
-            Section("Framing & Shape — \(editingCameraDisplayName)") {
+            Section("Framing & Shape — \(editingName)") {
                 Picker(selection: Binding(
-                    get: { activeOrientation },
+                    get: { orientation },
                     set: { newOrientation in
                         selectedOrientation = newOrientation
-                        updateEditingProfile { profile in
-                            profile.aspectRatio = profile.aspectRatio.flipped(to: newOrientation)
+                        updateProfile(for: editingID) { updated in
+                            updated.aspectRatio = updated.aspectRatio.flipped(to: newOrientation)
                         }
                     }
                 )) {
-                    ForEach(CameraOrientation.allCases) { orientation in
-                        Text(orientation.title).tag(orientation)
+                    ForEach(CameraOrientation.allCases) { item in
+                        Text(item.title).tag(item)
                     }
                 } label: {
                     SettingsRowLabel(title: "Orientation", symbol: "rectangle.portrait.rotate", color: .blue)
                 }
                 .pickerStyle(.segmented)
-                .disabled(activeEditingProfile.shape == .circle)
+                .disabled(profile.shape == .circle)
 
                 Picker(selection: Binding(
-                    get: { activeEditingProfile.aspectRatio },
+                    get: { profile.aspectRatio },
                     set: { newValue in
                         if newValue != .ratio1x1 {
                             selectedOrientation = newValue.orientation
                         }
-                        updateEditingProfile { $0.aspectRatio = newValue }
+                        updateProfile(for: editingID) { $0.aspectRatio = newValue }
                     }
                 )) {
-                    ForEach(CameraAspectRatio.cases(for: activeOrientation)) { ratio in
+                    ForEach(CameraAspectRatio.cases(for: orientation)) { ratio in
                         Text(ratio.title).tag(ratio)
                     }
                 } label: {
                     SettingsRowLabel(title: "Aspect Ratio", symbol: "aspectratio", color: .indigo)
                 }
                 .pickerStyle(.segmented)
-                .disabled(activeEditingProfile.shape == .circle)
+                .disabled(profile.shape == .circle)
 
                 Picker(selection: Binding(
-                    get: { activeEditingProfile.shape },
-                    set: { newValue in updateEditingProfile { $0.shape = newValue } }
+                    get: { profile.shape },
+                    set: { newValue in updateProfile(for: editingID) { $0.shape = newValue } }
                 )) {
                     ForEach(CameraShape.allCases) { shape in
                         Text(shape.title).tag(shape)
@@ -1769,13 +1859,13 @@ private struct CameraSettingsPane: View {
                     SettingsRowLabel(title: "Overlay Width", symbol: "arrow.left.and.right", color: .teal)
                     Slider(
                         value: Binding(
-                            get: { Double(activeEditingProfile.width) },
-                            set: { newValue in updateEditingProfile { $0.width = CGFloat(newValue) } }
+                            get: { Double(profile.width) },
+                            set: { newValue in updateProfile(for: editingID) { $0.width = CGFloat(newValue) } }
                         ),
                         in: Double(CameraDeviceProfile.widthRange.lowerBound)...Double(CameraDeviceProfile.widthRange.upperBound),
                         step: 4
                     )
-                    Text("\(Int(activeEditingProfile.width.rounded())) pt")
+                    Text("\(Int(profile.width.rounded())) pt")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 52, alignment: .trailing)
@@ -1785,21 +1875,21 @@ private struct CameraSettingsPane: View {
                     SettingsRowLabel(title: "Digital Zoom", symbol: "plus.magnifyingglass", color: .blue)
                     Slider(
                         value: Binding(
-                            get: { activeEditingProfile.zoom },
-                            set: { newValue in updateEditingProfile { $0.zoom = newValue } }
+                            get: { profile.zoom },
+                            set: { newValue in updateProfile(for: editingID) { $0.zoom = newValue } }
                         ),
                         in: CameraDeviceProfile.zoomRange,
                         step: 0.05
                     )
-                    Text("\(activeEditingProfile.zoom, specifier: "%.2f")×")
+                    Text("\(profile.zoom, specifier: "%.2f")×")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 52, alignment: .trailing)
                 }
 
                 Toggle(isOn: Binding(
-                    get: { activeEditingProfile.isMirrored },
-                    set: { newValue in updateEditingProfile { $0.isMirrored = newValue } }
+                    get: { profile.isMirrored },
+                    set: { newValue in updateProfile(for: editingID) { $0.isMirrored = newValue } }
                 )) {
                     SettingsRowLabel(
                         title: "Mirror Horizontally",
@@ -1809,12 +1899,12 @@ private struct CameraSettingsPane: View {
                 }
 
                 HStack {
-                    Text("All settings below apply only to \(editingCameraDisplayName).")
+                    Text("All settings below apply only to \(editingName).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        state.resetProfile(for: activeEditingID)
+                        state.resetProfile(for: editingID)
                     } label: {
                         Label("Reset Camera Preset", systemImage: "arrow.counterclockwise")
                     }
@@ -1822,10 +1912,10 @@ private struct CameraSettingsPane: View {
                 }
             }
 
-            Section("Background & Edge Style — \(editingCameraDisplayName)") {
+            Section("Background & Edge Style — \(editingName)") {
                 Picker(selection: Binding(
-                    get: { activeEditingProfile.backgroundMode },
-                    set: { newValue in updateEditingProfile { $0.backgroundMode = newValue } }
+                    get: { profile.backgroundMode },
+                    set: { newValue in updateProfile(for: editingID) { $0.backgroundMode = newValue } }
                 )) {
                     ForEach(CameraBackgroundMode.allCases) { mode in
                         Text(mode.title).tag(mode)
@@ -1835,13 +1925,13 @@ private struct CameraSettingsPane: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text(activeEditingProfile.backgroundMode.description)
+                Text(profile.backgroundMode.description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 Picker(selection: Binding(
-                    get: { activeEditingProfile.edgeStyle },
-                    set: { newValue in updateEditingProfile { $0.edgeStyle = newValue } }
+                    get: { profile.edgeStyle },
+                    set: { newValue in updateProfile(for: editingID) { $0.edgeStyle = newValue } }
                 )) {
                     ForEach(CameraEdgeStyle.allCases) { style in
                         Text(style.title).tag(style)
@@ -1851,58 +1941,58 @@ private struct CameraSettingsPane: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text(activeEditingProfile.edgeStyle.subtitle)
+                Text(profile.edgeStyle.subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if activeEditingProfile.edgeStyle == .feathered {
+                if profile.edgeStyle == .feathered {
                     HStack {
                         SettingsRowLabel(title: "Edge Softness", symbol: "aqi.medium", color: .cyan)
                         Slider(
                             value: Binding(
-                                get: { activeEditingProfile.edgeFeatherAmount },
-                                set: { newValue in updateEditingProfile { $0.edgeFeatherAmount = newValue } }
+                                get: { profile.edgeFeatherAmount },
+                                set: { newValue in updateProfile(for: editingID) { $0.edgeFeatherAmount = newValue } }
                             ),
                             in: CameraDeviceProfile.edgeFeatherRange,
                             step: 0.01
                         )
-                        Text("\(Int((activeEditingProfile.edgeFeatherAmount * 100).rounded()))%")
+                        Text("\(Int((profile.edgeFeatherAmount * 100).rounded()))%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .frame(width: 44, alignment: .trailing)
                     }
                 }
 
-                if activeEditingProfile.shape == .roundedRect {
+                if profile.shape == .roundedRect {
                     HStack {
                         SettingsRowLabel(title: "Corner Radius", symbol: "square.on.square", color: .indigo)
                         Slider(
                             value: Binding(
-                                get: { Double(activeEditingProfile.cornerRadius) },
-                                set: { newValue in updateEditingProfile { $0.cornerRadius = CGFloat(newValue) } }
+                                get: { Double(profile.cornerRadius) },
+                                set: { newValue in updateProfile(for: editingID) { $0.cornerRadius = CGFloat(newValue) } }
                             ),
                             in: Double(CameraDeviceProfile.cornerRadiusRange.lowerBound)...Double(CameraDeviceProfile.cornerRadiusRange.upperBound),
                             step: 2
                         )
-                        Text("\(Int(activeEditingProfile.cornerRadius.rounded())) pt")
+                        Text("\(Int(profile.cornerRadius.rounded())) pt")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .frame(width: 52, alignment: .trailing)
                     }
                 }
 
-                if activeEditingProfile.edgeStyle == .clean && activeEditingProfile.backgroundMode != .transparentCutout {
+                if profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout {
                     HStack {
                         SettingsRowLabel(title: "Border Width", symbol: "square.inset.filled", color: .secondary)
                         Slider(
                             value: Binding(
-                                get: { Double(activeEditingProfile.borderWidth) },
-                                set: { newValue in updateEditingProfile { $0.borderWidth = CGFloat(newValue) } }
+                                get: { Double(profile.borderWidth) },
+                                set: { newValue in updateProfile(for: editingID) { $0.borderWidth = CGFloat(newValue) } }
                             ),
                             in: Double(CameraDeviceProfile.borderWidthRange.lowerBound)...Double(CameraDeviceProfile.borderWidthRange.upperBound),
                             step: 0.5
                         )
-                        Text("\(activeEditingProfile.borderWidth, specifier: "%.1f") pt")
+                        Text("\(profile.borderWidth, specifier: "%.1f") pt")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .frame(width: 52, alignment: .trailing)
@@ -1910,11 +2000,11 @@ private struct CameraSettingsPane: View {
                 }
             }
 
-            Section("Position & Cursor Hover — \(editingCameraDisplayName)") {
+            Section("Position & Cursor Hover — \(editingName)") {
                 HStack {
                     Picker(selection: Binding(
-                        get: { activeEditingProfile.position },
-                        set: { state.snapCamera(activeEditingID, to: $0) }
+                        get: { profile.position },
+                        set: { state.snapCamera(editingID, to: $0) }
                     )) {
                         ForEach(CameraSmartPosition.allCases) { pos in
                             Text(pos.title).tag(pos)
@@ -1924,7 +2014,7 @@ private struct CameraSettingsPane: View {
                     }
 
                     Button {
-                        state.cycleCameraPosition(for: activeEditingID)
+                        state.cycleCameraPosition(for: editingID)
                     } label: {
                         Label("Cycle Corner", systemImage: "arrow.triangle.2.circlepath")
                     }
@@ -1932,8 +2022,8 @@ private struct CameraSettingsPane: View {
                 }
 
                 Toggle(isOn: Binding(
-                    get: { activeEditingProfile.startTucked },
-                    set: { newValue in updateEditingProfile { $0.startTucked = newValue } }
+                    get: { profile.startTucked },
+                    set: { newValue in updateProfile(for: editingID) { $0.startTucked = newValue } }
                 )) {
                     SettingsRowLabel(
                         title: "Start Tucked to Edge",
@@ -1948,8 +2038,8 @@ private struct CameraSettingsPane: View {
                     .foregroundStyle(.secondary)
 
                 Picker(selection: Binding(
-                    get: { activeEditingProfile.hoverBehavior },
-                    set: { newValue in updateEditingProfile { $0.hoverBehavior = newValue } }
+                    get: { profile.hoverBehavior },
+                    set: { newValue in updateProfile(for: editingID) { $0.hoverBehavior = newValue } }
                 )) {
                     ForEach(CameraHoverBehavior.allCases) { behavior in
                         Text(behavior.title).tag(behavior)
@@ -1959,22 +2049,22 @@ private struct CameraSettingsPane: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text(activeEditingProfile.hoverBehavior.description)
+                Text(profile.hoverBehavior.description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if activeEditingProfile.hoverBehavior != .off {
+                if profile.hoverBehavior != .off {
                     HStack {
                         SettingsRowLabel(title: "Hover Opacity", symbol: "circle.lefthalf.filled", color: .secondary)
                         Slider(
                             value: Binding(
-                                get: { activeEditingProfile.hoverOpacity },
-                                set: { newValue in updateEditingProfile { $0.hoverOpacity = newValue } }
+                                get: { profile.hoverOpacity },
+                                set: { newValue in updateProfile(for: editingID) { $0.hoverOpacity = newValue } }
                             ),
                             in: CameraDeviceProfile.hoverOpacityRange,
                             step: 0.01
                         )
-                        Text("\(Int((activeEditingProfile.hoverOpacity * 100).rounded()))%")
+                        Text("\(Int((profile.hoverOpacity * 100).rounded()))%")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .frame(width: 44, alignment: .trailing)
@@ -2007,33 +2097,7 @@ private struct RecordingSettingsPane: View {
     var body: some View {
         Form {
             Section("Recording Controls") {
-                HStack(alignment: .center, spacing: 12) {
-                    SettingsRowLabel(
-                        title: recordingManager.isRecording ? "Recording in Progress" : "Screen Recorder",
-                        subtitle: statusSubtitle,
-                        symbol: recordingManager.isRecording ? "record.circle.fill" : "record.circle",
-                        color: recordingManager.isRecording ? .red : .accentColor
-                    )
-                    Spacer()
-
-                    if recordingManager.isRecording {
-                        Text(recordingManager.formattedElapsedTime)
-                            .font(.system(.callout, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(.red)
-                    }
-
-                    Button {
-                        state.toggleRecording()
-                    } label: {
-                        Label(
-                            recordingManager.isRecording ? "Stop" : "Start Recording",
-                            systemImage: recordingManager.isRecording ? "stop.fill" : "record.circle"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(recordingManager.isRecording ? .red : .accentColor)
-                    .disabled(recordingManager.isBusy || !state.isAppEnabled)
-                }
+                RecordingControlsHeaderView(state: state, recordingManager: recordingManager)
 
                 if let error = recordingManager.lastError, !recordingManager.isRecording {
                     HStack(alignment: .top, spacing: 8) {
@@ -2258,8 +2322,10 @@ private struct RecordingSettingsPane: View {
                         panel.allowsMultipleSelection = false
                         panel.canCreateDirectories = true
                         panel.directoryURL = state.resolvedRecordingSaveDirectoryURL
-                        if panel.runModal() == .OK, let selected = panel.url {
-                            state.recordingSaveDirectoryPath = selected.path
+                        Task { @MainActor in
+                            if await presentOpenPanel(panel) == .OK, let selected = panel.url {
+                                state.recordingSaveDirectoryPath = selected.path
+                            }
                         }
                     }
                     .controlSize(.small)
@@ -2367,6 +2433,43 @@ private struct RecordingSettingsPane: View {
             state.refreshConnectedDisplays()
         }
     }
+}
+
+/// Isolated header view observing live elapsed time and file size so the 5-section Recording `Form`
+/// does not re-diff at 2 Hz while a recording is in progress.
+private struct RecordingControlsHeaderView: View {
+    var state: SessionState
+    var recordingManager: ScreenRecordingManager
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            SettingsRowLabel(
+                title: recordingManager.isRecording ? "Recording in Progress" : "Screen Recorder",
+                subtitle: statusSubtitle,
+                symbol: recordingManager.isRecording ? "record.circle.fill" : "record.circle",
+                color: recordingManager.isRecording ? .red : .accentColor
+            )
+            Spacer()
+
+            if recordingManager.isRecording {
+                Text(recordingManager.formattedElapsedTime)
+                    .font(.system(.callout, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.red)
+            }
+
+            Button {
+                state.toggleRecording()
+            } label: {
+                Label(
+                    recordingManager.isRecording ? "Stop" : "Start Recording",
+                    systemImage: recordingManager.isRecording ? "stop.fill" : "record.circle"
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(recordingManager.isRecording ? .red : .accentColor)
+            .disabled(recordingManager.isBusy || !state.isAppEnabled)
+        }
+    }
 
     private var statusSubtitle: String {
         if recordingManager.isRecording {
@@ -2410,16 +2513,17 @@ private struct ShortcutsSettingsPane: View {
     }
 
     var body: some View {
+        let duplicates = duplicateShortcuts
         Form {
             Section("Global & App") {
                 ForEach(appActions) { action in
-                    shortcutEditorRow(for: action)
+                    shortcutEditorRow(for: action, duplicates: duplicates)
                 }
             }
 
             Section("Tools & Canvas") {
                 ForEach(toolActions) { action in
-                    shortcutEditorRow(for: action)
+                    shortcutEditorRow(for: action, duplicates: duplicates)
                 }
             }
 
@@ -2473,9 +2577,9 @@ private struct ShortcutsSettingsPane: View {
         }
     }
 
-    private func shortcutEditorRow(for action: ShortcutAction) -> some View {
+    private func shortcutEditorRow(for action: ShortcutAction, duplicates: Set<KeyShortcut>) -> some View {
         let current = state.shortcut(for: action)
-        let isDuplicate = duplicateShortcuts.contains(current)
+        let isDuplicate = duplicates.contains(current)
         let icon = iconInfo(for: action)
 
         return HStack {
@@ -2497,7 +2601,8 @@ private struct ShortcutsSettingsPane: View {
                     set: { state.setShortcut($0, for: action) }
                 ),
                 defaultShortcut: action.defaultShortcut,
-                requiresModifier: action.requiresModifier
+                requiresModifier: action.requiresModifier,
+                onSuspendGlobalHotkeys: { state.onSuspendGlobalHotkeys?($0) }
             )
         }
     }

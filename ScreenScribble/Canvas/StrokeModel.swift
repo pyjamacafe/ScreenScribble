@@ -47,22 +47,45 @@ enum StrokeGeometry {
         return dx * dx + dy * dy
     }
 
+    /// Exact squared distance between 2D line segments `a`–`b` and `c`–`d` without `sqrt`.
+    static func segmentToSegmentDistanceSquared(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> CGFloat {
+        // Check for strict interior crossing (endpoint touches & collinear overlaps yield 0 below).
+        let d1 = (d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x)
+        let d2 = (d.x - c.x) * (b.y - c.y) - (d.y - c.y) * (b.x - c.x)
+        if (d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0) {
+            let d3 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+            let d4 = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+            if (d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0) {
+                return 0
+            }
+        }
+
+        let da = pointToSegmentDistanceSquared(point: a, segmentStart: c, segmentEnd: d)
+        let db = pointToSegmentDistanceSquared(point: b, segmentStart: c, segmentEnd: d)
+        let dc = pointToSegmentDistanceSquared(point: c, segmentStart: a, segmentEnd: b)
+        let dd = pointToSegmentDistanceSquared(point: d, segmentStart: a, segmentEnd: b)
+        return min(min(da, db), min(dc, dd))
+    }
+
     /// Computes a tight bounding box around points, padded for stroke width, rounded caps, and optional glow/shadow.
     static func boundingBox(for points: [CGPoint], lineWidth: CGFloat, extraPadding: CGFloat = 0) -> CGRect {
-        guard let first = points.first else { return .zero }
-        var minX = first.x
-        var maxX = first.x
-        var minY = first.y
-        var maxY = first.y
+        var minX = CGFloat.infinity
+        var maxX = -CGFloat.infinity
+        var minY = CGFloat.infinity
+        var maxY = -CGFloat.infinity
 
-        for p in points.dropFirst() {
+        for p in points {
+            guard p.x.isFinite, p.y.isFinite else { continue }
             if p.x < minX { minX = p.x }
             if p.x > maxX { maxX = p.x }
             if p.y < minY { minY = p.y }
             if p.y > maxY { maxY = p.y }
         }
+        guard minX.isFinite, maxX.isFinite, minY.isFinite, maxY.isFinite else { return .zero }
 
-        let pad = ceil(lineWidth * 0.5) + 2.0 + ceil(extraPadding)
+        let safeWidth = lineWidth.isFinite ? max(0, lineWidth) : 0
+        let safeExtra = extraPadding.isFinite ? max(0, extraPadding) : 0
+        let pad = ceil(safeWidth * 0.5) + 2.0 + ceil(safeExtra)
         return CGRect(
             x: floor(minX - pad),
             y: floor(minY - pad),
@@ -113,7 +136,9 @@ enum StrokeGeometry {
         at point: CGPoint,
         eraserRadius: CGFloat
     ) -> Bool {
+        guard point.x.isFinite, point.y.isFinite, strokeWidth.isFinite, eraserRadius.isFinite else { return false }
         let hitRadius = eraserRadius + strokeWidth * 0.5
+        guard hitRadius.isFinite, hitRadius >= 0 else { return false }
         let queryRect = CGRect(
             x: point.x - hitRadius,
             y: point.y - hitRadius,
@@ -125,11 +150,15 @@ enum StrokeGeometry {
         let thresholdSq = hitRadius * hitRadius
         guard let first = points.first else { return false }
         if points.count == 1 {
+            guard first.x.isFinite, first.y.isFinite else { return false }
             return distanceSquared(first, point) <= thresholdSq
         }
 
         for i in 1..<points.count {
-            if pointToSegmentDistanceSquared(point: point, segmentStart: points[i - 1], segmentEnd: points[i]) <= thresholdSq {
+            let a = points[i - 1]
+            let b = points[i]
+            guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { continue }
+            if pointToSegmentDistanceSquared(point: point, segmentStart: a, segmentEnd: b) <= thresholdSq {
                 return true
             }
         }
@@ -145,7 +174,25 @@ enum StrokeGeometry {
         to end: CGPoint,
         eraserRadius: CGFloat
     ) -> Bool {
+        guard start.x.isFinite, start.y.isFinite,
+              end.x.isFinite, end.y.isFinite,
+              strokeWidth.isFinite, eraserRadius.isFinite else {
+            return false
+        }
         let hitRadius = eraserRadius + strokeWidth * 0.5
+        let dist = hypot(end.x - start.x, end.y - start.y)
+        guard dist.isFinite, hitRadius.isFinite, hitRadius >= 0 else { return false }
+
+        if dist <= 0.0001 {
+            return hitsPolyline(
+                points: points,
+                boundingBox: boundingBox,
+                strokeWidth: strokeWidth,
+                at: start,
+                eraserRadius: eraserRadius
+            )
+        }
+
         let segMinX = min(start.x, end.x) - hitRadius
         let segMinY = min(start.y, end.y) - hitRadius
         let segRect = CGRect(
@@ -156,16 +203,18 @@ enum StrokeGeometry {
         )
         guard boundingBox.intersects(segRect) else { return false }
 
-        let dist = hypot(end.x - start.x, end.y - start.y)
-        let step = max(eraserRadius * 0.5, 4.0)
-        let steps = max(1, Int(ceil(dist / step)))
-        for s in 0...steps {
-            let t = CGFloat(s) / CGFloat(steps)
-            let sample = CGPoint(
-                x: start.x + (end.x - start.x) * t,
-                y: start.y + (end.y - start.y) * t
-            )
-            if hitsPolyline(points: points, boundingBox: boundingBox, strokeWidth: strokeWidth, at: sample, eraserRadius: eraserRadius) {
+        guard let first = points.first else { return false }
+        let thresholdSq = hitRadius * hitRadius
+        if points.count == 1 {
+            guard first.x.isFinite, first.y.isFinite else { return false }
+            return pointToSegmentDistanceSquared(point: first, segmentStart: start, segmentEnd: end) <= thresholdSq
+        }
+
+        for i in 1..<points.count {
+            let a = points[i - 1]
+            let b = points[i]
+            guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { continue }
+            if segmentToSegmentDistanceSquared(start, end, a, b) <= thresholdSq {
                 return true
             }
         }
@@ -282,6 +331,13 @@ final class SharpieStrokeLayer: CALayer {
         coreLayer.lineWidth = max(1.8, lineWidth * 0.40)
     }
 
+    func updateContentsScale(_ scale: CGFloat) {
+        self.contentsScale = scale
+        haloLayer.contentsScale = scale
+        beamLayer.contentsScale = scale
+        coreLayer.contentsScale = scale
+    }
+
     func setPath(_ path: CGPath?) {
         haloLayer.path = path
         beamLayer.path = path
@@ -293,6 +349,7 @@ final class SharpieStrokeLayer: CALayer {
         "frame": NSNull(),
         "bounds": NSNull(),
         "position": NSNull(),
+        "transform": NSNull(),
         "opacity": NSNull(),
         "strokeColor": NSNull(),
         "lineWidth": NSNull(),
@@ -303,6 +360,18 @@ final class SharpieStrokeLayer: CALayer {
 /// Immutable committed stroke (Pen or Sharpie) backed by a tight-framed Core Animation layer.
 @MainActor
 final class CommittedStroke {
+    private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let penNoActions: [String: CAAction] = [
+        "strokeColor": NSNull(),
+        "frame": NSNull(),
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "transform": NSNull(),
+        "path": NSNull(),
+        "opacity": NSNull()
+    ]
+
     let id = UUID()
     let kind: StrokeKind
     private(set) var points: [CGPoint]
@@ -334,12 +403,7 @@ final class CommittedStroke {
         switch kind {
         case .pen:
             let shape = CAShapeLayer()
-            shape.actions = [
-                "path": NSNull(),
-                "position": NSNull(),
-                "bounds": NSNull(),
-                "opacity": NSNull()
-            ]
+            shape.actions = Self.penNoActions
             shape.frame = bounds
             shape.contentsScale = contentsScale
             shape.fillColor = nil
@@ -361,20 +425,54 @@ final class CommittedStroke {
 
     /// Translates the stroke in world coordinates in O(1) GPU time (zero path re-rasterization).
     func translate(by delta: CGPoint) {
+        guard delta.x.isFinite, delta.y.isFinite else { return }
         guard abs(delta.x) > 0.0001 || abs(delta.y) > 0.0001 else { return }
-        points = points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) }
+        for i in points.indices {
+            points[i].x += delta.x
+            points[i].y += delta.y
+        }
         boundingBox = boundingBox.offsetBy(dx: delta.x, dy: delta.y)
         layer.frame = boundingBox
     }
 
+    /// Updates backing scale for the stroke layer and any child layers (e.g. Sharpie sublayers).
+    func updateContentsScale(_ scale: CGFloat) {
+        switch kind {
+        case .pen:
+            layer.contentsScale = scale
+        case .sharpie:
+            (layer as? SharpieStrokeLayer)?.updateContentsScale(scale)
+        }
+    }
+
     /// Updates the rendered stroke color in place (used for live Light/Dark board palette adaptation).
     func updateColor(_ newColor: CGColor, contentsScale: CGFloat) {
+        if Self.colorsEqual(color, newColor) {
+            if layer.contentsScale != contentsScale {
+                updateContentsScale(contentsScale)
+            }
+            return
+        }
         color = newColor
         switch kind {
         case .pen:
+            layer.contentsScale = contentsScale
             (layer as? CAShapeLayer)?.strokeColor = newColor
         case .sharpie:
             (layer as? SharpieStrokeLayer)?.configure(color: newColor, lineWidth: lineWidth, contentsScale: contentsScale)
         }
+    }
+
+    private static func colorsEqual(_ lhs: CGColor, _ rhs: CGColor) -> Bool {
+        if lhs == rhs { return true }
+        guard let lc = lhs.converted(to: sRGBColorSpace, intent: .defaultIntent, options: nil)?.components,
+              let rc = rhs.converted(to: sRGBColorSpace, intent: .defaultIntent, options: nil)?.components,
+              lc.count == 4, rc.count == 4 else {
+            return false
+        }
+        return abs(lc[0] - rc[0]) < 0.0005
+            && abs(lc[1] - rc[1]) < 0.0005
+            && abs(lc[2] - rc[2]) < 0.0005
+            && abs(lc[3] - rc[3]) < 0.0005
     }
 }

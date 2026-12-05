@@ -379,6 +379,13 @@ struct RecordingConfigurationSnapshot: Sendable {
 enum RecordingFileNaming {
     static let defaultFolderName = "ScreenScribble"
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let posixGregorianCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        return calendar
+    }()
+
     static func defaultDirectoryURL() -> URL {
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true)
@@ -391,10 +398,20 @@ enum RecordingFileNaming {
         date: Date = Date(),
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
     ) -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
-        let stamp = formatter.string(from: date)
+        let components = posixGregorianCalendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: date
+        )
+        let stamp = String(
+            format: "%04d-%02d-%02d-%02d-%02d-%02d",
+            locale: posixLocale,
+            components.year ?? 0,
+            components.month ?? 0,
+            components.day ?? 0,
+            components.hour ?? 0,
+            components.minute ?? 0,
+            components.second ?? 0
+        )
         let baseName = "ScreenScribble-\(stamp)"
         let ext = format.fileExtension
 
@@ -413,7 +430,9 @@ enum RecordingFileNaming {
     }
 
     static func formatElapsedTime(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded(.down)))
+        guard seconds.isFinite, seconds > 0 else { return "00:00" }
+        let floored = min(seconds.rounded(.down), Double(Int.max / 2))
+        let total = max(0, Int(floored))
         let hrs = total / 3600
         let mins = (total % 3600) / 60
         let secs = total % 60
@@ -425,9 +444,6 @@ enum RecordingFileNaming {
 
     static func formatFileSize(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "0 KB" }
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        return bytes.formatted(.byteCount(style: .file, allowedUnits: [.kb, .mb, .gb]))
     }
 }

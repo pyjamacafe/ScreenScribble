@@ -62,23 +62,129 @@ enum WhiteboardWBExporter {
         let textLabels: [WBEmptyRecord]
     }
 
-    static let originMargin: CGFloat = 100.0
+    struct WBSnapshot: Sendable {
+        struct StrokePayload: Sendable {
+            let id: UUID
+            let points: [CGPoint]
+            let color: WBCodableColor
+            let lineWidth: CGFloat
+            let presetIndex: Int
+            let isSharpie: Bool
+        }
 
-    /// Encodes committed board strokes, flood fills, and captured scenes into Tissue Box `.wb` JSON data
-    /// with Y-down coordinates normalized so even far-panned drawings open cleanly near `(100, 100)` in Tissue Box.
-    static func exportWBData(
+        struct FillPayload: Sendable {
+            let id: UUID
+            let contours: [[CGPoint]]
+            let color: WBCodableColor
+            let opacity: Double
+            let presetIndex: Int
+        }
+
+        let strokes: [StrokePayload]
+        let fills: [FillPayload]
+        let boardMode: BoardMode
+        let scenes: [BoardScene]
+    }
+
+    nonisolated static let originMargin: CGFloat = 100.0
+
+    private static let fallbackSRGBBlack = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+
+    private static let fileNameDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        return formatter
+    }()
+
+    /// Captures an immutable `Sendable` snapshot on `@MainActor`, converting each `CGColor` to sRGB only once,
+    /// so JSON encoding and atomic disk writes can safely run off the main thread.
+    @MainActor
+    static func makeSnapshot(
         strokes: [CommittedStroke],
         fills: [CommittedFill] = [],
+        boardMode: BoardMode = .whiteboard,
+        palette: [BoardPaletteColor] = BoardPaletteColor.defaultLightPalette,
         scenes: [BoardScene] = []
-    ) -> Data? {
-        let nonEmptyStrokes = strokes.filter { !$0.points.isEmpty }
-        let nonEmptyFills = fills.filter { !$0.contours.isEmpty }
-        guard !nonEmptyStrokes.isEmpty || !nonEmptyFills.isEmpty || !scenes.isEmpty else { return nil }
+    ) -> WBSnapshot? {
+        let nonEmptyStrokes = strokes.filter { stroke in
+            stroke.points.contains(where: { $0.x.isFinite && $0.y.isFinite })
+        }
+        let nonEmptyFills = fills.filter { fill in
+            fill.contours.contains(where: { loop in
+                loop.contains(where: { $0.x.isFinite && $0.y.isFinite })
+            })
+        }
+        let validScenes = scenes.filter { $0.centerX.isFinite && $0.centerY.isFinite }
+        guard !nonEmptyStrokes.isEmpty || !nonEmptyFills.isEmpty || !validScenes.isEmpty else { return nil }
 
-        var minX = CGFloat.greatestFiniteMagnitude
-        var maxY = -CGFloat.greatestFiniteMagnitude
+        _ = palette
+
+        func resolveWBColorAndPreset(
+            for cgColor: CGColor,
+            presetIndex: Int
+        ) -> (color: WBCodableColor, presetIndex: Int) {
+            let srgb = (NSColor(cgColor: cgColor) ?? fallbackSRGBBlack).usingColorSpace(.sRGB) ?? fallbackSRGBBlack
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+            srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+            let dr = Double(r), dg = Double(g), db = Double(b), da = Double(a)
+
+            if presetIndex >= 0,
+               BoardPaletteColor.defaultLightPalette.indices.contains(presetIndex),
+               BoardPaletteColor.defaultDarkPalette.indices.contains(presetIndex),
+               BoardPaletteColor.defaultLightPalette[presetIndex].matches(red: dr, green: dg, blue: db)
+                || BoardPaletteColor.defaultDarkPalette[presetIndex].matches(red: dr, green: dg, blue: db) {
+                let lightPreset = BoardPaletteColor.defaultLightPalette[presetIndex]
+                return (
+                    color: WBCodableColor(r: lightPreset.red, g: lightPreset.green, b: lightPreset.blue, a: lightPreset.alpha),
+                    presetIndex: presetIndex
+                )
+            }
+            return (color: WBCodableColor(r: dr, g: dg, b: db, a: da), presetIndex: -1)
+        }
+
+        let strokePayloads: [WBSnapshot.StrokePayload] = nonEmptyStrokes.map { stroke in
+            let resolved = resolveWBColorAndPreset(for: stroke.color, presetIndex: stroke.presetIndex)
+            return WBSnapshot.StrokePayload(
+                id: stroke.id,
+                points: stroke.points,
+                color: resolved.color,
+                lineWidth: stroke.lineWidth.isFinite ? stroke.lineWidth : 2.0,
+                presetIndex: resolved.presetIndex,
+                isSharpie: stroke.kind == .sharpie
+            )
+        }
+
+        let fillPayloads: [WBSnapshot.FillPayload] = nonEmptyFills.map { fill in
+            let resolved = resolveWBColorAndPreset(for: fill.color, presetIndex: fill.presetIndex)
+            return WBSnapshot.FillPayload(
+                id: fill.id,
+                contours: fill.contours,
+                color: resolved.color,
+                opacity: fill.opacity.isFinite ? fill.opacity : 0.85,
+                presetIndex: resolved.presetIndex
+            )
+        }
+
+        return WBSnapshot(
+            strokes: strokePayloads,
+            fills: fillPayloads,
+            boardMode: boardMode,
+            scenes: validScenes
+        )
+    }
+
+    /// Encodes a pre-captured `WBSnapshot` into Tissue Box `.wb` JSON data off the main actor.
+    nonisolated static func exportWBData(from snapshot: WBSnapshot) -> Data? {
+        let nonEmptyStrokes = snapshot.strokes.filter { !$0.points.isEmpty }
+        let nonEmptyFills = snapshot.fills.filter { $0.contours.contains(where: { !$0.isEmpty }) }
+        guard !nonEmptyStrokes.isEmpty || !nonEmptyFills.isEmpty || !snapshot.scenes.isEmpty else { return nil }
+
+        var minX = CGFloat.infinity
+        var maxY = -CGFloat.infinity
         for stroke in nonEmptyStrokes {
             for p in stroke.points {
+                guard p.x.isFinite, p.y.isFinite else { continue }
                 if p.x < minX { minX = p.x }
                 if p.y > maxY { maxY = p.y }
             }
@@ -86,15 +192,17 @@ enum WhiteboardWBExporter {
         for fill in nonEmptyFills {
             for loop in fill.contours {
                 for p in loop {
+                    guard p.x.isFinite, p.y.isFinite else { continue }
                     if p.x < minX { minX = p.x }
                     if p.y > maxY { maxY = p.y }
                 }
             }
         }
         if !minX.isFinite || !maxY.isFinite {
-            for sc in scenes {
+            for sc in snapshot.scenes {
                 let x = CGFloat(sc.centerX)
                 let y = CGFloat(sc.centerY)
+                guard x.isFinite, y.isFinite else { continue }
                 if x < minX { minX = x }
                 if y > maxY { maxY = y }
             }
@@ -108,63 +216,55 @@ enum WhiteboardWBExporter {
             )
         }
 
-        func toWBCodableColor(_ cgColor: CGColor) -> WBCodableColor {
-            let nsColor = (NSColor(cgColor: cgColor) ?? NSColor.black).usingColorSpace(.sRGB) ?? NSColor.black
-            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-            nsColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-            return WBCodableColor(r: Double(r), g: Double(g), b: Double(b), a: Double(a))
-        }
-
-        func resolveWBColorAndPreset(
-            for cgColor: CGColor,
-            presetIndex: Int
-        ) -> (color: WBCodableColor, presetIndex: Int) {
-            if presetIndex >= 0,
-               BoardPaletteColor.matchesDefaultPreset(cgColor, at: presetIndex) {
-                let lightPreset = BoardPaletteColor.defaultLightPalette[presetIndex]
-                return (
-                    color: WBCodableColor(r: lightPreset.red, g: lightPreset.green, b: lightPreset.blue, a: lightPreset.alpha),
-                    presetIndex: presetIndex
-                )
+        let wbStrokes: [WBStroke] = nonEmptyStrokes.compactMap { stroke in
+            let finitePoints = stroke.points.compactMap { p -> CGPoint? in
+                guard p.x.isFinite, p.y.isFinite else { return nil }
+                return toWBPoint(p)
             }
-            return (color: toWBCodableColor(cgColor), presetIndex: -1)
-        }
-
-        let wbStrokes: [WBStroke] = nonEmptyStrokes.map { stroke in
-            let resolved = resolveWBColorAndPreset(for: stroke.color, presetIndex: stroke.presetIndex)
+            guard !finitePoints.isEmpty else { return nil }
             return WBStroke(
                 id: stroke.id,
-                points: stroke.points.map(toWBPoint),
-                color: resolved.color,
-                lineWidth: stroke.lineWidth,
+                points: finitePoints,
+                color: stroke.color,
+                lineWidth: stroke.lineWidth.isFinite ? stroke.lineWidth : 2.0,
                 isEraser: false,
-                presetIndex: resolved.presetIndex,
+                presetIndex: stroke.presetIndex,
                 isCatmullRom: false,
-                isSharpie: stroke.kind == .sharpie
+                isSharpie: stroke.isSharpie
             )
         }
 
-        let wbFills: [WBFill] = nonEmptyFills.map { fill in
-            let resolved = resolveWBColorAndPreset(for: fill.color, presetIndex: fill.presetIndex)
+        let wbFills: [WBFill] = nonEmptyFills.compactMap { fill in
+            let finiteContours: [[CGPoint]] = fill.contours.compactMap { loop in
+                let mapped = loop.compactMap { p -> CGPoint? in
+                    guard p.x.isFinite, p.y.isFinite else { return nil }
+                    return toWBPoint(p)
+                }
+                return mapped.isEmpty ? nil : mapped
+            }
+            guard !finiteContours.isEmpty else { return nil }
             return WBFill(
                 id: fill.id,
-                contours: fill.contours.map { loop in loop.map(toWBPoint) },
-                color: resolved.color,
-                opacity: fill.opacity,
-                presetIndex: resolved.presetIndex
+                contours: finiteContours,
+                color: fill.color,
+                opacity: fill.opacity.isFinite ? fill.opacity : 0.85,
+                presetIndex: fill.presetIndex
             )
         }
 
-        let wbScenes: [WBScene] = scenes.map { sc in
+        let wbScenes: [WBScene] = snapshot.scenes.compactMap { sc in
+            guard sc.centerX.isFinite, sc.centerY.isFinite else { return nil }
             let pt = toWBPoint(CGPoint(x: sc.centerX, y: sc.centerY))
             return WBScene(
                 id: sc.id,
                 name: sc.name,
                 centerX: Double(pt.x),
                 centerY: Double(pt.y),
-                scale: sc.scale
+                scale: sc.scale.isFinite ? sc.scale : 1.0
             )
         }
+
+        guard !wbStrokes.isEmpty || !wbFills.isEmpty || !wbScenes.isEmpty else { return nil }
 
         let document = WBDocument(
             strokes: wbStrokes,
@@ -175,14 +275,51 @@ enum WhiteboardWBExporter {
             textLabels: []
         )
 
-        return try? JSONEncoder().encode(document)
+        do {
+            return try JSONEncoder().encode(document)
+        } catch {
+            let message = error.localizedDescription
+            Task { @MainActor in
+                DiagnosticLogger.shared.log("export", "wbEncodeFailed", details: message)
+            }
+            return nil
+        }
+    }
+
+    /// Writes a pre-captured `WBSnapshot` atomically into `url` off the main actor, creating parent directories automatically.
+    @discardableResult
+    nonisolated static func writeWBFile(snapshot: WBSnapshot, to url: URL) -> Bool {
+        guard let data = exportWBData(from: snapshot) else { return false }
+        let directory = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            let fileName = url.lastPathComponent
+            let message = error.localizedDescription
+            Task { @MainActor in
+                DiagnosticLogger.shared.log("export", "wbWriteFailed", details: "\(fileName): \(message)")
+            }
+            return false
+        }
+    }
+
+    /// Encodes committed board strokes, flood fills, and captured scenes into Tissue Box `.wb` JSON data
+    /// with Y-down coordinates normalized so even far-panned drawings open cleanly near `(100, 100)` in Tissue Box.
+    static func exportWBData(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill] = [],
+        scenes: [BoardScene] = []
+    ) -> Data? {
+        guard let snapshot = makeSnapshot(strokes: strokes, fills: fills, scenes: scenes) else {
+            return nil
+        }
+        return exportWBData(from: snapshot)
     }
 
     static func defaultFileName(date: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        return "\(formatter.string(from: date)).wb"
+        "\(fileNameDateFormatter.string(from: date)).wb"
     }
 
     /// Writes `.wb` JSON data atomically into `url`, creating parent directories automatically.
@@ -193,15 +330,22 @@ enum WhiteboardWBExporter {
         scenes: [BoardScene] = [],
         to url: URL
     ) -> Bool {
-        guard let data = exportWBData(strokes: strokes, fills: fills, scenes: scenes) else { return false }
-        let directory = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
+        guard let snapshot = makeSnapshot(strokes: strokes, fills: fills, scenes: scenes) else { return false }
+        return writeWBFile(snapshot: snapshot, to: url)
+    }
+
+    private static func hasExportableContent(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill],
+        scenes: [BoardScene]
+    ) -> Bool {
+        if strokes.contains(where: { $0.points.contains(where: { $0.x.isFinite && $0.y.isFinite }) }) {
             return true
-        } catch {
-            return false
         }
+        if fills.contains(where: { $0.contours.contains(where: { $0.contains(where: { $0.x.isFinite && $0.y.isFinite }) }) }) {
+            return true
+        }
+        return scenes.contains(where: { $0.centerX.isFinite && $0.centerY.isFinite })
     }
 
     /// Presents a native macOS Save Panel to write the whiteboard as a Tissue Box `.wb` file.
@@ -213,7 +357,7 @@ enum WhiteboardWBExporter {
         scenes: [BoardScene] = [],
         directoryURL: URL? = nil
     ) -> Bool {
-        guard let data = exportWBData(strokes: strokes, fills: fills, scenes: scenes) else {
+        guard hasExportableContent(strokes: strokes, fills: fills, scenes: scenes) else {
             return false
         }
 
@@ -222,10 +366,14 @@ enum WhiteboardWBExporter {
         panel.title = "Save Whiteboard (.wb)"
         panel.prompt = "Save"
         panel.allowedContentTypes = [wbType]
-        panel.allowsOtherFileTypes = true
+        panel.allowsOtherFileTypes = false
         panel.canCreateDirectories = true
         let targetDir = directoryURL ?? SessionState.defaultWhiteboardSaveDirectoryURL
-        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        } catch {
+            DiagnosticLogger.shared.log("export", "wbCreateDirFailed", details: error.localizedDescription)
+        }
         panel.directoryURL = targetDir
         panel.nameFieldStringValue = defaultFileName()
 
@@ -248,10 +396,15 @@ enum WhiteboardWBExporter {
             url.appendPathExtension("wb")
         }
 
+        guard let data = exportWBData(strokes: strokes, fills: fills, scenes: scenes) else {
+            return false
+        }
+
         do {
             try data.write(to: url, options: .atomic)
             return true
         } catch {
+            DiagnosticLogger.shared.log("export", "wbSavePanelWriteFailed", details: error.localizedDescription)
             let alert = NSAlert(error: error)
             alert.runModal()
             return false
@@ -263,29 +416,64 @@ enum WhiteboardWBExporter {
 @MainActor
 enum WhiteboardPDFExporter {
     static let pagePadding: CGFloat = 48.0
+    private static let maxPageDimension: CGFloat = 14_400.0
 
-    /// Renders all provided strokes onto a single vector PDF page tightly framing the drawn content
+    private static let fileNameDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        return formatter
+    }()
+
+    private static func isValidBounds(_ rect: CGRect) -> Bool {
+        !rect.isNull
+            && !rect.isEmpty
+            && !rect.isInfinite
+            && rect.origin.x.isFinite
+            && rect.origin.y.isFinite
+            && rect.width.isFinite
+            && rect.height.isFinite
+    }
+
+    /// Renders all provided fills and strokes onto a single vector PDF page tightly framing the drawn content
     /// (with `pagePadding` margin) and filled with the chosen board backdrop (`whiteboard` or `blackboard`).
-    static func exportPDFData(strokes: [CommittedStroke], boardMode: BoardMode) -> Data? {
-        guard !strokes.isEmpty else { return nil }
+    static func exportPDFData(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill] = [],
+        boardMode: BoardMode
+    ) -> Data? {
+        let nonEmptyStrokes = strokes.filter { !$0.points.isEmpty && isValidBounds($0.boundingBox) }
+        let nonEmptyFills = fills.filter {
+            $0.contours.contains(where: { $0.count >= 3 }) && isValidBounds($0.boundingBox)
+        }
+        guard !nonEmptyStrokes.isEmpty || !nonEmptyFills.isEmpty else { return nil }
 
         var unionBounds = CGRect.null
-        for stroke in strokes {
-            unionBounds = unionBounds.union(stroke.boundingBox)
+        for fill in nonEmptyFills {
+            unionBounds = unionBounds.isNull ? fill.boundingBox : unionBounds.union(fill.boundingBox)
         }
-        guard !unionBounds.isNull, !unionBounds.isEmpty else { return nil }
+        for stroke in nonEmptyStrokes {
+            unionBounds = unionBounds.isNull ? stroke.boundingBox : unionBounds.union(stroke.boundingBox)
+        }
+        guard isValidBounds(unionBounds) else { return nil }
 
         let paddedBounds = unionBounds.insetBy(dx: -pagePadding, dy: -pagePadding)
+        guard paddedBounds.width.isFinite, paddedBounds.height.isFinite else { return nil }
+
+        let rawWidth = max(320, ceil(paddedBounds.width))
+        let rawHeight = max(240, ceil(paddedBounds.height))
+        let fitScale = min(1.0, min(maxPageDimension / rawWidth, maxPageDimension / rawHeight))
         var mediaBox = CGRect(
             x: 0,
             y: 0,
-            width: max(320, ceil(paddedBounds.width)),
-            height: max(240, ceil(paddedBounds.height))
+            width: max(1, min(maxPageDimension, ceil(rawWidth * fitScale))),
+            height: max(1, min(maxPageDimension, ceil(rawHeight * fitScale)))
         )
 
         let pdfData = NSMutableData()
         guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
               let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            DiagnosticLogger.shared.log("export", "pdfContextCreateFailed", details: "size=\(Int(mediaBox.width))x\(Int(mediaBox.height))")
             return nil
         }
 
@@ -298,17 +486,42 @@ enum WhiteboardPDFExporter {
         ctx.setFillColor(backdropColor)
         ctx.fill(mediaBox)
 
-        // Translate world-space stroke coordinates into PDF page coordinates
+        ctx.saveGState()
+        if fitScale < 1.0 {
+            ctx.scaleBy(x: fitScale, y: fitScale)
+        }
+
+        // Translate world-space coordinates into PDF page coordinates
+        let unscaledPageWidth = mediaBox.width / fitScale
+        let unscaledPageHeight = mediaBox.height / fitScale
         let offset = CGPoint(
-            x: paddedBounds.minX - (mediaBox.width - paddedBounds.width) * 0.5,
-            y: paddedBounds.minY - (mediaBox.height - paddedBounds.height) * 0.5
+            x: paddedBounds.minX - (unscaledPageWidth - paddedBounds.width) * 0.5,
+            y: paddedBounds.minY - (unscaledPageHeight - paddedBounds.height) * 0.5
         )
+
+        let resolvedPalette = BoardPaletteColor.defaultPalette(for: boardMode)
+
+        // Render flood fills behind strokes using even-odd fill rule
+        for fill in nonEmptyFills {
+            let baseColor: CGColor
+            if fill.presetIndex >= 0,
+               BoardPaletteColor.matchesDefaultPreset(fill.color, at: fill.presetIndex),
+               resolvedPalette.indices.contains(fill.presetIndex) {
+                baseColor = resolvedPalette[fill.presetIndex].cgColor
+            } else {
+                baseColor = fill.color
+            }
+            let alpha = fill.opacity.isFinite ? CGFloat(min(max(fill.opacity, 0), 1)) : 0.85
+            let path = CommittedFill.makeCGPath(from: fill.contours, offset: offset)
+            ctx.addPath(path)
+            ctx.setFillColor(baseColor.copy(alpha: alpha) ?? baseColor)
+            ctx.fillPath(using: .evenOdd)
+        }
 
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
-        let resolvedPalette = BoardPaletteColor.defaultPalette(for: boardMode)
-        for stroke in strokes {
+        for stroke in nonEmptyStrokes {
             let strokeColor: CGColor
             if stroke.presetIndex >= 0,
                BoardPaletteColor.matchesDefaultPreset(stroke.color, at: stroke.presetIndex),
@@ -341,12 +554,13 @@ enum WhiteboardPDFExporter {
 
                 // Bright hot core
                 ctx.addPath(path)
-                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.92))
+                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.92))
                 ctx.setLineWidth(max(1.8, stroke.lineWidth * 0.40))
                 ctx.strokePath()
             }
         }
 
+        ctx.restoreGState()
         ctx.endPDFPage()
         ctx.closePDF()
 
@@ -354,16 +568,20 @@ enum WhiteboardPDFExporter {
     }
 
     static func defaultFileName(date: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        return "ScreenScribble-Whiteboard-\(formatter.string(from: date)).pdf"
+        "ScreenScribble-Whiteboard-\(fileNameDateFormatter.string(from: date)).pdf"
     }
 
     /// Presents a native macOS Save Panel to write the whiteboard strokes as a vector PDF.
     /// Returns `true` if the user saved the file, `false` if cancelled or failed.
     @discardableResult
-    static func presentSavePanel(strokes: [CommittedStroke], boardMode: BoardMode) -> Bool {
-        guard let data = exportPDFData(strokes: strokes, boardMode: boardMode) else {
+    static func presentSavePanel(
+        strokes: [CommittedStroke],
+        fills: [CommittedFill] = [],
+        boardMode: BoardMode
+    ) -> Bool {
+        let hasValidStroke = strokes.contains(where: { !$0.points.isEmpty && isValidBounds($0.boundingBox) })
+        let hasValidFill = fills.contains(where: { $0.contours.contains(where: { $0.count >= 3 }) && isValidBounds($0.boundingBox) })
+        guard hasValidStroke || hasValidFill else {
             return false
         }
 
@@ -371,6 +589,7 @@ enum WhiteboardPDFExporter {
         panel.title = "Save Whiteboard as PDF"
         panel.prompt = "Save PDF"
         panel.allowedContentTypes = [.pdf]
+        panel.allowsOtherFileTypes = false
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = defaultFileName()
 
@@ -386,7 +605,14 @@ enum WhiteboardPDFExporter {
             }
         }
 
-        guard panel.runModal() == .OK, let url = panel.url else {
+        guard panel.runModal() == .OK, var url = panel.url else {
+            return false
+        }
+        if url.pathExtension.lowercased() != "pdf" {
+            url.appendPathExtension("pdf")
+        }
+
+        guard let data = exportPDFData(strokes: strokes, fills: fills, boardMode: boardMode) else {
             return false
         }
 
@@ -394,6 +620,7 @@ enum WhiteboardPDFExporter {
             try data.write(to: url, options: .atomic)
             return true
         } catch {
+            DiagnosticLogger.shared.log("export", "pdfSavePanelWriteFailed", details: error.localizedDescription)
             let alert = NSAlert(error: error)
             alert.runModal()
             return false

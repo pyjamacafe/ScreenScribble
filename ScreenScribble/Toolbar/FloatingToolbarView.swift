@@ -16,7 +16,10 @@ struct FloatingToolbarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glassNamespace
     @State private var activeDrawer: ActiveDrawer = .none
-    @State private var hoveredID: String? = nil
+
+    private var isToolbarActive: Bool {
+        state.isOverlayVisible && state.isToolbarVisible
+    }
 
     private var drawerTransition: AnyTransition {
         if reduceMotion {
@@ -60,6 +63,20 @@ struct FloatingToolbarView: View {
             proxy.size
         } action: { newSize in
             onSizeChange?(newSize)
+        }
+        .onChange(of: state.activeTool) { _, newTool in
+            switch (activeDrawer, newTool) {
+            case (.pen, .pen), (.fill, .fill), (.sharpie, .sharpie):
+                break
+            default:
+                activeDrawer = .none
+            }
+        }
+        .onChange(of: state.isToolbarVisible) { _, _ in
+            activeDrawer = .none
+        }
+        .onChange(of: state.isOverlayVisible) { _, _ in
+            activeDrawer = .none
         }
     }
 
@@ -119,12 +136,10 @@ struct FloatingToolbarView: View {
     // MARK: - Tool Buttons with Hover Highlight
 
     private func toolButton(for tool: AnnotationTool) -> some View {
-        let hoverKey = "tool-\(tool.id)"
         let isSelected = state.activeTool == tool
-        let isHovered = hoveredID == hoverKey
         let accent = toolAccent(for: tool)
 
-        return Button {
+        return ToolbarHoverButton(hoverEnabled: isToolbarActive) {
             switch tool {
             case .pen:
                 if state.activeTool == .pen {
@@ -157,7 +172,7 @@ struct FloatingToolbarView: View {
                 activeDrawer = .none
                 state.toggleFocus()
             }
-        } label: {
+        } label: { isHovered in
             ZStack(alignment: .bottomTrailing) {
                 Image(systemName: tool.symbolName)
                     .font(.system(size: 14, weight: .semibold))
@@ -187,21 +202,15 @@ struct FloatingToolbarView: View {
             }
             .contentShape(Capsule())
         }
-        .buttonStyle(ToolbarPressButtonStyle())
-        .onHover { hovering in
-            updateHover(hoverKey, isHovering: hovering)
-        }
         .help(toolHelpText(for: tool))
     }
 
     private var boardModeButton: some View {
-        let hoverKey = "tool-board"
         let isBoardActive = state.boardMode != .transparent
-        let isHovered = hoveredID == hoverKey
 
-        return Button {
+        return ToolbarHoverButton(hoverEnabled: isToolbarActive) {
             activeDrawer = (activeDrawer == .board) ? .none : .board
-        } label: {
+        } label: { isHovered in
             Image(systemName: state.boardMode.symbolName)
                 .font(.system(size: 14, weight: .semibold))
                 .frame(width: 34, height: 32)
@@ -215,10 +224,6 @@ struct FloatingToolbarView: View {
                 }
                 .contentShape(Capsule())
         }
-        .buttonStyle(ToolbarPressButtonStyle())
-        .onHover { hovering in
-            updateHover(hoverKey, isHovering: hovering)
-        }
         .help("Board Mode: \(state.boardMode.title) (\(state.shortcut(for: .toggleBoard).displayString))")
     }
 
@@ -229,8 +234,7 @@ struct FloatingToolbarView: View {
         isDisabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let isHovered = !isDisabled && hoveredID == id
-        return Button(action: action) {
+        ToolbarHoverButton(isDisabled: isDisabled, hoverEnabled: isToolbarActive, action: action) { isHovered in
             Image(systemName: symbol)
                 .font(.system(size: 13.5, weight: .semibold))
                 .frame(width: 32, height: 32)
@@ -241,11 +245,6 @@ struct FloatingToolbarView: View {
                     }
                 }
                 .contentShape(Circle())
-        }
-        .buttonStyle(ToolbarPressButtonStyle())
-        .disabled(isDisabled)
-        .onHover { hovering in
-            updateHover(id, isHovering: hovering)
         }
         .help(help)
     }
@@ -260,11 +259,9 @@ struct FloatingToolbarView: View {
 
             HStack(spacing: 4) {
                 ForEach(PenWidth.allCases) { width in
-                    let hoverKey = "pen-width-\(width.id)"
-                    let isHovered = hoveredID == hoverKey
-                    Button {
+                    ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                         state.penWidth = width
-                    } label: {
+                    } label: { isHovered in
                         Circle()
                             .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
                             .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
@@ -278,8 +275,6 @@ struct FloatingToolbarView: View {
                             }
                             .contentShape(Circle())
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(hoverKey, isHovering: $0) }
                     .help("\(width.title) Pen (\(width.displayPoints))")
                 }
             }
@@ -303,10 +298,9 @@ struct FloatingToolbarView: View {
 
             HStack(spacing: 6) {
                 // Single checkerboard opacity swatch cycling 25% -> 50% -> 75% -> 100% -> 25%
-                let opacityKey = "fill-opacity-cycle"
-                Button {
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                     state.cycleFillOpacity()
-                } label: {
+                } label: { isHovered in
                     ZStack {
                         FillCheckerboardSwatch()
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -317,41 +311,35 @@ struct FloatingToolbarView: View {
                     .overlay {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(
-                                hoveredID == opacityKey ? Color.primary.opacity(0.55) : Color.primary.opacity(0.25),
+                                isHovered ? Color.primary.opacity(0.55) : Color.primary.opacity(0.25),
                                 lineWidth: 1
                             )
                     }
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                .onHover { updateHover(opacityKey, isHovering: $0) }
                 .help("Opacity: \(Int((state.fillOpacity * 100).rounded()))% (click to cycle 25% / 50% / 75% / 100%)")
 
                 // Single icon-only cycle button for Gap Closing: Strict (0) -> Auto (2.5) -> Wide (5)
-                let gapKey = "fill-gap-cycle"
-                Button {
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                     state.cycleFillGapTolerance()
-                } label: {
+                } label: { isHovered in
                     Image(systemName: state.fillGapSymbolName)
                         .font(.system(size: 12, weight: .medium))
                         .frame(width: 26, height: 26)
                         .foregroundStyle(.primary)
                         .background(
-                            hoveredID == gapKey ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08),
+                            isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08),
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                .onHover { updateHover(gapKey, isHovering: $0) }
                 .help("Gap Closing: \(state.fillGapLabel) (click to cycle Strict / Auto / Wide)")
 
                 // Icon-only toggle between Replace (default, no blending) and Blend
-                let overlapKey = "fill-overlap-toggle"
                 let isBlend = (state.fillOverlapMode == .blend)
-                Button {
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                     state.fillOverlapMode = isBlend ? .replace : .blend
-                } label: {
+                } label: { isHovered in
                     Image(systemName: isBlend ? "square.on.square" : "square.filled.on.square")
                         .font(.system(size: 12, weight: .medium))
                         .frame(width: 26, height: 26)
@@ -359,13 +347,11 @@ struct FloatingToolbarView: View {
                         .background(
                             isBlend
                                 ? Color.accentColor
-                                : (hoveredID == overlapKey ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08)),
+                                : (isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08)),
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                .onHover { updateHover(overlapKey, isHovering: $0) }
                 .help(
                     isBlend
                         ? "Blend Mode: refilling layers colors together (click to switch to Replace)"
@@ -381,12 +367,10 @@ struct FloatingToolbarView: View {
     private var boardSquarePresetRow: some View {
         HStack(spacing: 4) {
             ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
-                let hoverKey = "board-fill-color-\(color.id.uuidString)"
-                let isHovered = hoveredID == hoverKey
                 let isSelected = (state.selectedBoardPaletteIndex == index)
-                Button {
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                     state.selectedBoardPaletteIndex = index
-                } label: {
+                } label: { isHovered in
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(color.swiftUIColor)
                         .frame(width: 20, height: 20)
@@ -400,8 +384,6 @@ struct FloatingToolbarView: View {
                         .shadow(color: .black.opacity(0.1), radius: 0.5)
                         .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
-                .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                .onHover { updateHover(hoverKey, isHovering: $0) }
                 .help(color.name)
             }
         }
@@ -411,11 +393,9 @@ struct FloatingToolbarView: View {
         HStack(spacing: 6) {
             if state.boardMode == .transparent {
                 ForEach(PenColor.allCases) { color in
-                    let hoverKey = "pen-color-\(color.id)"
-                    let isHovered = hoveredID == hoverKey
-                    Button {
+                    ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                         state.penColor = color
-                    } label: {
+                    } label: { isHovered in
                         Circle()
                             .fill(color.swiftUIColor)
                             .frame(width: 18, height: 18)
@@ -434,18 +414,14 @@ struct FloatingToolbarView: View {
                             }
                             .contentShape(Circle())
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(hoverKey, isHovering: $0) }
                     .help(color.title)
                 }
             } else {
                 ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
-                    let hoverKey = "board-pen-color-\(color.id.uuidString)"
-                    let isHovered = hoveredID == hoverKey
                     let isSelected = (state.selectedBoardPaletteIndex == index)
-                    Button {
+                    ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                         state.selectedBoardPaletteIndex = index
-                    } label: {
+                    } label: { isHovered in
                         Circle()
                             .fill(color.swiftUIColor)
                             .frame(width: 18, height: 18)
@@ -464,8 +440,6 @@ struct FloatingToolbarView: View {
                             }
                             .contentShape(Circle())
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(hoverKey, isHovering: $0) }
                     .help(color.name)
                 }
             }
@@ -479,11 +453,9 @@ struct FloatingToolbarView: View {
             } else {
                 HStack(spacing: 6) {
                     ForEach(SharpieColor.allCases) { color in
-                        let hoverKey = "sharpie-color-\(color.id)"
-                        let isHovered = hoveredID == hoverKey
-                        Button {
+                        ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                             state.sharpieColor = color
-                        } label: {
+                        } label: { isHovered in
                             Circle()
                                 .fill(color.swiftUIColor)
                                 .frame(width: 18, height: 18)
@@ -502,8 +474,6 @@ struct FloatingToolbarView: View {
                                 }
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                        .onHover { updateHover(hoverKey, isHovering: $0) }
                         .help(color.title)
                     }
                 }
@@ -511,11 +481,9 @@ struct FloatingToolbarView: View {
 
             Divider().frame(height: 18)
 
-            let modeKey = "sharpie-persist-toggle"
-            let isModeHovered = hoveredID == modeKey
-            Button {
+            ToolbarHoverButton(hoverEnabled: isToolbarActive) {
                 state.sharpiePersistent.toggle()
-            } label: {
+            } label: { isModeHovered in
                 HStack(spacing: 5) {
                     Image(systemName: state.sharpiePersistent ? "pin.fill" : "timer")
                         .font(.system(size: 11, weight: .semibold))
@@ -533,8 +501,6 @@ struct FloatingToolbarView: View {
                 }
                 .contentShape(Capsule())
             }
-            .buttonStyle(ToolbarPressButtonStyle())
-            .onHover { updateHover(modeKey, isHovering: $0) }
             .help(state.sharpiePersistent ? "Sharpie stays until erased or cleared (click to switch to Auto-Fade)" : "Sharpie fades automatically (click to switch to Persistent)")
         }
         .padding(.horizontal, 12)
@@ -545,12 +511,10 @@ struct FloatingToolbarView: View {
     private var boardOptionsDrawer: some View {
         HStack(spacing: 6) {
             ForEach(BoardMode.allCases) { mode in
-                let hoverKey = "board-\(mode.id)"
-                let isHovered = hoveredID == hoverKey
-                Button {
+                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
                     state.setBoardMode(mode)
                     activeDrawer = .none
-                } label: {
+                } label: { isHovered in
                     HStack(spacing: 5) {
                         Image(systemName: mode.symbolName)
                             .font(.system(size: 12, weight: .semibold))
@@ -568,19 +532,15 @@ struct FloatingToolbarView: View {
                     }
                     .contentShape(Capsule())
                 }
-                .buttonStyle(ToolbarPressButtonStyle())
-                .onHover { updateHover(hoverKey, isHovering: $0) }
             }
 
             Divider().frame(height: 18)
 
             HStack(spacing: 4) {
                 ForEach(BoardPattern.allCases) { pattern in
-                    let patKey = "board-pattern-\(pattern.id)"
-                    let isPatHovered = hoveredID == patKey
-                    Button {
+                    ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                         state.boardPattern = pattern
-                    } label: {
+                    } label: { isPatHovered in
                         Image(systemName: pattern.symbolName)
                             .font(.system(size: 11.5, weight: .semibold))
                             .frame(width: 24, height: 24)
@@ -593,8 +553,6 @@ struct FloatingToolbarView: View {
                             }
                             .contentShape(Circle())
                     }
-                    .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                    .onHover { updateHover(patKey, isHovering: $0) }
                     .help("Background: \(pattern.title)")
                 }
             }
@@ -602,10 +560,9 @@ struct FloatingToolbarView: View {
             if state.boardMode != .transparent {
                 Divider().frame(height: 18)
 
-                let captureKey = "board-capture-scene"
-                Button {
+                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
                     state.captureBoardScene()
-                } label: {
+                } label: { isHovered in
                     HStack(spacing: 4) {
                         Image(systemName: "bookmark.fill")
                             .font(.system(size: 11, weight: .semibold))
@@ -615,58 +572,57 @@ struct FloatingToolbarView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background {
-                        if hoveredID == captureKey {
+                        if isHovered {
                             Capsule().fill(Color.primary.opacity(0.12))
                         }
                     }
                     .contentShape(Capsule())
                 }
-                .buttonStyle(ToolbarPressButtonStyle())
-                .onHover { updateHover(captureKey, isHovering: $0) }
                 .help("Capture Scene (\(state.shortcut(for: .captureScene).displayString))")
 
                 if !state.boardScenes.isEmpty {
-                    HStack(spacing: 3) {
-                        ForEach(Array(state.boardScenes.enumerated()), id: \.element.id) { index, scene in
-                            let sceneKey = "board-scene-\(scene.id.uuidString)"
-                            Button {
-                                state.navigateToBoardScene(id: scene.id)
-                            } label: {
-                                Text("S\(index + 1)")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                    .monospacedDigit()
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
-                                    .background {
-                                        Capsule().fill(
-                                            hoveredID == sceneKey
-                                                ? Color.accentColor.opacity(0.28)
-                                                : Color.primary.opacity(0.10)
-                                        )
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 3) {
+                            ForEach(Array(state.boardScenes.enumerated()), id: \.element.id) { index, scene in
+                                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                                    state.navigateToBoardScene(id: scene.id)
+                                } label: { isHovered in
+                                    Text("S\(index + 1)")
+                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                        .monospacedDigit()
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background {
+                                            Capsule().fill(
+                                                isHovered
+                                                    ? Color.accentColor.opacity(0.28)
+                                                    : Color.primary.opacity(0.10)
+                                            )
+                                        }
+                                        .contentShape(Capsule())
+                                }
+                                .help("Jump to \(scene.name) (right-click to delete)")
+                                .contextMenu {
+                                    Button("Delete \(scene.name)", role: .destructive) {
+                                        state.deleteBoardScene(id: scene.id)
                                     }
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(ToolbarPressButtonStyle(pressedScale: 0.94))
-                            .onHover { updateHover(sceneKey, isHovering: $0) }
-                            .help("Jump to \(scene.name) (right-click to delete)")
-                            .contextMenu {
-                                Button("Delete \(scene.name)", role: .destructive) {
-                                    state.deleteBoardScene(id: scene.id)
                                 }
                             }
                         }
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 260)
                 }
             }
 
             if state.hasBoardStrokes {
                 Divider().frame(height: 18)
 
-                let saveKey = "board-save-wb"
-                Button {
+                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
                     activeDrawer = .none
                     state.saveWhiteboardAsPDF()
-                } label: {
+                } label: { isHovered in
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.arrow.down")
                             .font(.system(size: 11, weight: .semibold))
@@ -676,32 +632,27 @@ struct FloatingToolbarView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background {
-                        if hoveredID == saveKey {
+                        if isHovered {
                             Capsule().fill(Color.primary.opacity(0.12))
                         }
                     }
                     .contentShape(Capsule())
                 }
-                .buttonStyle(ToolbarPressButtonStyle())
-                .onHover { updateHover(saveKey, isHovering: $0) }
                 .help("Save Whiteboard (.wb)…")
 
-                let clearKey = "board-clear"
-                Button {
+                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
                     state.clearWhiteboard()
-                } label: {
+                } label: { isHovered in
                     Image(systemName: "trash")
                         .font(.system(size: 12, weight: .semibold))
                         .frame(width: 26, height: 24)
                         .background {
-                            if hoveredID == clearKey {
+                            if isHovered {
                                 Circle().fill(Color.primary.opacity(0.12))
                             }
                         }
                         .contentShape(Circle())
                 }
-                .buttonStyle(ToolbarPressButtonStyle())
-                .onHover { updateHover(clearKey, isHovering: $0) }
                 .help("Clear Whiteboard")
             }
         }
@@ -711,14 +662,6 @@ struct FloatingToolbarView: View {
     }
 
     // MARK: - Helpers
-
-    private func updateHover(_ id: String, isHovering: Bool) {
-        if isHovering {
-            hoveredID = id
-        } else if hoveredID == id {
-            hoveredID = nil
-        }
-    }
 
     private func toolAccent(for tool: AnnotationTool) -> Color {
         switch tool {
@@ -746,6 +689,41 @@ struct FloatingToolbarView: View {
             return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
         case .focus:
             return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
+        }
+    }
+}
+
+/// Isolates per-button hover state so hovering a single toolbar button does not re-evaluate `FloatingToolbarView.body`.
+private struct ToolbarHoverButton<Label: View>: View {
+    var pressedScale: CGFloat = 0.96
+    var isDisabled: Bool = false
+    var hoverEnabled: Bool = true
+    var action: () -> Void
+    @ViewBuilder var label: (_ isHovered: Bool) -> Label
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            label(!isDisabled && isHovered)
+        }
+        .buttonStyle(ToolbarPressButtonStyle(pressedScale: pressedScale))
+        .disabled(isDisabled)
+        .onHover { hovering in
+            guard hoverEnabled, !isDisabled else {
+                if isHovered { isHovered = false }
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isDisabled) { _, disabled in
+            if disabled && isHovered { isHovered = false }
+        }
+        .onChange(of: hoverEnabled) { _, enabled in
+            if !enabled && isHovered { isHovered = false }
+        }
+        .onDisappear {
+            isHovered = false
         }
     }
 }

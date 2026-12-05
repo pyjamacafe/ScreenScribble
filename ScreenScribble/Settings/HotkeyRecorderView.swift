@@ -2,15 +2,145 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
+/// Coordinates a single active local keyDown capture monitor across all shortcut and ignored-keystroke
+/// recorders so concurrent monitors can never stack, Carbon global hotkeys are suspended while recording,
+/// `Esc` / window resign-key / app deactivation cancel cleanly, and deallocation never leaks a monitor.
+@MainActor
+final class HotkeyCaptureSession {
+    static let shared = HotkeyCaptureSession()
+
+    private var activeToken: UUID?
+    private var keyDownMonitor: Any?
+    private var resignKeyObserver: NSObjectProtocol?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var onCancelActive: (@MainActor () -> Void)?
+    private var onSuspendHotkeys: ((Bool) -> Void)?
+    private var didSuspendHotkeys: Bool = false
+
+    isolated deinit {
+        tearDownMonitorAndObservers()
+        resumeHotkeysIfNeeded()
+        activeToken = nil
+        onCancelActive = nil
+    }
+
+    /// Starts capturing local `.keyDown` events, cancelling any previously active recorder first.
+    /// Return `true` from `onKeyDown` when capture is complete (accepted), or `false` to keep listening.
+    /// Pressing `Escape` cancels the active capture automatically.
+    @discardableResult
+    func begin(
+        onSuspendGlobalHotkeys: ((Bool) -> Void)? = nil,
+        onKeyDown: @escaping @MainActor (NSEvent) -> Bool,
+        onCancel: @escaping @MainActor () -> Void
+    ) -> UUID {
+        cancelActive()
+
+        let token = UUID()
+        activeToken = token
+        onCancelActive = onCancel
+        onSuspendHotkeys = onSuspendGlobalHotkeys
+
+        if let onSuspendGlobalHotkeys {
+            didSuspendHotkeys = true
+            onSuspendGlobalHotkeys(true)
+        }
+
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.activeToken == token else { return event }
+            if event.keyCode == UInt16(kVK_Escape) {
+                self.cancel(token: token)
+                return nil
+            }
+            if onKeyDown(event) {
+                self.finish(token: token)
+            }
+            return nil
+        }
+
+        let nc = NotificationCenter.default
+        let targetWindow = NSApplication.shared.keyWindow
+        resignKeyObserver = nc.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: targetWindow,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cancel(token: token)
+            }
+        }
+        resignActiveObserver = nc.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cancel(token: token)
+            }
+        }
+
+        return token
+    }
+
+    func cancel(token: UUID) {
+        guard activeToken == token else { return }
+        cancelActive()
+    }
+
+    func cancelActive() {
+        let cancelHandler = onCancelActive
+        activeToken = nil
+        onCancelActive = nil
+        tearDownMonitorAndObservers()
+        resumeHotkeysIfNeeded()
+        cancelHandler?()
+    }
+
+    private func finish(token: UUID) {
+        guard activeToken == token else { return }
+        activeToken = nil
+        onCancelActive = nil
+        tearDownMonitorAndObservers()
+        resumeHotkeysIfNeeded()
+    }
+
+    private func tearDownMonitorAndObservers() {
+        if let monitor = keyDownMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyDownMonitor = nil
+        }
+        let nc = NotificationCenter.default
+        if let resignKeyObserver {
+            nc.removeObserver(resignKeyObserver)
+            self.resignKeyObserver = nil
+        }
+        if let resignActiveObserver {
+            nc.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
+    }
+
+    private func resumeHotkeysIfNeeded() {
+        guard didSuspendHotkeys else {
+            onSuspendHotkeys = nil
+            return
+        }
+        let callback = onSuspendHotkeys
+        didSuspendHotkeys = false
+        onSuspendHotkeys = nil
+        callback?(false)
+    }
+}
+
 /// Lightweight native shortcut capture pill supporting both modifier combos (e.g. ⌘⇧A, ⌘,)
 /// and single-key canvas shortcuts (e.g. P, S, E, F, W, T, C, Tab, ⌫).
 struct HotkeyRecorderView: View {
     @Binding var shortcut: KeyShortcut
     var defaultShortcut: KeyShortcut = .defaultToggle
     var requiresModifier: Bool = true
+    var onSuspendGlobalHotkeys: ((Bool) -> Void)? = nil
 
     @State private var isRecording: Bool = false
-    @State private var monitor: Any?
+    @State private var captureToken: UUID?
 
     var body: some View {
         HStack(spacing: 6) {
@@ -53,30 +183,32 @@ struct HotkeyRecorderView: View {
     }
 
     private func startRecording() {
-        stopRecording()
         isRecording = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == UInt16(kVK_Escape) {
-                stopRecording()
-                return nil
-            }
+        captureToken = HotkeyCaptureSession.shared.begin(
+            onSuspendGlobalHotkeys: onSuspendGlobalHotkeys,
+            onKeyDown: { event in
+                let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                let carbonMods = KeyShortcut.carbonModifiers(from: flags)
+                if requiresModifier && carbonMods == 0 {
+                    return false
+                }
 
-            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            let carbonMods = KeyShortcut.carbonModifiers(from: flags)
-            if requiresModifier && carbonMods == 0 {
-                return nil
+                shortcut = KeyShortcut(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
+                captureToken = nil
+                isRecording = false
+                return true
+            },
+            onCancel: {
+                captureToken = nil
+                isRecording = false
             }
-
-            shortcut = KeyShortcut(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
-            stopRecording()
-            return nil
-        }
+        )
     }
 
     private func stopRecording() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
+        if let token = captureToken {
+            captureToken = nil
+            HotkeyCaptureSession.shared.cancel(token: token)
         }
         isRecording = false
     }

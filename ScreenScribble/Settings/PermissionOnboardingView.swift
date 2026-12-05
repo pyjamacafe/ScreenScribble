@@ -82,6 +82,7 @@ struct PermissionOnboardingView: View {
 
                 Button("Restart App") {
                     state.hasCompletedOnboarding = true
+                    state.flushPendingPersistence()
                     AppRelauncher.relaunch()
                 }
                 .buttonStyle(.bordered)
@@ -148,7 +149,7 @@ struct PermissionOnboardingView: View {
 
 /// Manages presenting the one-time first-install permissions window cleanly for an LSUIElement menu bar app.
 @MainActor
-final class PermissionOnboardingWindowController {
+final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
     func present(state: SessionState, keystrokeMonitor: KeystrokeMonitor) {
@@ -172,6 +173,7 @@ final class PermissionOnboardingWindowController {
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
+        win.delegate = self
         win.center()
         win.level = .floating
         self.window = win
@@ -181,7 +183,14 @@ final class PermissionOnboardingWindowController {
     }
 
     func close() {
-        window?.close()
+        let current = window
         window = nil
+        current?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === window {
+            window = nil
+        }
     }
 }

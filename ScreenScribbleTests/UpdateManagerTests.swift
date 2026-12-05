@@ -97,4 +97,24 @@ final class UpdateManagerTests: XCTestCase {
         let cmd = KeystrokeMonitor.tccResetTerminalCommand(bundleID: "com.screenscribble.app")
         XCTAssertEqual(cmd, "tccutil reset Accessibility com.screenscribble.app")
     }
+
+    func testSemanticVersionBuildMetadataAndStrictChecksumParser() {
+        XCTAssertEqual(SemanticVersion("1.2.3+build.45"), SemanticVersion("1.2.3"))
+        XCTAssertNil(SemanticVersion("1.abc.3"))
+        XCTAssertNil(SemanticVersion("1..3"))
+        XCTAssertNil(SemanticVersion("1.-2.3"))
+        XCTAssertLessThan(SemanticVersion("1.0.0-alpha.1")!, SemanticVersion("1.0.0-alpha.beta")!)
+        XCTAssertLessThan(SemanticVersion("1.0.0-alpha.2")!, SemanticVersion("1.0.0-alpha.10")!)
+
+        let upperDigest = "E4156D12AB978CCFE89EF2A16CCFE814FA3E9D85DD8D21BBE051613C691D8535"
+        let crlfSample = "\(upperDigest) *./ScreenScribble-v1.2.0-macos27-arm64.zip\r\n"
+        XCTAssertEqual(
+            ChecksumParser.expectedSHA256(for: "ScreenScribble-v1.2.0-macos27-arm64.zip", in: crlfSample),
+            upperDigest.lowercased()
+        )
+        let doubleStar = "\(upperDigest) **ScreenScribble-v1.2.0-macos27-arm64.zip\n"
+        XCTAssertNil(ChecksumParser.expectedSHA256(for: "ScreenScribble-v1.2.0-macos27-arm64.zip", in: doubleStar))
+        let nonHex = String(repeating: "z", count: 64) + "  ScreenScribble-v1.2.0-macos27-arm64.zip\n"
+        XCTAssertNil(ChecksumParser.expectedSHA256(for: "ScreenScribble-v1.2.0-macos27-arm64.zip", in: nonHex))
+    }
 }

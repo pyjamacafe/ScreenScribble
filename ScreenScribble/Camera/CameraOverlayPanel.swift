@@ -24,10 +24,23 @@ final class CameraOverlayPanel: NSPanel {
     private(set) var tuckedEdge: CameraTuckEdge? = nil
     var isTucked: Bool { tuckedEdge != nil }
 
+    private struct ShadowSilhouetteSignature: Equatable {
+        let width: Int
+        let height: Int
+        let shape: CameraShape
+        let edgeStyle: CameraEdgeStyle
+        let cornerRadiusX10: Int
+        let isTucked: Bool
+        let hasShadow: Bool
+    }
+
     private var isCurrentlyHovered = false
     private var lastHoverBehavior: CameraHoverBehavior = .fade
     private var lastHoverOpacity: Double = 0.18
     private var lastOptionHeld = false
+    private var lastShadowSignature: ShadowSilhouetteSignature?
+
+    var isDragging: Bool { overlayContentView.isDragging }
 
     init(cameraID: String, cameraName: String, session: AVCaptureSession, profile: CameraDeviceProfile) {
         self.cameraID = cameraID
@@ -60,6 +73,7 @@ final class CameraOverlayPanel: NSPanel {
 
         overlayContentView.autoresizingMask = [.width, .height]
         contentView = overlayContentView
+        lastShadowSignature = currentShadowSignature()
     }
 
     override var canBecomeKey: Bool { false }
@@ -105,16 +119,23 @@ final class CameraOverlayPanel: NSPanel {
 
     func tuck(to edge: CameraTuckEdge, in visibleFrame: NSRect, animated: Bool) {
         tuckedEdge = edge
-        ignoresMouseEvents = false
-        alphaValue = 1.0
+        if ignoresMouseEvents {
+            ignoresMouseEvents = false
+        }
+        if alphaValue != 1.0 {
+            alphaValue = 1.0
+        }
         isCurrentlyHovered = false
-        hasShadow = false
+        if hasShadow {
+            hasShadow = false
+        }
         level = CanvasPanel.floatingOverlayLevel
         overlayContentView.setHoverBlurVisible(false, animated: false)
         overlayContentView.setTuckedEdge(edge, animated: animated)
 
         let target = edge.tuckedFrame(for: frame.size, currentY: frame.origin.y, in: visibleFrame)
         updateFrame(target, animated: animated)
+        invalidateShadowIfNeeded()
         orderFrontRegardless()
         onTuckStateChanged?(edge)
     }
@@ -123,7 +144,10 @@ final class CameraOverlayPanel: NSPanel {
         guard let edge = tuckedEdge else { return }
         tuckedEdge = nil
         overlayContentView.setTuckedEdge(nil, animated: animated)
-        hasShadow = overlayContentView.wantsWindowShadow
+        let wantsShadow = overlayContentView.wantsWindowShadow
+        if hasShadow != wantsShadow {
+            hasShadow = wantsShadow
+        }
 
         let screenFrame = visibleFrame
             ?? screen?.visibleFrame
@@ -134,6 +158,7 @@ final class CameraOverlayPanel: NSPanel {
             updateFrame(target, animated: animated)
             onPositionCommitted?(target.origin, nil)
         }
+        invalidateShadowIfNeeded()
         onTuckStateChanged?(nil)
     }
 
@@ -141,16 +166,40 @@ final class CameraOverlayPanel: NSPanel {
         guard tuckedEdge != nil else { return }
         tuckedEdge = nil
         overlayContentView.setTuckedEdge(nil, animated: false)
-        hasShadow = overlayContentView.wantsWindowShadow
+        let wantsShadow = overlayContentView.wantsWindowShadow
+        if hasShadow != wantsShadow {
+            hasShadow = wantsShadow
+        }
+        invalidateShadowIfNeeded()
     }
 
     func apply(profile: CameraDeviceProfile, animated: Bool = false) {
-        let wantsShadow = (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
+        let wantsShadow = !isTucked && (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
         if hasShadow != wantsShadow {
             hasShadow = wantsShadow
         }
         overlayContentView.apply(profile: profile)
-        if wantsShadow {
+        invalidateShadowIfNeeded()
+    }
+
+    private func currentShadowSignature() -> ShadowSilhouetteSignature {
+        let profile = overlayContentView.currentProfile
+        return ShadowSilhouetteSignature(
+            width: Int(frame.size.width.rounded()),
+            height: Int(frame.size.height.rounded()),
+            shape: profile.shape,
+            edgeStyle: profile.edgeStyle,
+            cornerRadiusX10: Int((profile.cornerRadius * 10).rounded()),
+            isTucked: isTucked,
+            hasShadow: hasShadow
+        )
+    }
+
+    private func invalidateShadowIfNeeded() {
+        let signature = currentShadowSignature()
+        guard signature != lastShadowSignature else { return }
+        lastShadowSignature = signature
+        if hasShadow {
             invalidateShadow()
         }
     }
@@ -169,17 +218,23 @@ final class CameraOverlayPanel: NSPanel {
 
     func updateFrame(_ targetFrame: NSRect, animated: Bool) {
         guard frame != targetFrame else { return }
+        let sizeChanged = frame.size != targetFrame.size
         if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
+            NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.20
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 self.animator().setFrame(targetFrame, display: true)
-            }
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, sizeChanged else { return }
+                    self.invalidateShadowIfNeeded()
+                }
+            })
         } else {
             setFrame(targetFrame, display: true)
-        }
-        if hasShadow {
-            invalidateShadow()
+            if sizeChanged {
+                invalidateShadowIfNeeded()
+            }
         }
     }
 
@@ -189,9 +244,14 @@ final class CameraOverlayPanel: NSPanel {
         hoverOpacity: Double,
         optionKeyHeld: Bool
     ) {
-        if isTucked {
-            ignoresMouseEvents = false
-            alphaValue = 1.0
+        if isTucked || isDragging {
+            isCurrentlyHovered = false
+            if ignoresMouseEvents {
+                ignoresMouseEvents = false
+            }
+            if alphaValue != 1.0 {
+                alphaValue = 1.0
+            }
             overlayContentView.setHoverBlurVisible(false, animated: false)
             return
         }
@@ -229,8 +289,13 @@ final class CameraOverlayPanel: NSPanel {
     func resetHoverState(optionKeyHeld: Bool = false) {
         isCurrentlyHovered = false
         lastOptionHeld = optionKeyHeld
-        ignoresMouseEvents = isTucked ? false : !optionKeyHeld
-        alphaValue = 1.0
+        let shouldIgnoreMouse = (isTucked || isDragging) ? false : !optionKeyHeld
+        if ignoresMouseEvents != shouldIgnoreMouse {
+            ignoresMouseEvents = shouldIgnoreMouse
+        }
+        if alphaValue != 1.0 {
+            alphaValue = 1.0
+        }
         overlayContentView.setHoverBlurVisible(false, animated: false)
     }
 }
@@ -253,22 +318,45 @@ enum CameraContextMenuAction: Sendable {
 // MARK: - GPU-Composited Camera Overlay Content View
 
 final class CameraOverlayContentView: NSView {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let ciContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false
+    ])
+
+    private struct MaskSignature: Equatable {
+        let width: Int
+        let height: Int
+        let scaleX100: Int
+        let shape: CameraShape
+        let edgeStyle: CameraEdgeStyle
+        let backgroundMode: CameraBackgroundMode
+        let cornerRadiusX10: Int
+        let featherX1000: Int
+        let borderWidthX10: Int
+    }
 
     private let cameraName: String
     private var session: AVCaptureSession
     private var profile: CameraDeviceProfile
+
+    var currentProfile: CameraDeviceProfile { profile }
 
     // Primary sharp video host (hosts both live preview layer and optional segmented output layer)
     private let sharpVideoHostView: NSView
     private let sharpPreviewLayer: AVCaptureVideoPreviewLayer
     private let segmentedLayer = CALayer()
 
+    // Reused mask layers to avoid allocating new CALayers on every rebuild
+    private let hoverMaskLayer = CAShapeLayer()
+    private let sharpMaskLayer = CAShapeLayer()
+    private let featheredMaskLayer = CALayer()
+
     // Optional crisp border overlay (Clean style)
     private let borderLayer = CAShapeLayer()
 
     // Hover blur overlay (for Fade & Blur cursor hover behavior)
     private let hoverBlurView: NSVisualEffectView
+    private var wantsHoverBlur = false
 
     // PiP-style edge tuck handle (shown when tucked to the left or right screen edge)
     private let tuckHandleView: NSVisualEffectView
@@ -281,8 +369,10 @@ final class CameraOverlayContentView: NSView {
     private var dragStartedWhileTucked: Bool = false
     private var activeLatchedPosition: CameraSmartPosition? = nil
 
+    var isDragging: Bool { dragStartMouseScreen != nil }
+
     // Cached mask signature to avoid redundant CGImage regeneration
-    private var lastMaskSignature: String = ""
+    private var lastMaskSignature: MaskSignature?
 
     var wantsWindowShadow: Bool {
         profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout
@@ -320,7 +410,7 @@ final class CameraOverlayContentView: NSView {
         self.tuckHandleView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
         self.tuckHandleView.material = .hudWindow
         self.tuckHandleView.blendingMode = .behindWindow
-        self.tuckHandleView.state = .active
+        self.tuckHandleView.state = .inactive
         self.tuckHandleView.wantsLayer = true
         self.tuckHandleView.layer?.cornerRadius = 11
         self.tuckHandleView.layer?.borderWidth = 1.0
@@ -362,6 +452,11 @@ final class CameraOverlayContentView: NSView {
         layoutTuckHandle()
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layoutLayersAndMasks(forceMaskUpdate: false)
+    }
+
     func setTuckedEdge(_ edge: CameraTuckEdge?, animated: Bool) {
         tuckedEdge = edge
         let isTucked = (edge != nil)
@@ -370,6 +465,7 @@ final class CameraOverlayContentView: NSView {
             let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
             tuckChevronView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Show Camera")?
                 .withSymbolConfiguration(config)
+            tuckHandleView.state = .active
             tuckHandleView.isHidden = false
             layoutTuckHandle()
         }
@@ -388,12 +484,16 @@ final class CameraOverlayContentView: NSView {
                 Task { @MainActor in
                     guard let self, self.tuckedEdge == nil else { return }
                     self.tuckHandleView.isHidden = true
+                    self.tuckHandleView.state = .inactive
                 }
             })
         } else {
             sharpVideoHostView.alphaValue = targetVideoAlpha
             tuckHandleView.alphaValue = targetHandleAlpha
             tuckHandleView.isHidden = !isTucked
+            if !isTucked {
+                tuckHandleView.state = .inactive
+            }
         }
     }
 
@@ -415,7 +515,7 @@ final class CameraOverlayContentView: NSView {
         if self.profile.backgroundMode == .off {
             segmentedLayer.contents = nil
         }
-        layoutLayersAndMasks(forceMaskUpdate: true)
+        layoutLayersAndMasks(forceMaskUpdate: false)
     }
 
     func updateSession(_ newSession: AVCaptureSession) {
@@ -442,6 +542,13 @@ final class CameraOverlayContentView: NSView {
     }
 
     func setHoverBlurVisible(_ visible: Bool, animated: Bool) {
+        let targetAlpha: CGFloat = visible ? 0.72 : 0.0
+        if visible == wantsHoverBlur
+            && hoverBlurView.isHidden == !visible
+            && (animated || abs(hoverBlurView.alphaValue - targetAlpha) < 0.001) {
+            return
+        }
+        wantsHoverBlur = visible
         if visible {
             hoverBlurView.state = .active
             hoverBlurView.isHidden = false
@@ -449,16 +556,16 @@ final class CameraOverlayContentView: NSView {
         if animated {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.16
-                self.hoverBlurView.animator().alphaValue = visible ? 0.72 : 0.0
+                self.hoverBlurView.animator().alphaValue = targetAlpha
             }, completionHandler: { [weak self] in
-                Task { @MainActor in
-                    guard let self, !visible else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, !self.wantsHoverBlur else { return }
                     self.hoverBlurView.isHidden = true
                     self.hoverBlurView.state = .inactive
                 }
             })
         } else {
-            hoverBlurView.alphaValue = visible ? 0.72 : 0.0
+            hoverBlurView.alphaValue = targetAlpha
             hoverBlurView.isHidden = !visible
             hoverBlurView.state = visible ? .active : .inactive
         }
@@ -479,8 +586,13 @@ final class CameraOverlayContentView: NSView {
         sharpVideoHostView.frame = bounds
         hoverBlurView.frame = bounds
 
-        sharpPreviewLayer.frame = sharpVideoHostView.bounds
-        segmentedLayer.frame = sharpVideoHostView.bounds
+        // Set bounds + position (never `frame`) so non-identity zoom/mirror transforms are preserved.
+        let hostBounds = sharpVideoHostView.bounds
+        let hostCenter = CGPoint(x: hostBounds.midX, y: hostBounds.midY)
+        sharpPreviewLayer.bounds = hostBounds
+        sharpPreviewLayer.position = hostCenter
+        segmentedLayer.bounds = hostBounds
+        segmentedLayer.position = hostCenter
 
         // Apply horizontal mirroring and digital zoom via GPU layer transform.
         let z = CGFloat(profile.zoom)
@@ -498,7 +610,17 @@ final class CameraOverlayContentView: NSView {
         sharpPreviewLayer.isHidden = usesSegmentation
         segmentedLayer.isHidden = !usesSegmentation
 
-        let maskSignature = "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale))_\(profile.shape.rawValue)_\(profile.edgeStyle.rawValue)_\(profile.backgroundMode.rawValue)_\(Int(profile.cornerRadius))_\(Int(profile.edgeFeatherAmount * 1000))_\(Int(profile.borderWidth * 10))"
+        let maskSignature = MaskSignature(
+            width: Int(bounds.width.rounded()),
+            height: Int(bounds.height.rounded()),
+            scaleX100: Int((scale * 100).rounded()),
+            shape: profile.shape,
+            edgeStyle: profile.edgeStyle,
+            backgroundMode: profile.backgroundMode,
+            cornerRadiusX10: Int((profile.cornerRadius * 10).rounded()),
+            featherX1000: Int((profile.edgeFeatherAmount * 1000).rounded()),
+            borderWidthX10: Int((profile.borderWidth * 10).rounded())
+        )
 
         if forceMaskUpdate || maskSignature != lastMaskSignature {
             lastMaskSignature = maskSignature
@@ -510,44 +632,95 @@ final class CameraOverlayContentView: NSView {
 
     private func rebuildMasksAndBorders(in bounds: CGRect, scale: CGFloat) {
         let minDim = min(bounds.width, bounds.height)
+        let hostLayer = sharpVideoHostView.layer
         let outerPath = shapePath(in: bounds, cornerRadius: profile.cornerRadius)
 
-        // Hover blur always matches the outer silhouette
-        let hoverMask = CAShapeLayer()
-        hoverMask.frame = bounds
-        hoverMask.path = outerPath
-        hoverBlurView.layer?.mask = hoverMask
+        // Hover blur always matches the outer silhouette using a reused CAShapeLayer.
+        hoverMaskLayer.frame = bounds
+        hoverMaskLayer.path = outerPath
+        if hoverBlurView.layer?.mask !== hoverMaskLayer {
+            hoverBlurView.layer?.mask = hoverMaskLayer
+        }
 
         switch profile.edgeStyle {
         case .feathered:
+            hostLayer?.cornerRadius = 0
+            hostLayer?.masksToBounds = false
             let featherRadius = max(4, minDim * CGFloat(profile.edgeFeatherAmount) * 0.55)
             let inset = featherRadius * 0.65
-            sharpVideoHostView.layer?.mask = makeFeatheredMaskLayer(
+            let maskLayer = updatedFeatheredMaskLayer(
                 bounds: sharpVideoHostView.bounds,
                 inset: inset,
                 blurRadius: featherRadius,
                 scale: scale
             )
+            if hostLayer?.mask !== maskLayer {
+                hostLayer?.mask = maskLayer
+            }
             borderLayer.path = nil
+            borderLayer.borderWidth = 0
+            borderLayer.isHidden = true
 
         case .clean:
-            let sharpMask = CAShapeLayer()
-            sharpMask.frame = sharpVideoHostView.bounds
-            sharpMask.path = outerPath
-            sharpVideoHostView.layer?.mask = sharpMask
+            featheredMaskLayer.contents = nil
+            let showBorder = (profile.borderWidth > 0.1 && profile.backgroundMode != .transparentCutout)
+            let isNonSquareCircle = (profile.shape == .circle && abs(bounds.width - bounds.height) > 0.5)
 
-            if profile.borderWidth > 0.1 && profile.backgroundMode != .transparentCutout {
-                borderLayer.frame = bounds
-                let half = profile.borderWidth * 0.5
-                borderLayer.path = shapePath(
-                    in: bounds.insetBy(dx: half, dy: half),
-                    cornerRadius: max(0, profile.cornerRadius - half)
-                )
-                borderLayer.lineWidth = profile.borderWidth
-                borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.85).cgColor
+            if isNonSquareCircle {
+                hostLayer?.cornerRadius = 0
+                hostLayer?.masksToBounds = false
+                sharpMaskLayer.frame = sharpVideoHostView.bounds
+                sharpMaskLayer.path = outerPath
+                if hostLayer?.mask !== sharpMaskLayer {
+                    hostLayer?.mask = sharpMaskLayer
+                }
+
+                borderLayer.cornerRadius = 0
+                borderLayer.borderWidth = 0
+                if showBorder {
+                    borderLayer.frame = bounds
+                    let half = profile.borderWidth * 0.5
+                    borderLayer.path = shapePath(
+                        in: bounds.insetBy(dx: half, dy: half),
+                        cornerRadius: max(0, profile.cornerRadius - half)
+                    )
+                    borderLayer.lineWidth = profile.borderWidth
+                    borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.85).cgColor
+                } else {
+                    borderLayer.path = nil
+                }
             } else {
+                let (radius, curve) = nativeCornerStyle(for: bounds)
+                hostLayer?.mask = nil
+                hostLayer?.cornerRadius = radius
+                hostLayer?.cornerCurve = curve
+                hostLayer?.masksToBounds = true
+
                 borderLayer.path = nil
+                borderLayer.frame = bounds
+                borderLayer.cornerRadius = radius
+                borderLayer.cornerCurve = curve
+                if showBorder {
+                    borderLayer.borderWidth = profile.borderWidth
+                    borderLayer.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+                } else {
+                    borderLayer.borderWidth = 0
+                }
             }
+            borderLayer.isHidden = (tuckedEdge != nil) || !showBorder
+        }
+    }
+
+    private func nativeCornerStyle(for rect: CGRect) -> (radius: CGFloat, curve: CALayerCornerCurve) {
+        let minDim = min(rect.width, rect.height)
+        switch profile.shape {
+        case .circle:
+            return (minDim * 0.5, .circular)
+        case .squircle:
+            return (minDim * 0.28, .continuous)
+        case .roundedRect:
+            let clamped = min(max(profile.cornerRadius, 0), minDim * 0.5)
+            return (clamped, .circular)
         }
     }
 
@@ -565,10 +738,10 @@ final class CameraOverlayContentView: NSView {
         }
     }
 
-    /// Pre-renders a smooth alpha-feathered silhouette mask as a cached `CGImage` on GPU via `CIContext`,
-    /// mirroring `FocusSpotlightLayer`'s zero-per-frame-rasterization approach.
-    private func makeFeatheredMaskLayer(bounds: CGRect, inset: CGFloat, blurRadius: CGFloat, scale: CGFloat) -> CALayer {
-        let maskLayer = CALayer()
+    /// Pre-renders a smooth alpha-feathered silhouette mask at full Retina `scale` as a cached `CGImage`
+    /// on GPU via `CIContext`, reusing `featheredMaskLayer` across rebuilds.
+    private func updatedFeatheredMaskLayer(bounds: CGRect, inset: CGFloat, blurRadius: CGFloat, scale: CGFloat) -> CALayer {
+        let maskLayer = featheredMaskLayer
         maskLayer.frame = bounds
         maskLayer.contentsScale = scale
 
@@ -692,19 +865,30 @@ final class CameraOverlayContentView: NSView {
         }
 
         let currentFrame = window.frame
-        let targetScreen = NSScreen.screens.first { $0.frame.intersects(currentFrame) }
+        let center = NSPoint(x: currentFrame.midX, y: currentFrame.midY)
+        let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(currentFrame) })
             ?? window.screen
             ?? NSScreen.main
             ?? NSScreen.screens.first
 
-        guard let targetScreen else { return }
+        guard let targetScreen else {
+            if let panel = window as? CameraOverlayPanel, !panel.isTucked {
+                let shouldIgnore = !event.modifierFlags.contains(.option)
+                if panel.ignoresMouseEvents != shouldIgnore {
+                    panel.ignoresMouseEvents = shouldIgnore
+                }
+            }
+            return
+        }
 
         // Check if the camera was dragged past an outer left/right edge to tuck (macOS PiP style)
         let allScreenFrames = NSScreen.screens.map(\.frame)
         if let tuckEdge = CameraTuckEdge.detectedTuckEdge(
             for: currentFrame,
             in: targetScreen.visibleFrame,
-            allScreenFrames: allScreenFrames
+            allScreenFrames: allScreenFrames,
+            screenFrame: targetScreen.frame
         ), let panel = window as? CameraOverlayPanel {
             panel.tuck(to: tuckEdge, in: targetScreen.visibleFrame, animated: true)
             return
@@ -718,11 +902,20 @@ final class CameraOverlayContentView: NSView {
 
         if let panel = window as? CameraOverlayPanel {
             panel.updateFrame(result.frame, animated: true)
+            if !panel.isTucked {
+                let shouldIgnore = !event.modifierFlags.contains(.option)
+                if panel.ignoresMouseEvents != shouldIgnore {
+                    panel.ignoresMouseEvents = shouldIgnore
+                }
+            }
         } else {
             window.setFrame(result.frame, display: true, animate: true)
         }
 
         onPositionCommitted?(result.frame.origin, result.snappedPosition)
+        if wasStartedWhileTucked, let panel = window as? CameraOverlayPanel, !panel.isTucked {
+            panel.onTuckStateChanged?(nil)
+        }
     }
 
     // MARK: - Right-Click Context Menu

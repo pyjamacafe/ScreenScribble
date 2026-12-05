@@ -333,6 +333,51 @@ struct ScreenRecordingTests {
         #expect(titles.contains(where: { $0.hasPrefix("Screen Recording") }))
     }
 
+    @Test @MainActor func `StatusBarMenuController does not retain cycle AppController`() {
+        weak var weakController: AppController?
+        weak var weakMenuController: StatusBarMenuController?
+        do {
+            let controller = AppController()
+            let menuController = StatusBarMenuController(controller: controller)
+            let menu = NSMenu()
+            menuController.rebuildMenu(menu)
+            weakController = controller
+            weakMenuController = menuController
+        }
+        #expect(weakMenuController == nil)
+        #expect(weakController == nil)
+    }
+
+    @Test func `RecordingAssetWriter concurrent finish without frames returns failure`() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-writer-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("empty.mov")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .h264,
+            colorProfile: .rec709,
+            quality: .standard,
+            use10BitHEVC: false
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mov,
+            encodingSpec: spec,
+            captureSystemAudio: false,
+            captureMicrophone: false
+        )
+        try writer.start()
+        async let r1 = writer.finish()
+        async let r2 = writer.finish()
+        let (first, second) = await (r1, r2)
+        if case .success = first { Issue.record("Expected first finish() without frames to fail") }
+        if case .success = second { Issue.record("Expected second concurrent finish() without frames to fail") }
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
     private func makeSyntheticPixelBuffer(width: Int, height: Int, pixelFormat: OSType) throws -> CVPixelBuffer {
         var pixelBuffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [

@@ -35,6 +35,10 @@ download_file() {
 }
 
 if [[ -n "$REQUESTED_VERSION" ]]; then
+  if [[ ! "$REQUESTED_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "Error: Invalid version '${REQUESTED_VERSION}'. Expected SemVer (e.g. 1.2.3 or v1.2.3)." >&2
+    exit 1
+  fi
   TAG="v${REQUESTED_VERSION#v}"
   API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
 else
@@ -44,70 +48,178 @@ fi
 echo "==> Checking GitHub Releases (${REPO})..."
 RELEASE_JSON="$(fetch_text "$API_URL")"
 
-ZIP_URL="$(
-  printf '%s\n' "$RELEASE_JSON" \
-    | grep -Eo "https://github\.com/${REPO}/releases/download/[^\"]+\.zip" \
-    | sed -n '1p'
-)"
+ZIP_URL=""
+CHECKSUM_URL=""
+if command -v python3 >/dev/null 2>&1; then
+  PARSED_URLS="$(
+    printf '%s' "$RELEASE_JSON" | REPO="$REPO" python3 -c '
+import json, os, sys
+try:
+    data = json.load(sys.stdin)
+except Exception as exc:
+    print(f"Error: Failed to parse GitHub release JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+repo = os.environ["REPO"]
+allowed_prefix = f"https://github.com/{repo}/releases/download/"
+zip_url = ""
+checksum_url = ""
+for asset in data.get("assets") or []:
+    if not isinstance(asset, dict):
+        continue
+    name = asset.get("name") or ""
+    url = asset.get("browser_download_url") or ""
+    if not url.startswith(allowed_prefix):
+        continue
+    if not zip_url and name.endswith(".zip"):
+        zip_url = url
+    if not checksum_url and "sha256" in name.lower():
+        checksum_url = url
+print(zip_url)
+print(checksum_url)
+'
+  )"
+  ZIP_URL="$(printf '%s\n' "$PARSED_URLS" | sed -n '1p')"
+  CHECKSUM_URL="$(printf '%s\n' "$PARSED_URLS" | sed -n '2p')"
+else
+  ZIP_URL="$(
+    { printf '%s\n' "$RELEASE_JSON" \
+      | grep -Eo "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]+\.zip\"" \
+      | grep -Eo "https://github\.com/${REPO}/releases/download/[^\"]+\.zip" \
+      | sed -n '1p'; } || true
+  )"
+  CHECKSUM_URL="$(
+    { printf '%s\n' "$RELEASE_JSON" \
+      | grep -Eio "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]*sha256[^\"]*\"" \
+      | grep -Eio "https://github\.com/${REPO}/releases/download/[^\"]+" \
+      | sed -n '1p'; } || true
+  )"
+fi
 
 if [[ -z "$ZIP_URL" ]]; then
   echo "Error: Could not find a release .zip asset at ${API_URL}." >&2
   exit 1
 fi
 
-CHECKSUM_URL="$(
-  printf '%s\n' "$RELEASE_JSON" \
-    | grep -Eo "https://github\.com/${REPO}/releases/download/[^\"]+SHA256\.txt" \
-    | sed -n '1p' || true
-)"
-
-ZIP_NAME="$(basename "$ZIP_URL")"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-echo "==> Downloading ${ZIP_NAME}..."
-download_file "$ZIP_URL" "${TMP_DIR}/${ZIP_NAME}"
-
-if [[ -n "$CHECKSUM_URL" ]]; then
-  echo "==> Verifying SHA-256 checksum..."
-  EXPECTED_SHA="$(
-    fetch_text "$CHECKSUM_URL" \
-      | awk -v file="$ZIP_NAME" '$2 == file || $2 == "*"file { print $1; exit }'
-  )"
-  if [[ -n "$EXPECTED_SHA" ]]; then
-    ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ZIP_NAME}" | awk '{ print $1 }')"
-    if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-      echo "Error: SHA-256 checksum mismatch for ${ZIP_NAME}." >&2
-      echo "  Expected: ${EXPECTED_SHA}" >&2
-      echo "  Actual:   ${ACTUAL_SHA}" >&2
-      exit 1
-    fi
-    echo "    SHA-256 verified."
-  fi
+if [[ -z "$CHECKSUM_URL" ]]; then
+  echo "Error: Could not find a SHA-256 checksum asset at ${API_URL}; refusing unverified install." >&2
+  exit 1
 fi
 
-echo "==> Extracting ${APP_NAME}..."
-ditto -x -k "${TMP_DIR}/${ZIP_NAME}" "${TMP_DIR}/extracted"
+ZIP_NAME="$(basename "$ZIP_URL")"
+if [[ -z "$ZIP_NAME" || "$ZIP_NAME" == *"/"* || "$ZIP_NAME" == *".."* ]]; then
+  echo "Error: Invalid release archive filename '${ZIP_NAME}'." >&2
+  exit 1
+fi
 
-if [[ ! -d "${TMP_DIR}/extracted/${APP_NAME}" ]]; then
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+LOCAL_ZIP="${TMP_DIR}/release.zip"
+
+echo "==> Downloading ${ZIP_NAME}..."
+download_file "$ZIP_URL" "$LOCAL_ZIP"
+
+echo "==> Verifying SHA-256 checksum..."
+CHECKSUM_TEXT="$(fetch_text "$CHECKSUM_URL" | tr -d '\r')"
+EXPECTED_SHA="$(
+  { printf '%s\n' "$CHECKSUM_TEXT" \
+    | awk -v file="$ZIP_NAME" '
+      NF >= 2 {
+        digest = tolower($1)
+        sub(/^[ \t]*[^ \t]+[ \t]+/, "")
+        sub(/[ \t]+$/, "")
+        sub(/^\*/, "")
+        sub(/^\.\//, "")
+        if ($0 == file) {
+          print digest
+          exit
+        }
+      }
+    '; } || true
+)"
+
+if [[ -z "$EXPECTED_SHA" ]]; then
+  echo "Error: No SHA-256 checksum entry found for ${ZIP_NAME} in ${CHECKSUM_URL}." >&2
+  exit 1
+fi
+
+if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Error: Invalid SHA-256 digest '${EXPECTED_SHA}' for ${ZIP_NAME}." >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(shasum -a 256 "$LOCAL_ZIP" | awk '{ print tolower($1) }')"
+if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+  echo "Error: SHA-256 checksum mismatch for ${ZIP_NAME}." >&2
+  echo "  Expected: ${EXPECTED_SHA}" >&2
+  echo "  Actual:   ${ACTUAL_SHA}" >&2
+  exit 1
+fi
+echo "    SHA-256 verified."
+
+echo "==> Extracting ${APP_NAME}..."
+ditto -x -k "$LOCAL_ZIP" "${TMP_DIR}/extracted"
+
+EXTRACTED_APP="${TMP_DIR}/extracted/${APP_NAME}"
+if [[ ! -d "$EXTRACTED_APP" || -L "$EXTRACTED_APP" ]]; then
   echo "Error: ${APP_NAME} not found inside archive." >&2
   exit 1
 fi
 
 echo "==> Installing to ${TARGET_APP}..."
 pkill -x ScreenScribble 2>/dev/null || true
+wait_count=0
+while pgrep -x ScreenScribble >/dev/null 2>&1; do
+  if [[ "$wait_count" -ge 100 ]]; then
+    echo "Error: ScreenScribble did not exit within 10 seconds. Quit it manually and re-run." >&2
+    exit 1
+  fi
+  sleep 0.1
+  wait_count=$((wait_count + 1))
+done
 
-if [[ -w "$INSTALL_DIR" ]]; then
-  rm -rf "$TARGET_APP"
-  mv "${TMP_DIR}/extracted/${APP_NAME}" "$TARGET_APP"
-  xattr -cr "$TARGET_APP"
-else
-  sudo rm -rf "$TARGET_APP"
-  sudo mv "${TMP_DIR}/extracted/${APP_NAME}" "$TARGET_APP"
-  sudo xattr -cr "$TARGET_APP"
+if [[ ! -d "$INSTALL_DIR" ]]; then
+  mkdir -p "$INSTALL_DIR" 2>/dev/null || sudo mkdir -p "$INSTALL_DIR"
 fi
 
-echo "==> Installed ${TARGET_APP} and cleared quarantine attributes."
+USE_SUDO=0
+if [[ ! -w "$INSTALL_DIR" ]]; then
+  USE_SUDO=1
+fi
+
+run_priv() {
+  if [[ "$USE_SUDO" -eq 1 ]]; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+BACKUP_APP="${TARGET_APP}.backup.$$"
+HAD_EXISTING=0
+if [[ -e "$TARGET_APP" || -L "$TARGET_APP" ]]; then
+  HAD_EXISTING=1
+  run_priv rm -rf "$BACKUP_APP"
+  run_priv mv "$TARGET_APP" "$BACKUP_APP"
+fi
+
+if ! run_priv mv "$EXTRACTED_APP" "$TARGET_APP"; then
+  echo "Error: Failed to install ${TARGET_APP}; restoring previous version..." >&2
+  run_priv rm -rf "$TARGET_APP" || true
+  if [[ "$HAD_EXISTING" -eq 1 && ( -e "$BACKUP_APP" || -L "$BACKUP_APP" ) ]]; then
+    run_priv mv "$BACKUP_APP" "$TARGET_APP" || true
+  fi
+  exit 1
+fi
+
+if ! run_priv xattr -cr "$TARGET_APP"; then
+  echo "Warning: Could not clear quarantine attributes on ${TARGET_APP}." >&2
+fi
+
+if [[ "$HAD_EXISTING" -eq 1 && ( -e "$BACKUP_APP" || -L "$BACKUP_APP" ) ]]; then
+  run_priv rm -rf "$BACKUP_APP"
+fi
+
+echo "==> Installed ${TARGET_APP}."
 
 if [[ "${NO_LAUNCH:-0}" != "1" ]]; then
   echo "==> Launching ScreenScribble..."
