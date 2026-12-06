@@ -661,7 +661,8 @@ final class UpdateManager {
 
     /// Shell script executed in a detached `nohup` subshell after the current app terminates.
     /// Swaps the `.app` bundle using a same-volume backup, clears quarantine xattrs, resets stale ad-hoc
-    /// Accessibility TCC entries so the new version registers a clean toggleable entry on launch, then relaunches.
+    /// Accessibility and ScreenCapture TCC entries (only when the installed bundle is ad-hoc signed, so
+    /// properly signed releases keep permissions across updates), then relaunches.
     static let swapScriptContents: String = """
     #!/bin/sh
     PID="$1"
@@ -696,8 +697,9 @@ final class UpdateManager {
 
     if [ "$BACKUP_OK" -eq 1 ] && mv "$SRC" "$DST"; then
       /usr/bin/xattr -cr "$DST" 2>/dev/null || true
-      if [ -n "$BUNDLE_ID" ]; then
+      if [ -n "$BUNDLE_ID" ] && /usr/bin/codesign -dv "$DST" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
         /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
+        /usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID" 2>/dev/null || true
       fi
       if /usr/bin/open -n "$DST"; then
         rm -rf "$BACKUP" "$STAGE"

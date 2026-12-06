@@ -81,17 +81,23 @@ final class UpdateManagerTests: XCTestCase {
     func testUpdateSwapScriptResetsAccessibilityBeforeRelaunch() {
         let script = UpdateManager.swapScriptContents
         let swapRange = script.range(of: #"mv "$SRC" "$DST""#)
+        let adhocGuardRange = script.range(of: #"Signature=adhoc"#)
         let accessibilityResetRange = script.range(of: #"/usr/bin/tccutil reset Accessibility "$BUNDLE_ID""#)
+        let screenCaptureResetRange = script.range(of: #"/usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID""#)
         let relaunchRange = script.range(of: #"/usr/bin/open -n "$DST""#)
 
         XCTAssertNotNil(swapRange)
+        XCTAssertNotNil(adhocGuardRange)
         XCTAssertNotNil(accessibilityResetRange)
+        XCTAssertNotNil(screenCaptureResetRange)
         XCTAssertNil(script.range(of: "ListenEvent"))
         XCTAssertNotNil(relaunchRange)
 
-        if let swapRange, let accessibilityResetRange, let relaunchRange {
-            XCTAssertLessThan(swapRange.upperBound, accessibilityResetRange.lowerBound)
-            XCTAssertLessThan(accessibilityResetRange.upperBound, relaunchRange.lowerBound)
+        if let swapRange, let adhocGuardRange, let accessibilityResetRange, let screenCaptureResetRange, let relaunchRange {
+            XCTAssertLessThan(swapRange.upperBound, adhocGuardRange.lowerBound)
+            XCTAssertLessThan(adhocGuardRange.upperBound, accessibilityResetRange.lowerBound)
+            XCTAssertLessThan(accessibilityResetRange.upperBound, screenCaptureResetRange.lowerBound)
+            XCTAssertLessThan(screenCaptureResetRange.upperBound, relaunchRange.lowerBound)
         }
 
         let cmd = KeystrokeMonitor.tccResetTerminalCommand(bundleID: "com.screenscribble.app")

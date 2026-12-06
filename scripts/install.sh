@@ -215,6 +215,15 @@ if ! run_priv xattr -cr "$TARGET_APP"; then
   echo "Warning: Could not clear quarantine attributes on ${TARGET_APP}." >&2
 fi
 
+if [[ "$HAD_EXISTING" -eq 1 ]] && /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${TARGET_APP}/Contents/Info.plist" 2>/dev/null || echo "com.screenscribble.app")"
+  if [[ -n "$BUNDLE_ID" ]]; then
+    echo "==> Resetting stale ad-hoc Accessibility & Screen Recording permissions..."
+    /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
+    /usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID" 2>/dev/null || true
+  fi
+fi
+
 if [[ "$HAD_EXISTING" -eq 1 && ( -e "$BACKUP_APP" || -L "$BACKUP_APP" ) ]]; then
   run_priv rm -rf "$BACKUP_APP"
 fi
