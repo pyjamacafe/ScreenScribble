@@ -785,6 +785,8 @@ final class SessionState {
         static let recordSystemAudio = "recordSystemAudio"
         static let recordMicrophone = "recordMicrophone"
         static let selectedMicrophoneID = "selectedMicrophoneID"
+        static let recordingAutoBoostMicVolume = "recordingAutoBoostMicVolume"
+        static let recordingMicrophoneVoiceIsolation = "recordingMicrophoneVoiceIsolation"
         static let recordingShowCursor = "recordingShowCursor"
         static let recordingHideToolbar = "recordingHideToolbar"
         static let recordingRevealOnFinish = "recordingRevealOnFinish"
@@ -1354,6 +1356,21 @@ final class SessionState {
         }
     }
 
+    /// Automatically unmutes and raises the selected microphone input volume to high (100%) before recording starts.
+    var recordingAutoBoostMicVolume: Bool {
+        didSet {
+            defaults.set(recordingAutoBoostMicVolume, forKey: DefaultsKey.recordingAutoBoostMicVolume)
+        }
+    }
+
+    /// Applies Apple's `AUSoundIsolation` (High Quality Voice) to the recorded microphone track
+    /// unless macOS Control Center Voice Isolation is already active on the audio route.
+    var recordingMicrophoneVoiceIsolation: Bool {
+        didSet {
+            defaults.set(recordingMicrophoneVoiceIsolation, forKey: DefaultsKey.recordingMicrophoneVoiceIsolation)
+        }
+    }
+
     var recordingShowCursor: Bool {
         didSet {
             defaults.set(recordingShowCursor, forKey: DefaultsKey.recordingShowCursor)
@@ -1662,6 +1679,16 @@ final class SessionState {
         }
         self.recordMicrophone = defaults.bool(forKey: DefaultsKey.recordMicrophone)
         self.selectedMicrophoneID = defaults.string(forKey: DefaultsKey.selectedMicrophoneID) ?? ""
+        if defaults.object(forKey: DefaultsKey.recordingAutoBoostMicVolume) != nil {
+            self.recordingAutoBoostMicVolume = defaults.bool(forKey: DefaultsKey.recordingAutoBoostMicVolume)
+        } else {
+            self.recordingAutoBoostMicVolume = true
+        }
+        if defaults.object(forKey: DefaultsKey.recordingMicrophoneVoiceIsolation) != nil {
+            self.recordingMicrophoneVoiceIsolation = defaults.bool(forKey: DefaultsKey.recordingMicrophoneVoiceIsolation)
+        } else {
+            self.recordingMicrophoneVoiceIsolation = true
+        }
         if defaults.object(forKey: DefaultsKey.recordingShowCursor) != nil {
             self.recordingShowCursor = defaults.bool(forKey: DefaultsKey.recordingShowCursor)
         } else {
@@ -2186,6 +2213,8 @@ final class SessionState {
             captureSystemAudio: recordSystemAudio,
             captureMicrophone: recordMicrophone,
             microphoneDeviceID: selectedMicrophoneID.isEmpty ? nil : selectedMicrophoneID,
+            autoBoostMicrophoneVolume: recordingAutoBoostMicVolume,
+            enableMicrophoneVoiceIsolation: recordingMicrophoneVoiceIsolation,
             showCursor: recordingShowCursor,
             hideToolbar: recordingHideToolbar,
             revealOnFinish: recordingRevealOnFinish,

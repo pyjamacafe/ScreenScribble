@@ -370,6 +370,8 @@ struct RecordingConfigurationSnapshot: Sendable {
     let captureSystemAudio: Bool
     let captureMicrophone: Bool
     let microphoneDeviceID: String?
+    let autoBoostMicrophoneVolume: Bool
+    let enableMicrophoneVoiceIsolation: Bool
     let showCursor: Bool
     let hideToolbar: Bool
     let revealOnFinish: Bool

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
@@ -2283,6 +2284,40 @@ private struct RecordingSettingsPane: View {
                         )
                     }
                     .disabled(isLocked)
+
+                    Toggle(isOn: $state.recordingAutoBoostMicVolume) {
+                        SettingsRowLabel(
+                            title: "Set Input Volume to High",
+                            subtitle: "Unmutes and raises the selected microphone input volume to 100% before recording starts.",
+                            symbol: "speaker.wave.3",
+                            color: .pink
+                        )
+                    }
+                    .disabled(isLocked)
+
+                    Toggle(isOn: $state.recordingMicrophoneVoiceIsolation) {
+                        SettingsRowLabel(
+                            title: "Voice Isolation",
+                            subtitle: "Isolates your voice and suppresses background noise using Apple High Quality Voice Isolation.",
+                            symbol: "person.wave.2",
+                            color: .pink
+                        )
+                    }
+                    .disabled(isLocked)
+
+                    LabeledContent {
+                        Button("Mic Mode…") {
+                            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+                        }
+                        .controlSize(.small)
+                    } label: {
+                        SettingsRowLabel(
+                            title: "macOS Control Center Mic Mode",
+                            subtitle: "Currently \(Self.microphoneModeLabel(AVCaptureDevice.preferredMicrophoneMode)). Automatic double-isolation is prevented when active.",
+                            symbol: "mic.badge.plus",
+                            color: .secondary
+                        )
+                    }
                 }
 
                 Toggle(isOn: $state.recordingShowCursor) {
@@ -2431,6 +2466,15 @@ private struct RecordingSettingsPane: View {
             recordingManager.refreshPermissionStatus()
             recordingManager.refreshMicrophones()
             state.refreshConnectedDisplays()
+        }
+    }
+
+    private static func microphoneModeLabel(_ mode: AVCaptureDevice.MicrophoneMode) -> String {
+        switch mode {
+        case .standard: return "Standard"
+        case .wideSpectrum: return "Wide Spectrum"
+        case .voiceIsolation: return "Voice Isolation"
+        @unknown default: return "Standard"
         }
     }
 }

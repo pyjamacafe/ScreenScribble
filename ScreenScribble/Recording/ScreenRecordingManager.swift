@@ -1,5 +1,7 @@
 import AppKit
+import AudioToolbox
 import AVFoundation
+import CoreAudio
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -8,6 +10,936 @@ import Observation
 import os
 @preconcurrency import ScreenCaptureKit
 import VideoToolbox
+
+// MARK: - Microphone Input Volume Preparation (CoreAudio)
+
+/// Unmutes and raises the target CoreAudio input device's software gain to high (`1.0` / 100%)
+/// immediately before screen recording starts. Gracefully no-ops for fixed-gain hardware devices
+/// that do not expose settable software volume controls.
+enum MicrophoneInputVolumeController {
+    static let highInputVolumeScalar: Float32 = 1.0
+
+    struct PreparationResult: Sendable, Equatable {
+        let deviceID: AudioDeviceID
+        let previousVolume: Float32?
+        let appliedVolume: Float32?
+        let unmuted: Bool
+        let didAdjustVolume: Bool
+    }
+
+    nonisolated static func resolveInputDeviceID(uid: String?) -> AudioDeviceID {
+        if let uid, !uid.isEmpty {
+            var cfUID: CFString = uid as CFString
+            var deviceID = AudioDeviceID(kAudioObjectUnknown)
+            var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let status = withUnsafePointer(to: &cfUID) { uidPtr in
+                AudioObjectGetPropertyData(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &address,
+                    UInt32(MemoryLayout<CFString>.size),
+                    uidPtr,
+                    &dataSize,
+                    &deviceID
+                )
+            }
+            if status == noErr, deviceID != kAudioObjectUnknown {
+                return deviceID
+            }
+        }
+
+        var defaultID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddress,
+            0,
+            nil,
+            &size,
+            &defaultID
+        )
+        return (status == noErr) ? defaultID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    /// Reads the current scalar input volume (`0.0...1.0`) for `deviceID`, if exposed by the device.
+    nonisolated static func currentInputVolume(deviceID: AudioDeviceID) -> Float32? {
+        guard deviceID != kAudioObjectUnknown else { return nil }
+        if let v = readFloatProperty(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain
+        ) {
+            return v
+        }
+        if let v = readFloatProperty(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain
+        ) {
+            return v
+        }
+        let channels = inputChannelCount(deviceID: deviceID)
+        var channelValues: [Float32] = []
+        if channels > 0 {
+            for ch in 1...channels {
+                if let v = readFloatProperty(
+                    deviceID: deviceID,
+                    selector: kAudioDevicePropertyVolumeScalar,
+                    element: ch
+                ) {
+                    channelValues.append(v)
+                }
+            }
+        }
+        return channelValues.min()
+    }
+
+    /// Ensures the specified microphone (or System Default if `nil`/unplugged) is unmuted
+    /// and its input volume is at least `targetVolume` (default `1.0` = 100%). Never lowers volume.
+    @discardableResult
+    nonisolated static func ensureHighInputVolume(
+        deviceUID: String?,
+        targetVolume: Float32 = highInputVolumeScalar
+    ) -> PreparationResult {
+        let clampedTarget = targetVolume.isFinite ? min(max(targetVolume, 0.0), 1.0) : highInputVolumeScalar
+        let deviceID = resolveInputDeviceID(uid: deviceUID)
+        guard deviceID != kAudioObjectUnknown else {
+            return PreparationResult(
+                deviceID: AudioDeviceID(kAudioObjectUnknown),
+                previousVolume: nil,
+                appliedVolume: nil,
+                unmuted: false,
+                didAdjustVolume: false
+            )
+        }
+
+        let channels = inputChannelCount(deviceID: deviceID)
+        let unmuted = unmuteInputIfNeeded(deviceID: deviceID, channelCount: channels)
+        let previous = currentInputVolume(deviceID: deviceID)
+
+        var didAdjust = false
+        // Prefer VirtualMainVolume (matches macOS System Settings → Sound → Input slider).
+        if setFloatPropertyIfBelow(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain,
+            target: clampedTarget
+        ) {
+            didAdjust = true
+        } else if setFloatPropertyIfBelow(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain,
+            target: clampedTarget
+        ) {
+            didAdjust = true
+        } else if channels > 0 {
+            for ch in 1...channels {
+                if setFloatPropertyIfBelow(
+                    deviceID: deviceID,
+                    selector: kAudioDevicePropertyVolumeScalar,
+                    element: ch,
+                    target: clampedTarget
+                ) {
+                    didAdjust = true
+                }
+            }
+        }
+
+        let updated = currentInputVolume(deviceID: deviceID)
+        return PreparationResult(
+            deviceID: deviceID,
+            previousVolume: previous,
+            appliedVolume: updated,
+            unmuted: unmuted,
+            didAdjustVolume: didAdjust
+        )
+    }
+
+    /// Sets the device input volume directly (used to restore state cleanly in tests or callers).
+    @discardableResult
+    nonisolated static func setInputVolume(deviceID: AudioDeviceID, volume: Float32) -> Bool {
+        guard deviceID != kAudioObjectUnknown, volume.isFinite else { return false }
+        let clamped = min(max(volume, 0.0), 1.0)
+        if writeFloatProperty(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain,
+            value: clamped
+        ) {
+            return true
+        }
+        if writeFloatProperty(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain,
+            value: clamped
+        ) {
+            return true
+        }
+        let channels = inputChannelCount(deviceID: deviceID)
+        var anyWritten = false
+        if channels > 0 {
+            for ch in 1...channels {
+                if writeFloatProperty(
+                    deviceID: deviceID,
+                    selector: kAudioDevicePropertyVolumeScalar,
+                    element: ch,
+                    value: clamped
+                ) {
+                    anyWritten = true
+                }
+            }
+        }
+        return anyWritten
+    }
+
+    private nonisolated static func unmuteInputIfNeeded(deviceID: AudioDeviceID, channelCount: UInt32) -> Bool {
+        if clearMuteIfSet(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
+            return true
+        }
+        var anyUnmuted = false
+        if channelCount > 0 {
+            for ch in 1...channelCount {
+                if clearMuteIfSet(deviceID: deviceID, element: ch) {
+                    anyUnmuted = true
+                }
+            }
+        }
+        return anyUnmuted
+    }
+
+    private nonisolated static func clearMuteIfSet(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var isSettable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
+              isSettable.boolValue else {
+            return false
+        }
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted) == noErr,
+              muted != 0 else {
+            return false
+        }
+        var unmutedValue: UInt32 = 0
+        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &unmutedValue) == noErr
+    }
+
+    private nonisolated static func readFloatProperty(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> Float32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+              value.isFinite else {
+            return nil
+        }
+        return value
+    }
+
+    private nonisolated static func writeFloatProperty(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        value: Float32
+    ) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var isSettable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
+              isSettable.boolValue else {
+            return false
+        }
+        var mutableValue = value
+        let size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &mutableValue) == noErr
+    }
+
+    private nonisolated static func setFloatPropertyIfBelow(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        target: Float32
+    ) -> Bool {
+        guard let current = readFloatProperty(deviceID: deviceID, selector: selector, element: element) else {
+            return false
+        }
+        guard current < target - 0.005 else {
+            return false
+        }
+        return writeFloatProperty(deviceID: deviceID, selector: selector, element: element, value: target)
+    }
+
+    private nonisolated static func inputChannelCount(deviceID: AudioDeviceID) -> UInt32 {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+        let raw = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard let base = raw.baseAddress,
+              AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, base) == noErr else {
+            return 0
+        }
+        let abl = UnsafeMutableAudioBufferListPointer(base.assumingMemoryBound(to: AudioBufferList.self))
+        var total: UInt32 = 0
+        for buffer in abl {
+            total += buffer.mNumberChannels
+        }
+        return total
+    }
+}
+
+// MARK: - Microphone Voice Isolation Processor (Apple AUSoundIsolation)
+
+/// Serial-queue processor wrapping Apple's native `kAudioUnitSubType_AUSoundIsolation` (`'vois'`)
+/// neural voice-isolation Audio Unit (`High Quality Voice` with automatic fallback to `Voice`).
+/// Operates directly on `SCStreamOutputType.microphone` `CMSampleBuffer`s, keeping exact lip-sync
+/// via `kAudioUnitProperty_Latency` PTS compensation and tail-flushing on recording stop.
+/// Must be accessed exclusively from a single serial queue (`RecordingAssetWriter.writerQueue`).
+final class MicrophoneVoiceIsolationProcessor {
+    private static let maxFramesPerSlice: UInt32 = 4096
+
+    private var audioUnit: AudioUnit?
+    private var isInitialized: Bool = false
+    private var isDisabledForCurrentRate: Bool = false
+    private var configuredSampleRate: Double = 0
+    private var outputFormatDescription: CMAudioFormatDescription?
+    private(set) var latencySeconds: Double = 0
+    private(set) var usedHighQualityModel: Bool = false
+    private var renderedSampleTime: Float64 = 0
+    private var lastRawEndPTS: CMTime = .invalid
+    private var didBypassForSystemMode: Bool = false
+
+    // Pre-allocated reusable buffers (no per-packet heap churn on the serial writer queue).
+    private var monoInputBuffer: [Float] = []
+    private var monoOutputBuffer: [Float] = []
+    private var sliceOutputBuffer: [Float] = [Float](repeating: 0, count: Int(maxFramesPerSlice))
+    private var ablScratch: UnsafeMutableRawPointer?
+    private var ablScratchCapacity: Int = 0
+
+    // Transient slice view read synchronously inside `AudioUnitRender`'s `inputProc`.
+    private var activeInputPointer: UnsafePointer<Float>?
+    private var activeInputFrameCount: Int = 0
+
+    deinit {
+        teardownAudioUnit()
+        ablScratch?.deallocate()
+        ablScratch = nil
+        ablScratchCapacity = 0
+    }
+
+    /// Processes a native-format microphone `CMSampleBuffer` through `AUSoundIsolation`, returning a
+    /// latency-compensated mono Float32 `CMSampleBuffer` (or the original buffer unchanged on unsupported formats).
+    func process(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer {
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frameCount > 0,
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return sampleBuffer
+        }
+
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0,
+              (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0 else {
+            return sampleBuffer
+        }
+
+        // Reconfigure audio unit if sample rate changed (first packet or Bluetooth/USB route switch).
+        if abs(asbd.mSampleRate - configuredSampleRate) > 0.5 {
+            configure(sampleRate: asbd.mSampleRate)
+        }
+        guard !isDisabledForCurrentRate,
+              let au = audioUnit,
+              isInitialized,
+              let outFormatDesc = outputFormatDescription else {
+            return sampleBuffer
+        }
+
+        if didBypassForSystemMode {
+            AudioUnitReset(au, kAudioUnitScope_Global, 0)
+            renderedSampleTime = 0
+            didBypassForSystemMode = false
+        }
+
+        guard extractMonoFloat(from: sampleBuffer, asbd: asbd, frameCount: frameCount) else {
+            return sampleBuffer
+        }
+
+        guard renderMonoSlices(audioUnit: au, frameCount: frameCount) else {
+            return sampleBuffer
+        }
+
+        let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let rateTimescale = CMTimeScale(max(1, Int32(asbd.mSampleRate.rounded())))
+        let packetDuration = CMTime(value: CMTimeValue(frameCount), timescale: rateTimescale)
+        lastRawEndPTS = CMTimeAdd(rawPTS, packetDuration)
+
+        let latencyTime = CMTime(seconds: latencySeconds, preferredTimescale: rateTimescale)
+        let compensatedPTS = CMTimeSubtract(rawPTS, latencyTime)
+
+        return makeMonoFloatSampleBuffer(
+            frameCount: frameCount,
+            presentationTime: compensatedPTS,
+            formatDescription: outFormatDesc
+        ) ?? sampleBuffer
+    }
+
+    /// Marks that the current packet bypassed local `AUSoundIsolation` because macOS Control Center
+    /// Voice Isolation is actively processing the microphone route, so resuming later resets filter state.
+    func noteBypassedForSystemVoiceIsolation() {
+        didBypassForSystemMode = true
+    }
+
+    /// Flushes the remaining `latencySeconds` of buffered voice audio when stopping a recording
+    /// so the speaker's final syllable is not clipped off.
+    func flushTail() -> CMSampleBuffer? {
+        guard !isDisabledForCurrentRate,
+              !didBypassForSystemMode,
+              let au = audioUnit,
+              isInitialized,
+              let outFormatDesc = outputFormatDescription,
+              configuredSampleRate > 0,
+              latencySeconds > 0.001,
+              lastRawEndPTS.isValid, !lastRawEndPTS.isIndefinite else {
+            return nil
+        }
+
+        let tailFrames = max(1, Int((latencySeconds * configuredSampleRate).rounded(.up)))
+        if monoInputBuffer.count < tailFrames {
+            monoInputBuffer = [Float](repeating: 0, count: tailFrames)
+        } else {
+            monoInputBuffer.withUnsafeMutableBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    memset(base, 0, tailFrames * MemoryLayout<Float>.size)
+                }
+            }
+        }
+
+        guard renderMonoSlices(audioUnit: au, frameCount: tailFrames) else {
+            return nil
+        }
+
+        let rateTimescale = CMTimeScale(max(1, Int32(configuredSampleRate.rounded())))
+        let latencyTime = CMTime(seconds: latencySeconds, preferredTimescale: rateTimescale)
+        let tailPTS = CMTimeSubtract(lastRawEndPTS, latencyTime)
+        lastRawEndPTS = .invalid
+
+        return makeMonoFloatSampleBuffer(
+            frameCount: tailFrames,
+            presentationTime: tailPTS,
+            formatDescription: outFormatDesc
+        )
+    }
+
+    private func configure(sampleRate: Double) {
+        teardownAudioUnit()
+        configuredSampleRate = sampleRate
+        isDisabledForCurrentRate = false
+        latencySeconds = 0
+        usedHighQualityModel = false
+        renderedSampleTime = 0
+        lastRawEndPTS = .invalid
+        outputFormatDescription = nil
+
+        var desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_AUSoundIsolation,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &desc) else {
+            isDisabledForCurrentRate = true
+            return
+        }
+
+        var createdUnit: AudioUnit?
+        guard AudioComponentInstanceNew(component, &createdUnit) == noErr,
+              let au = createdUnit else {
+            isDisabledForCurrentRate = true
+            return
+        }
+        self.audioUnit = au
+
+        var monoASBD = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        let asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &monoASBD, asbdSize) == noErr,
+              AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &monoASBD, asbdSize) == noErr else {
+            teardownAudioUnit()
+            isDisabledForCurrentRate = true
+            return
+        }
+
+        var maxFrames = Self.maxFramesPerSlice
+        _ = AudioUnitSetProperty(
+            au,
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+            0,
+            &maxFrames,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+
+        var callbackStruct = AURenderCallbackStruct(
+            inputProc: { refCon, _, _, _, inNumberFrames, ioData -> OSStatus in
+                guard let ioData else { return kAudio_ParamError }
+                let processor = Unmanaged<MicrophoneVoiceIsolationProcessor>.fromOpaque(refCon).takeUnretainedValue()
+                let abl = UnsafeMutableAudioBufferListPointer(ioData)
+                guard !abl.isEmpty else { return kAudio_ParamError }
+                let requestedBytes = Int(inNumberFrames) * MemoryLayout<Float>.size
+                abl[0].mNumberChannels = 1
+                abl[0].mDataByteSize = UInt32(requestedBytes)
+                if let dst = abl[0].mData {
+                    if let src = processor.activeInputPointer, processor.activeInputFrameCount > 0 {
+                        let copyBytes = min(requestedBytes, processor.activeInputFrameCount * MemoryLayout<Float>.size)
+                        memcpy(dst, src, copyBytes)
+                        if copyBytes < requestedBytes {
+                            memset(dst.advanced(by: copyBytes), 0, requestedBytes - copyBytes)
+                        }
+                    } else {
+                        memset(dst, 0, requestedBytes)
+                    }
+                } else if let src = processor.activeInputPointer, processor.activeInputFrameCount >= Int(inNumberFrames) {
+                    abl[0].mData = UnsafeMutableRawPointer(mutating: src)
+                } else {
+                    return kAudio_ParamError
+                }
+                return noErr
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        guard AudioUnitSetProperty(
+            au,
+            kAudioUnitProperty_SetRenderCallback,
+            kAudioUnitScope_Input,
+            0,
+            &callbackStruct,
+            UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+        ) == noErr else {
+            teardownAudioUnit()
+            isDisabledForCurrentRate = true
+            return
+        }
+
+        _ = AudioUnitSetParameter(
+            au,
+            kAUSoundIsolationParam_WetDryMixPercent,
+            kAudioUnitScope_Global,
+            0,
+            100.0,
+            0
+        )
+
+        // Prefer Apple's High Quality Voice isolation model (macOS 15+), falling back to standard Voice model.
+        let hqStatus = AudioUnitSetParameter(
+            au,
+            kAUSoundIsolationParam_SoundToIsolate,
+            kAudioUnitScope_Global,
+            0,
+            Float(kAUSoundIsolationSoundType_HighQualityVoice),
+            0
+        )
+        if hqStatus == noErr, AudioUnitInitialize(au) == noErr {
+            isInitialized = true
+            usedHighQualityModel = true
+        } else {
+            _ = AudioUnitSetParameter(
+                au,
+                kAUSoundIsolationParam_SoundToIsolate,
+                kAudioUnitScope_Global,
+                0,
+                Float(kAUSoundIsolationSoundType_Voice),
+                0
+            )
+            guard AudioUnitInitialize(au) == noErr else {
+                teardownAudioUnit()
+                isDisabledForCurrentRate = true
+                return
+            }
+            isInitialized = true
+            usedHighQualityModel = false
+        }
+
+        var latency: Float64 = 0
+        var latencySize = UInt32(MemoryLayout<Float64>.size)
+        if AudioUnitGetProperty(au, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &latency, &latencySize) == noErr,
+           latency.isFinite, latency >= 0 {
+            latencySeconds = latency
+        }
+
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &monoASBD,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else {
+            teardownAudioUnit()
+            isDisabledForCurrentRate = true
+            return
+        }
+        outputFormatDescription = fmtDesc
+    }
+
+    private func teardownAudioUnit() {
+        if let au = audioUnit {
+            if isInitialized {
+                AudioUnitUninitialize(au)
+                isInitialized = false
+            }
+            AudioComponentInstanceDispose(au)
+            audioUnit = nil
+        }
+    }
+
+    private func ensureABLScratch(byteCount: Int) -> UnsafeMutableRawPointer? {
+        if let existing = ablScratch, ablScratchCapacity >= byteCount {
+            return existing
+        }
+        ablScratch?.deallocate()
+        let allocated = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        ablScratch = allocated
+        ablScratchCapacity = byteCount
+        return allocated
+    }
+
+    private func extractMonoFloat(
+        from sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription,
+        frameCount: Int
+    ) -> Bool {
+        var neededSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size,
+              let scratch = ensureABLScratch(byteCount: neededSize) else {
+            return false
+        }
+
+        let ablPtr = scratch.assumingMemoryBound(to: AudioBufferList.self)
+        var retainedBlock: CMBlockBuffer?
+        let getStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &retainedBlock
+        )
+        guard getStatus == noErr else { return false }
+        defer { _ = retainedBlock }
+
+        if monoInputBuffer.count < frameCount {
+            monoInputBuffer = [Float](repeating: 0, count: frameCount)
+        }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let channels = Int(asbd.mChannelsPerFrame)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let invChannels = 1.0 / Float(max(1, channels))
+
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            if isNonInterleaved {
+                guard buffers.count >= channels else { return false }
+                if channels == 1 {
+                    guard let src = buffers[0].mData,
+                          Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
+                        return false
+                    }
+                    monoInputBuffer.withUnsafeMutableBytes { dst in
+                        if let dstBase = dst.baseAddress {
+                            memcpy(dstBase, src, frameCount * MemoryLayout<Float>.size)
+                        }
+                    }
+                    return true
+                }
+                for ch in 0..<channels {
+                    guard buffers[ch].mData != nil,
+                          Int(buffers[ch].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
+                        return false
+                    }
+                }
+                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    let ch0 = buffers[0].mData!.assumingMemoryBound(to: Float.self)
+                    for i in 0..<frameCount { dstBase[i] = ch0[i] }
+                    for ch in 1..<channels {
+                        let ptr = buffers[ch].mData!.assumingMemoryBound(to: Float.self)
+                        for i in 0..<frameCount { dstBase[i] += ptr[i] }
+                    }
+                    for i in 0..<frameCount { dstBase[i] *= invChannels }
+                }
+                return true
+            } else {
+                guard !buffers.isEmpty,
+                      let raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Float>.size else {
+                    return false
+                }
+                let src = raw.assumingMemoryBound(to: Float.self)
+                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    if channels == 1 {
+                        memcpy(dstBase, src, frameCount * MemoryLayout<Float>.size)
+                    } else {
+                        for i in 0..<frameCount {
+                            var sum: Float = 0
+                            let base = i * channels
+                            for ch in 0..<channels { sum += src[base + ch] }
+                            dstBase[i] = sum * invChannels
+                        }
+                    }
+                }
+                return true
+            }
+        }
+
+        if isSignedInt && asbd.mBitsPerChannel == 16 {
+            let scale = invChannels / 32768.0
+            if isNonInterleaved {
+                guard buffers.count >= channels else { return false }
+                for ch in 0..<channels {
+                    guard buffers[ch].mData != nil,
+                          Int(buffers[ch].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size else {
+                        return false
+                    }
+                }
+                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        for ch in 0..<channels {
+                            let ptr = buffers[ch].mData!.assumingMemoryBound(to: Int16.self)
+                            sum += Float(ptr[i])
+                        }
+                        dstBase[i] = sum * scale
+                    }
+                }
+                return true
+            } else {
+                guard !buffers.isEmpty,
+                      let raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int16>.size else {
+                    return false
+                }
+                let src = raw.assumingMemoryBound(to: Int16.self)
+                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for ch in 0..<channels { sum += Float(src[base + ch]) }
+                        dstBase[i] = sum * scale
+                    }
+                }
+                return true
+            }
+        }
+
+        if isSignedInt && asbd.mBitsPerChannel == 32 {
+            let scale = invChannels / 2_147_483_648.0
+            if isNonInterleaved {
+                guard buffers.count >= channels else { return false }
+                for ch in 0..<channels {
+                    guard buffers[ch].mData != nil,
+                          Int(buffers[ch].mDataByteSize) >= frameCount * MemoryLayout<Int32>.size else {
+                        return false
+                    }
+                }
+                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        for ch in 0..<channels {
+                            let ptr = buffers[ch].mData!.assumingMemoryBound(to: Int32.self)
+                            sum += Float(ptr[i])
+                        }
+                        dstBase[i] = sum * scale
+                    }
+                }
+                return true
+            } else {
+                guard !buffers.isEmpty,
+                      let raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int32>.size else {
+                    return false
+                }
+                let src = raw.assumingMemoryBound(to: Int32.self)
+                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    for i in 0..<frameCount {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for ch in 0..<channels { sum += Float(src[base + ch]) }
+                        dstBase[i] = sum * scale
+                    }
+                }
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func renderMonoSlices(audioUnit au: AudioUnit, frameCount: Int) -> Bool {
+        if monoOutputBuffer.count < frameCount {
+            monoOutputBuffer = [Float](repeating: 0, count: frameCount)
+        }
+        let maxSlice = Int(Self.maxFramesPerSlice)
+        var offset = 0
+        while offset < frameCount {
+            let sliceCount = min(maxSlice, frameCount - offset)
+            let status: OSStatus = monoInputBuffer.withUnsafeBufferPointer { inBuf in
+                guard let inBase = inBuf.baseAddress else { return kAudio_ParamError }
+                activeInputPointer = inBase.advanced(by: offset)
+                activeInputFrameCount = sliceCount
+                defer {
+                    activeInputPointer = nil
+                    activeInputFrameCount = 0
+                }
+                var flags: AudioUnitRenderActionFlags = []
+                var timestamp = AudioTimeStamp()
+                timestamp.mFlags = .sampleTimeValid
+                timestamp.mSampleTime = renderedSampleTime
+                return sliceOutputBuffer.withUnsafeMutableBytes { outRaw in
+                    var outABL = AudioBufferList(
+                        mNumberBuffers: 1,
+                        mBuffers: AudioBuffer(
+                            mNumberChannels: 1,
+                            mDataByteSize: UInt32(sliceCount * MemoryLayout<Float>.size),
+                            mData: outRaw.baseAddress
+                        )
+                    )
+                    return AudioUnitRender(au, &flags, &timestamp, 0, UInt32(sliceCount), &outABL)
+                }
+            }
+            guard status == noErr else { return false }
+            monoOutputBuffer.withUnsafeMutableBufferPointer { dst in
+                sliceOutputBuffer.withUnsafeBufferPointer { src in
+                    if let dstBase = dst.baseAddress, let srcBase = src.baseAddress {
+                        memcpy(dstBase.advanced(by: offset), srcBase, sliceCount * MemoryLayout<Float>.size)
+                    }
+                }
+            }
+            renderedSampleTime += Float64(sliceCount)
+            offset += sliceCount
+        }
+        return true
+    }
+
+    private func makeMonoFloatSampleBuffer(
+        frameCount: Int,
+        presentationTime: CMTime,
+        formatDescription: CMAudioFormatDescription
+    ) -> CMSampleBuffer? {
+        let byteCount = frameCount * MemoryLayout<Float>.size
+        var blockBuffer: CMBlockBuffer?
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        )
+        guard allocStatus == kCMBlockBufferNoErr, let blockBuffer else { return nil }
+
+        let copyStatus = monoOutputBuffer.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: byteCount
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        var sampleBuffer: CMSampleBuffer?
+        let createStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: formatDescription,
+            sampleCount: frameCount,
+            presentationTimeStamp: presentationTime,
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        return (createStatus == noErr) ? sampleBuffer : nil
+    }
+}
 
 // MARK: - RecordingAssetWriter (Color-Managed AVAssetWriter Pipeline)
 
@@ -23,6 +955,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
     private let videoInput: AVAssetWriterInput
     private let systemAudioInput: AVAssetWriterInput?
     private let microphoneAudioInput: AVAssetWriterInput?
+    private let voiceIsolationProcessor: MicrophoneVoiceIsolationProcessor?
     private var cachedPixelBufferFormatDescription: CMVideoFormatDescription?
 
     nonisolated(unsafe) private static let frameStatusCFKey: CFString = SCStreamFrameInfo.status.rawValue as CFString
@@ -50,6 +983,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
         encodingSpec: RecordingVideoEncodingSpec,
         captureSystemAudio: Bool,
         captureMicrophone: Bool,
+        enableMicrophoneVoiceIsolation: Bool = true,
         onFailure: (@Sendable (Error) -> Void)? = nil
     ) throws {
         self.outputURL = outputURL
@@ -140,6 +1074,9 @@ final class RecordingAssetWriter: @unchecked Sendable {
         self.videoInput = vInput
         self.systemAudioInput = sysInput
         self.microphoneAudioInput = micInput
+        self.voiceIsolationProcessor = (micInput != nil && enableMicrophoneVoiceIsolation)
+            ? MicrophoneVoiceIsolationProcessor()
+            : nil
     }
 
     func start() throws {
@@ -289,6 +1226,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
                         return
                     }
 
+                    flushMicrophoneVoiceIsolationTailOnQueue()
                     videoInput.markAsFinished()
                     systemAudioInput?.markAsFinished()
                     microphoneAudioInput?.markAsFinished()
@@ -461,23 +1399,41 @@ final class RecordingAssetWriter: @unchecked Sendable {
             return
         }
         guard CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isValid, !pts.isIndefinite else { return }
-        // Never append audio earlier than the initial video session timestamp.
-        guard CMTimeCompare(pts, firstVideoPTS) >= 0 else { return }
+        let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard rawPTS.isValid, !rawPTS.isIndefinite else { return }
+        // Never feed audio captured before the initial video session timestamp.
+        guard CMTimeCompare(rawPTS, firstVideoPTS) >= 0 else { return }
+
+        let bufferToAppend: CMSampleBuffer
+        if isMicrophone, let processor = voiceIsolationProcessor {
+            if AVCaptureDevice.activeMicrophoneMode == .voiceIsolation {
+                // macOS Control Center Voice Isolation is already active on this route; avoid double-processing.
+                processor.noteBypassedForSystemVoiceIsolation()
+                bufferToAppend = sampleBuffer
+            } else {
+                bufferToAppend = processor.process(sampleBuffer)
+            }
+        } else {
+            bufferToAppend = sampleBuffer
+        }
+
+        let effectivePTS = CMSampleBufferGetPresentationTimeStamp(bufferToAppend)
+        guard effectivePTS.isValid, !effectivePTS.isIndefinite else { return }
+        // Initial ~92ms latency-compensated priming buffers fall before `firstVideoPTS` and are skipped cleanly.
+        guard CMTimeCompare(effectivePTS, firstVideoPTS) >= 0 else { return }
 
         let lastPTS = isMicrophone ? lastMicrophoneAudioPTS : lastSystemAudioPTS
-        if lastPTS.isValid, CMTimeCompare(pts, lastPTS) <= 0 {
+        if lastPTS.isValid, CMTimeCompare(effectivePTS, lastPTS) <= 0 {
             return
         }
 
         guard input.isReadyForMoreMediaData else { return }
 
-        if input.append(sampleBuffer) {
+        if input.append(bufferToAppend) {
             if isMicrophone {
-                lastMicrophoneAudioPTS = pts
+                lastMicrophoneAudioPTS = effectivePTS
             } else {
-                lastSystemAudioPTS = pts
+                lastSystemAudioPTS = effectivePTS
             }
         } else if assetWriter.status != .writing || assetWriter.error != nil {
             let err = assetWriter.error ?? NSError(
@@ -486,6 +1442,26 @@ final class RecordingAssetWriter: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "Failed to append audio samples to recording."]
             )
             transitionToFailedOnQueue(err)
+        }
+    }
+
+    private func flushMicrophoneVoiceIsolationTailOnQueue() {
+        guard let micInput = microphoneAudioInput,
+              let processor = voiceIsolationProcessor,
+              hasStartedSession,
+              assetWriter.status == .writing,
+              micInput.isReadyForMoreMediaData,
+              let tailBuffer = processor.flushTail() else {
+            return
+        }
+        let tailPTS = CMSampleBufferGetPresentationTimeStamp(tailBuffer)
+        guard tailPTS.isValid, !tailPTS.isIndefinite,
+              CMTimeCompare(tailPTS, firstVideoPTS) >= 0,
+              (!lastMicrophoneAudioPTS.isValid || CMTimeCompare(tailPTS, lastMicrophoneAudioPTS) > 0) else {
+            return
+        }
+        if micInput.append(tailBuffer) {
+            lastMicrophoneAudioPTS = tailPTS
         }
     }
 }
@@ -805,7 +1781,31 @@ final class ScreenRecordingManager {
         )
         currentRecordingURL = outputURL
 
-        // 8. Build color-managed AVAssetWriter pipeline with explicit NCLC color tags + 10-bit HEVC Main10.
+        // 8. Ensure the selected microphone input is unmuted and at high volume before starting capture.
+        let resolvedMicDeviceID: String? = {
+            guard useMicrophone,
+                  let micID = configuration.microphoneDeviceID,
+                  !micID.isEmpty,
+                  AVCaptureDevice(uniqueID: micID) != nil else {
+                return nil
+            }
+            return micID
+        }()
+        var micVolumeLog = "skipped"
+        if useMicrophone && configuration.autoBoostMicrophoneVolume {
+            let prep = await Task.detached(priority: .userInitiated) {
+                MicrophoneInputVolumeController.ensureHighInputVolume(deviceUID: resolvedMicDeviceID)
+            }.value
+            guard self.sessionGeneration == expectedGen, self.state == .starting else {
+                restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
+                return
+            }
+            let prevStr = prep.previousVolume.map { String(format: "%.2f", $0) } ?? "n/a"
+            let appliedStr = prep.appliedVolume.map { String(format: "%.2f", $0) } ?? "n/a"
+            micVolumeLog = "dev=\(prep.deviceID)(\(prevStr)->\(appliedStr),adjusted=\(prep.didAdjustVolume),unmuted=\(prep.unmuted))"
+        }
+
+        // 9. Build color-managed AVAssetWriter pipeline with explicit NCLC color tags + 10-bit HEVC Main10.
         let encodingSpec = RecordingVideoEncodingSpec(
             pixelSize: pixelSize,
             frameRate: configuration.frameRate.framesPerSecond,
@@ -823,6 +1823,7 @@ final class ScreenRecordingManager {
                 encodingSpec: encodingSpec,
                 captureSystemAudio: configuration.captureSystemAudio,
                 captureMicrophone: useMicrophone,
+                enableMicrophoneVoiceIsolation: configuration.enableMicrophoneVoiceIsolation,
                 onFailure: { [weak self] error in
                     Task { @MainActor [weak self] in
                         await self?.handleWriterFailure(error: error, generation: expectedGen)
@@ -868,10 +1869,7 @@ final class ScreenRecordingManager {
         streamConfig.capturesAudio = configuration.captureSystemAudio
         streamConfig.excludesCurrentProcessAudio = true
         streamConfig.captureMicrophone = useMicrophone
-        if useMicrophone,
-           let micID = configuration.microphoneDeviceID,
-           !micID.isEmpty,
-           AVCaptureDevice(uniqueID: micID) != nil {
+        if useMicrophone, let micID = resolvedMicDeviceID {
             streamConfig.microphoneCaptureDeviceID = micID
         }
 
@@ -920,7 +1918,7 @@ final class ScreenRecordingManager {
         DiagnosticLogger.shared.log(
             "recording",
             "start",
-            details: "display=\(targetDisplay.displayID) size=\(pixelSize.label) scale=\(scaleFactor) fps=\(configuration.frameRate.framesPerSecond) codec=\(configuration.codec.rawValue) bitDepth=\(bitLabel) color=\(configuration.colorProfile.rawValue) cq=\(encodingSpec.constantQualityFactor) gop=\(RecordingVideoEncodingSpec.maxKeyFrameIntervalDurationSeconds)s bframes=true sysAudio=\(configuration.captureSystemAudio) mic=\(useMicrophone)"
+            details: "display=\(targetDisplay.displayID) size=\(pixelSize.label) scale=\(scaleFactor) fps=\(configuration.frameRate.framesPerSecond) codec=\(configuration.codec.rawValue) bitDepth=\(bitLabel) color=\(configuration.colorProfile.rawValue) cq=\(encodingSpec.constantQualityFactor) gop=\(RecordingVideoEncodingSpec.maxKeyFrameIntervalDurationSeconds)s bframes=true sysAudio=\(configuration.captureSystemAudio) mic=\(useMicrophone) micVol=\(micVolumeLog) voiceIsolation=\(useMicrophone && configuration.enableMicrophoneVoiceIsolation) sysMicMode=\(AVCaptureDevice.activeMicrophoneMode.rawValue)"
         )
 
         let startedAt = Date()

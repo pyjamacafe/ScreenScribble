@@ -438,6 +438,291 @@ struct ScreenRecordingTests {
         #expect(gestureDefault == false)
     }
 
+    @Test @MainActor func `microphone auto-boost and voice isolation default to enabled and persist`() {
+        let suiteName = "com.screenscribble.tests.micaudio.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        #expect(state.recordingAutoBoostMicVolume == true)
+        #expect(state.recordingMicrophoneVoiceIsolation == true)
+
+        let defaultSnapshot = state.recordingConfigurationSnapshot()
+        #expect(defaultSnapshot.autoBoostMicrophoneVolume == true)
+        #expect(defaultSnapshot.enableMicrophoneVoiceIsolation == true)
+
+        state.recordingAutoBoostMicVolume = false
+        state.recordingMicrophoneVoiceIsolation = false
+
+        let reloaded = SessionState(defaults: defaults)
+        #expect(reloaded.recordingAutoBoostMicVolume == false)
+        #expect(reloaded.recordingMicrophoneVoiceIsolation == false)
+        let snapshot = reloaded.recordingConfigurationSnapshot()
+        #expect(snapshot.autoBoostMicrophoneVolume == false)
+        #expect(snapshot.enableMicrophoneVoiceIsolation == false)
+    }
+
+    @Test func `MicrophoneInputVolumeController resolves default input and boosts volume without lowering`() {
+        let defaultID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: nil)
+        let fallbackID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: "non-existent-mic-uid-\(UUID().uuidString)")
+        #expect(fallbackID == defaultID)
+
+        // Safely verify boost-only behavior if the host has a settable software input volume, restoring immediately.
+        guard defaultID != 0,
+              let originalVolume = MicrophoneInputVolumeController.currentInputVolume(deviceID: defaultID) else {
+            return
+        }
+        defer {
+            _ = MicrophoneInputVolumeController.setInputVolume(deviceID: defaultID, volume: originalVolume)
+        }
+
+        if MicrophoneInputVolumeController.setInputVolume(deviceID: defaultID, volume: 0.35) {
+            let result = MicrophoneInputVolumeController.ensureHighInputVolume(deviceUID: nil, targetVolume: 1.0)
+            #expect(result.deviceID == defaultID)
+            #expect(result.didAdjustVolume == true)
+            #expect((result.appliedVolume ?? 0) >= 0.99)
+
+            // Calling with a lower target must never lower an already-higher input volume.
+            let noLower = MicrophoneInputVolumeController.ensureHighInputVolume(deviceUID: nil, targetVolume: 0.50)
+            #expect(noLower.didAdjustVolume == false)
+            #expect((noLower.appliedVolume ?? 0) >= 0.99)
+        }
+    }
+
+    @Test func `MicrophoneVoiceIsolationProcessor attenuates non-voice tone, compensates PTS, and flushes tail`() throws {
+        // 1. 48 kHz mono Float32 steady sine wave (non-voice)
+        let processor = MicrophoneVoiceIsolationProcessor()
+        let sampleRate = 48_000.0
+        let framesPerChunk = 960
+        var lastCompensatedPTS: CMTime = .invalid
+        var steadyStatePeak: Float = 0
+
+        for step in 0..<30 {
+            let inputPTS = CMTime(value: CMTimeValue(step * framesPerChunk), timescale: 48_000)
+            let sample = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: sampleRate,
+                frameCount: framesPerChunk,
+                presentationTime: inputPTS,
+                generator: { i in sin(Float(step * framesPerChunk + i) * 0.04) * 0.25 }
+            )
+            let processed = processor.process(sample)
+            #expect(CMSampleBufferGetNumSamples(processed) == framesPerChunk)
+            let outPTS = CMSampleBufferGetPresentationTimeStamp(processed)
+            if processor.latencySeconds > 0.01 {
+                let delta = CMTimeGetSeconds(CMTimeSubtract(inputPTS, outPTS))
+                #expect(abs(delta - processor.latencySeconds) < 0.002)
+            }
+            if lastCompensatedPTS.isValid {
+                #expect(CMTimeCompare(outPTS, lastCompensatedPTS) > 0)
+            }
+            lastCompensatedPTS = outPTS
+            if step >= 15 {
+                steadyStatePeak = max(steadyStatePeak, maxAbsMonoFloat(in: processed))
+            }
+        }
+        #expect(processor.latencySeconds > 0.01)
+        #expect(steadyStatePeak < 0.05, "Expected AUSoundIsolation to heavily attenuate non-voice sine wave, got peak \(steadyStatePeak)")
+
+        let tail = try #require(processor.flushTail())
+        #expect(CMSampleBufferGetNumSamples(tail) > 0)
+        #expect(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(tail), lastCompensatedPTS) > 0)
+
+        // 2. 48 kHz interleaved stereo Int16 PCM converts and renders cleanly without failure
+        let int16Processor = MicrophoneVoiceIsolationProcessor()
+        let int16Sample = try makeInterleavedStereoInt16SampleBuffer(
+            sampleRate: sampleRate,
+            frameCount: framesPerChunk,
+            presentationTime: CMTime(value: 0, timescale: 48_000)
+        )
+        let processedInt16 = int16Processor.process(int16Sample)
+        #expect(CMSampleBufferGetNumSamples(processedInt16) == framesPerChunk)
+        #expect(int16Processor.latencySeconds > 0.01)
+    }
+
+    @Test func `AVAssetWriter encodes video plus voice-isolated mono AAC microphone track`() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-mic-iso-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("mic_isolated.mov")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .h264,
+            colorProfile: .rec709,
+            quality: .standard,
+            use10BitHEVC: false
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mov,
+            encodingSpec: spec,
+            captureSystemAudio: false,
+            captureMicrophone: true,
+            enableMicrophoneVoiceIsolation: true
+        )
+        try writer.start()
+
+        // Interleave 12 video frames (0.4s @ 30fps) with 20 microphone packets (0.4s @ 48kHz, 960 frames each)
+        // mirroring real-time SCStream delivery so AVAssetWriter's multi-track interleaver stays ready.
+        var appendedVideoFrames = 0
+        var micStep = 0
+        for index in 0..<12 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            let videoPTS = CMTime(value: CMTimeValue(index), timescale: 30)
+            if writer.appendPixelBuffer(pb, presentationTime: videoPTS) {
+                appendedVideoFrames += 1
+            }
+            let targetMicStep = min(20, ((index + 1) * 20 + 11) / 12)
+            while micStep < targetMicStep {
+                let micPTS = CMTime(value: CMTimeValue(micStep * 960), timescale: 48_000)
+                let micSample = try makeMonoFloatAudioSampleBuffer(
+                    sampleRate: 48_000,
+                    frameCount: 960,
+                    presentationTime: micPTS,
+                    generator: { i in sin(Float(micStep * 960 + i) * 0.05) * 0.2 }
+                )
+                writer.writerQueue.sync {
+                    writer.appendStreamSampleBuffer(micSample, of: .microphone)
+                }
+                micStep += 1
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(appendedVideoFrames >= 6)
+
+        let savedURL = try await writer.finish().get()
+        let asset = AVURLAsset(url: savedURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(audioTracks.count == 1)
+        if let track = audioTracks.first {
+            let descs = try await track.load(.formatDescriptions)
+            #expect(!descs.isEmpty)
+            if let firstDesc = descs.first,
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(firstDesc)?.pointee {
+                #expect(asbd.mChannelsPerFrame == 1)
+                #expect(Int(asbd.mSampleRate.rounded()) == 48_000)
+            }
+        }
+    }
+
+    private func makeMonoFloatAudioSampleBuffer(
+        sampleRate: Double,
+        frameCount: Int,
+        presentationTime: CMTime,
+        generator: (Int) -> Float
+    ) throws -> CMSampleBuffer {
+        var samples = [Float](repeating: 0, count: frameCount)
+        for i in 0..<frameCount { samples[i] = generator(i) }
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        let byteCount = frameCount * MemoryLayout<Float>.size
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = samples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
+    }
+
+    private func makeInterleavedStereoInt16SampleBuffer(
+        sampleRate: Double,
+        frameCount: Int,
+        presentationTime: CMTime
+    ) throws -> CMSampleBuffer {
+        var samples = [Int16](repeating: 0, count: frameCount * 2)
+        for i in 0..<frameCount {
+            let v = Int16(sin(Float(i) * 0.04) * 4000)
+            samples[i * 2] = v
+            samples[i * 2 + 1] = v
+        }
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        let byteCount = samples.count * MemoryLayout<Int16>.size
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = samples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
+    }
+
+    private func maxAbsMonoFloat(in sampleBuffer: CMSampleBuffer) -> Float {
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return 0 }
+        var length = 0
+        var ptr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+              let ptr else {
+            return 0
+        }
+        let count = length / MemoryLayout<Float>.size
+        return ptr.withMemoryRebound(to: Float.self, capacity: count) { fPtr in
+            var peak: Float = 0
+            for i in 0..<count { peak = max(peak, abs(fPtr[i])) }
+            return peak
+        }
+    }
+
     private func makeSyntheticPixelBuffer(width: Int, height: Int, pixelFormat: OSType) throws -> CVPixelBuffer {
         var pixelBuffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [
