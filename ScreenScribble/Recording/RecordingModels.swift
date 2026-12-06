@@ -276,7 +276,8 @@ struct RecordingVideoEncodingSpec: Sendable {
             AVVideoExpectedSourceFrameRateKey: frameRate,
             AVVideoMaxKeyFrameIntervalDurationKey: Self.maxKeyFrameIntervalDurationSeconds,
             AVVideoAllowFrameReorderingKey: true,
-            AVVideoProfileLevelKey: profileLevel as String
+            AVVideoProfileLevelKey: profileLevel as String,
+            kVTCompressionPropertyKey_RealTime as String: true
         ]
 
         if useConstantQuality {

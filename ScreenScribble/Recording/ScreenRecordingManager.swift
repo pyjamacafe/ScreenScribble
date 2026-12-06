@@ -21,9 +21,11 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
     private let assetWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
-    private let pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor
     private let systemAudioInput: AVAssetWriterInput?
     private let microphoneAudioInput: AVAssetWriterInput?
+    private var cachedPixelBufferFormatDescription: CMVideoFormatDescription?
+
+    nonisolated(unsafe) private static let frameStatusCFKey: CFString = SCStreamFrameInfo.status.rawValue as CFString
 
     private enum WriterState {
         case idle
@@ -52,7 +54,11 @@ final class RecordingAssetWriter: @unchecked Sendable {
     ) throws {
         self.outputURL = outputURL
         self.encodingSpec = encodingSpec
-        self.writerQueue = DispatchQueue(label: "com.screenscribble.recording.writer", qos: .userInitiated)
+        self.writerQueue = DispatchQueue(
+            label: "com.screenscribble.recording.writer",
+            qos: .userInitiated,
+            autoreleaseFrequency: .workItem
+        )
         self.onFailure = onFailure
 
         // Ensure clean target path.
@@ -85,17 +91,6 @@ final class RecordingAssetWriter: @unchecked Sendable {
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         vInput.expectsMediaDataInRealTime = true
 
-        let sourcePixelBufferAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(encodingSpec.capturePixelFormat),
-            kCVPixelBufferWidthKey as String: encodingSpec.pixelSize.width,
-            kCVPixelBufferHeightKey as String: encodingSpec.pixelSize.height,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
-        ]
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: vInput,
-            sourcePixelBufferAttributes: sourcePixelBufferAttrs
-        )
-
         guard writer.canAdd(vInput) else {
             throw NSError(
                 domain: "com.screenscribble.recording",
@@ -105,16 +100,25 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
         writer.add(vInput)
 
-        let audioSettings: [String: Any] = [
+        let systemAudioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 48_000,
             AVNumberOfChannelsKey: 2,
             AVEncoderBitRateKey: 192_000
         ]
 
+        // Voice microphones are typically mono; encoding 1 channel cuts software AAC CPU roughly in half
+        // with identical spoken-voice fidelity while keeping system audio full stereo.
+        let microphoneAudioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 128_000
+        ]
+
         var sysInput: AVAssetWriterInput?
         if captureSystemAudio {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: systemAudioSettings)
             input.expectsMediaDataInRealTime = true
             if writer.canAdd(input) {
                 writer.add(input)
@@ -124,7 +128,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
         var micInput: AVAssetWriterInput?
         if captureMicrophone {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: microphoneAudioSettings)
             input.expectsMediaDataInRealTime = true
             if writer.canAdd(input) {
                 writer.add(input)
@@ -134,7 +138,6 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
         self.assetWriter = writer
         self.videoInput = vInput
-        self.pixelBufferAdaptor = adaptor
         self.systemAudioInput = sysInput
         self.microphoneAudioInput = micInput
     }
@@ -331,22 +334,42 @@ final class RecordingAssetWriter: @unchecked Sendable {
         handler?(error)
     }
 
-    private func appendScreenSampleBufferOnQueue(_ sampleBuffer: CMSampleBuffer) {
-        // ScreenCaptureKit delivers idle/blank status buffers with no pixel data; skip anything other than `.complete`.
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let firstAttachment = attachments.first,
-              let rawStatus = firstAttachment[.status] as? Int,
-              let status = SCFrameStatus(rawValue: rawStatus),
-              status == .complete else {
-            return
+    /// Zero-allocation CoreFoundation lookup checking `SCStreamFrameInfo.status == .complete`,
+    /// avoiding Swift `Array`/`Dictionary` bridging (`as? [[SCStreamFrameInfo: Any]]`) on every frame.
+    static func isCompleteScreenFrame(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+              CFArrayGetCount(attachments) > 0,
+              let rawDict = CFArrayGetValueAtIndex(attachments, 0) else {
+            return false
         }
-
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        _ = appendPixelBufferOnQueue(pixelBuffer, presentationTime: pts)
+        let dict = Unmanaged<CFDictionary>.fromOpaque(rawDict).takeUnretainedValue()
+        let keyPtr = Unmanaged.passUnretained(Self.frameStatusCFKey).toOpaque()
+        guard let rawVal = CFDictionaryGetValue(dict, keyPtr) else {
+            return false
+        }
+        let valueRef = Unmanaged<CFTypeRef>.fromOpaque(rawVal).takeUnretainedValue()
+        guard CFGetTypeID(valueRef) == CFNumberGetTypeID() else { return false }
+        let cfNum = Unmanaged<CFNumber>.fromOpaque(rawVal).takeUnretainedValue()
+        var statusValue: Int = -1
+        guard CFNumberGetValue(cfNum, .nsIntegerType, &statusValue) else {
+            return false
+        }
+        return statusValue == SCFrameStatus.complete.rawValue
     }
 
-    private func appendPixelBufferOnQueue(_ pixelBuffer: CVPixelBuffer, presentationTime pts: CMTime) -> Bool {
+    private func appendScreenSampleBufferOnQueue(_ sampleBuffer: CMSampleBuffer) {
+        // ScreenCaptureKit delivers idle/blank status buffers with no pixel data; skip anything other than `.complete`.
+        guard Self.isCompleteScreenFrame(sampleBuffer) else { return }
+        guard CMSampleBufferIsValid(sampleBuffer),
+              CMSampleBufferDataIsReady(sampleBuffer),
+              CMSampleBufferGetImageBuffer(sampleBuffer) != nil else {
+            return
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        _ = appendVideoSampleBufferOnQueue(sampleBuffer, presentationTime: pts)
+    }
+
+    private func appendVideoSampleBufferOnQueue(_ sampleBuffer: CMSampleBuffer, presentationTime pts: CMTime) -> Bool {
         guard case .writing = writerState else { return false }
         guard pts.isValid, !pts.isIndefinite else { return false }
         guard assetWriter.status == .writing else {
@@ -372,7 +395,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
             hasStartedSession = true
         }
 
-        let appended = pixelBufferAdaptor.append(pixelBuffer, withPresentationTime: pts)
+        let appended = videoInput.append(sampleBuffer)
         if appended {
             lastVideoPTS = pts
             writtenVideoFrames += 1
@@ -385,6 +408,40 @@ final class RecordingAssetWriter: @unchecked Sendable {
             transitionToFailedOnQueue(err)
         }
         return appended
+    }
+
+    private func appendPixelBufferOnQueue(_ pixelBuffer: CVPixelBuffer, presentationTime pts: CMTime) -> Bool {
+        let formatDescription: CMVideoFormatDescription
+        if let cached = cachedPixelBufferFormatDescription,
+           CMVideoFormatDescriptionMatchesImageBuffer(cached, imageBuffer: pixelBuffer) {
+            formatDescription = cached
+        } else {
+            var created: CMVideoFormatDescription?
+            let status = CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &created
+            )
+            guard status == noErr, let created else { return false }
+            cachedPixelBufferFormatDescription = created
+            formatDescription = created
+        }
+
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let createStatus = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: formatDescription,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard createStatus == noErr, let sampleBuffer else { return false }
+        return appendVideoSampleBufferOnQueue(sampleBuffer, presentationTime: pts)
     }
 
     private func appendAudioSampleBufferOnQueue(

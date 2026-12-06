@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 ScreenScribble. All rights reserved.</string>
+	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>ScreenScribble uses the camera only when Camera Overlay is enabled to display a floating presenter video feed on screen.</string>
 	<key>NSMicrophoneUsageDescription</key>

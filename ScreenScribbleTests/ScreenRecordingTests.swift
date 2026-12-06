@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import ScreenCaptureKit
 import Testing
 import VideoToolbox
 @testable import ScreenScribble
@@ -66,6 +67,7 @@ struct ScreenRecordingTests {
         #expect(compression?[kVTCompressionPropertyKey_ConstantQualityFactor as String] as? Double == 0.75)
         #expect(compression?[AVVideoAllowFrameReorderingKey] as? Bool == true)
         #expect(compression?[AVVideoMaxKeyFrameIntervalDurationKey] as? Double == 8.0)
+        #expect(compression?[kVTCompressionPropertyKey_RealTime as String] as? Bool == true)
         #expect(compression?[AVVideoAverageBitRateKey] == nil)
 
         let specStudio = RecordingVideoEncodingSpec(
@@ -376,6 +378,64 @@ struct ScreenRecordingTests {
         if case .success = first { Issue.record("Expected first finish() without frames to fail") }
         if case .success = second { Issue.record("Expected second concurrent finish() without frames to fail") }
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func `isCompleteScreenFrame filters complete vs idle buffers without Swift bridging and RealTime settings apply`() throws {
+        let pb = try makeSyntheticPixelBuffer(width: 64, height: 64, pixelFormat: kCVPixelFormatType_32BGRA)
+        var fmt: CMVideoFormatDescription?
+        #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &fmt) == noErr)
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+
+        func makeSample(status: SCFrameStatus?) throws -> CMSampleBuffer {
+            var sb: CMSampleBuffer?
+            let err = CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescription: fmt!,
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            )
+            #expect(err == noErr)
+            let sample = sb!
+            if let status,
+               let arr = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+               CFArrayGetCount(arr) > 0,
+               let raw = CFArrayGetValueAtIndex(arr, 0) {
+                let dict = Unmanaged<CFMutableDictionary>.fromOpaque(raw).takeUnretainedValue()
+                var val = status.rawValue
+                let num = CFNumberCreate(kCFAllocatorDefault, .nsIntegerType, &val)
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(SCStreamFrameInfo.status.rawValue as CFString).toOpaque(),
+                    Unmanaged.passUnretained(num!).toOpaque()
+                )
+            }
+            return sample
+        }
+
+        #expect(RecordingAssetWriter.isCompleteScreenFrame(try makeSample(status: .complete)) == true)
+        #expect(RecordingAssetWriter.isCompleteScreenFrame(try makeSample(status: .idle)) == false)
+        #expect(RecordingAssetWriter.isCompleteScreenFrame(try makeSample(status: .blank)) == false)
+        #expect(RecordingAssetWriter.isCompleteScreenFrame(try makeSample(status: nil)) == false)
+
+        // Confirm ConstantQualityFactor + RealTime: true is accepted directly by AVAssetWriter for 10-bit HEVC.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-rt-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = try AVAssetWriter(outputURL: dir.appendingPathComponent("probe.mov"), fileType: .mov)
+        let hevcSpec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 2560, height: 1440),
+            frameRate: 60,
+            codec: .hevc,
+            colorProfile: .displayP3,
+            quality: .high,
+            use10BitHEVC: true
+        )
+        #expect(writer.canApply(outputSettings: hevcSpec.makeAVVideoOutputSettings(useConstantQuality: true), forMediaType: .video) == true)
+
+        // Confirm Info.plist disables automatic camera reaction hand-gesture ML by default.
+        let gestureDefault = Bundle.main.object(forInfoDictionaryKey: "NSCameraReactionEffectGesturesEnabledDefault") as? Bool
+        #expect(gestureDefault == false)
     }
 
     private func makeSyntheticPixelBuffer(width: Int, height: Int, pixelFormat: OSType) throws -> CVPixelBuffer {
