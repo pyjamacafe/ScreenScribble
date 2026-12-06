@@ -789,8 +789,11 @@ final class SessionState {
         static let recordingMicrophoneVoiceIsolation = "recordingMicrophoneVoiceIsolation"
         static let recordingShowCursor = "recordingShowCursor"
         static let recordingHideToolbar = "recordingHideToolbar"
+        static let recordingAutoHideMenuBar = "recordingAutoHideMenuBar"
+        static let recordingAutoHideDock = "recordingAutoHideDock"
         static let recordingRevealOnFinish = "recordingRevealOnFinish"
         static let recordingAutoEnable720pHiDPI = "recordingAutoEnable720pHiDPI"
+        static let hasUsedScreenRecording = "hasUsedScreenRecording"
     }
 
     private static let jsonEncoder = JSONEncoder()
@@ -1357,6 +1360,14 @@ final class SessionState {
     }
 
     /// Automatically unmutes and raises the selected microphone input volume to high (100%) before recording starts.
+    /// Tracks whether the user has previously used or granted Screen Recording so post-update ad-hoc
+    /// permission re-registration only prompts recording users (never annotation-only users).
+    var hasUsedScreenRecording: Bool {
+        didSet {
+            defaults.set(hasUsedScreenRecording, forKey: DefaultsKey.hasUsedScreenRecording)
+        }
+    }
+
     var recordingAutoBoostMicVolume: Bool {
         didSet {
             defaults.set(recordingAutoBoostMicVolume, forKey: DefaultsKey.recordingAutoBoostMicVolume)
@@ -1380,6 +1391,20 @@ final class SessionState {
     var recordingHideToolbar: Bool {
         didSet {
             defaults.set(recordingHideToolbar, forKey: DefaultsKey.recordingHideToolbar)
+        }
+    }
+
+    /// Automatically enables macOS menu bar auto-hide when recording starts and restores the prior state on stop.
+    var recordingAutoHideMenuBar: Bool {
+        didSet {
+            defaults.set(recordingAutoHideMenuBar, forKey: DefaultsKey.recordingAutoHideMenuBar)
+        }
+    }
+
+    /// Automatically enables macOS Dock auto-hide when recording starts and restores the prior state on stop.
+    var recordingAutoHideDock: Bool {
+        didSet {
+            defaults.set(recordingAutoHideDock, forKey: DefaultsKey.recordingAutoHideDock)
         }
     }
 
@@ -1677,6 +1702,7 @@ final class SessionState {
         } else {
             self.recordSystemAudio = true
         }
+        self.hasUsedScreenRecording = defaults.bool(forKey: DefaultsKey.hasUsedScreenRecording)
         self.recordMicrophone = defaults.bool(forKey: DefaultsKey.recordMicrophone)
         self.selectedMicrophoneID = defaults.string(forKey: DefaultsKey.selectedMicrophoneID) ?? ""
         if defaults.object(forKey: DefaultsKey.recordingAutoBoostMicVolume) != nil {
@@ -1699,6 +1725,8 @@ final class SessionState {
         } else {
             self.recordingHideToolbar = true
         }
+        self.recordingAutoHideMenuBar = defaults.bool(forKey: DefaultsKey.recordingAutoHideMenuBar)
+        self.recordingAutoHideDock = defaults.bool(forKey: DefaultsKey.recordingAutoHideDock)
         if defaults.object(forKey: DefaultsKey.recordingRevealOnFinish) != nil {
             self.recordingRevealOnFinish = defaults.bool(forKey: DefaultsKey.recordingRevealOnFinish)
         } else {
@@ -2217,6 +2245,8 @@ final class SessionState {
             enableMicrophoneVoiceIsolation: recordingMicrophoneVoiceIsolation,
             showCursor: recordingShowCursor,
             hideToolbar: recordingHideToolbar,
+            autoHideMenuBar: recordingAutoHideMenuBar,
+            autoHideDock: recordingAutoHideDock,
             revealOnFinish: recordingRevealOnFinish,
             autoEnable720pHiDPIVirtualScreen: recordingAutoEnable720pHiDPI,
             virtualDisplayAutoMirror: virtualDisplayAutoMirror

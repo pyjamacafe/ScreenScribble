@@ -664,6 +664,22 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 action: { [state] in state.recordingHideToolbar.toggle() }
             ))
 
+            submenu.addItem(makeItem(
+                title: "Auto-Hide Menu Bar",
+                symbol: "menubar.arrow.up.rectangle",
+                isOn: state.recordingAutoHideMenuBar,
+                isEnabled: !locked,
+                action: { [state] in state.recordingAutoHideMenuBar.toggle() }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Auto-Hide Dock",
+                symbol: "dock.arrow.down.rectangle",
+                isOn: state.recordingAutoHideDock,
+                isEnabled: !locked,
+                action: { [state] in state.recordingAutoHideDock.toggle() }
+            ))
+
             submenu.addItem(.separator())
 
             if recManager.lastRecordingURL != nil {

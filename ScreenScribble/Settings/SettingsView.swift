@@ -2090,6 +2090,7 @@ private struct RecordingSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var recordingManager: ScreenRecordingManager
     @State private var isResettingTCC = false
+    @State private var didCopyResetCommand = false
 
     private var isLocked: Bool {
         recordingManager.isRecording || recordingManager.isBusy
@@ -2338,6 +2339,26 @@ private struct RecordingSettingsPane: View {
                     )
                 }
                 .disabled(isLocked)
+
+                Toggle(isOn: $state.recordingAutoHideMenuBar) {
+                    SettingsRowLabel(
+                        title: "Auto-Hide Menu Bar",
+                        subtitle: "Hides the macOS menu bar when recording starts and restores your prior setting when recording stops.",
+                        symbol: "menubar.arrow.up.rectangle",
+                        color: .indigo
+                    )
+                }
+                .disabled(isLocked)
+
+                Toggle(isOn: $state.recordingAutoHideDock) {
+                    SettingsRowLabel(
+                        title: "Auto-Hide Dock",
+                        subtitle: "Hides the macOS Dock when recording starts and restores your prior setting when recording stops.",
+                        symbol: "dock.arrow.down.rectangle",
+                        color: .indigo
+                    )
+                }
+                .disabled(isLocked)
             }
 
             Section("Output Folder") {
@@ -2383,23 +2404,27 @@ private struct RecordingSettingsPane: View {
             Section("Permissions") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        SettingsRowLabel(
-                            title: "Screen & System Audio Recording",
-                            subtitle: recordingManager.hasScreenRecordingPermission
-                                ? "Granted — ready to capture your display and desktop audio."
-                                : "Requested only when you start recording (never needed for annotations or OBS).",
-                            symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
-                            color: recordingManager.hasScreenRecordingPermission ? .green : .orange
-                        )
+                        HStack(alignment: .top, spacing: 10) {
+                            SettingsIconBadge(
+                                symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
+                                color: recordingManager.hasScreenRecordingPermission ? .green : .orange
+                            )
+                            .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Screen & System Audio Recording")
+                                Text(
+                                    recordingManager.hasScreenRecordingPermission
+                                        ? "Granted — ready to capture your display and desktop audio."
+                                        : "Enable ScreenScribble in Screen & System Audio Recording to use built-in recording."
+                                )
+                                .font(.caption)
+                                .foregroundStyle(recordingManager.hasScreenRecordingPermission ? Color.green : Color.orange)
+                            }
+                        }
                         Spacer()
                         if recordingManager.hasScreenRecordingPermission {
                             Image(systemName: "checkmark.seal.fill")
                                 .foregroundStyle(.green)
-                        } else {
-                            Button("Open Settings…") {
-                                recordingManager.openScreenRecordingSettings()
-                            }
-                            .controlSize(.small)
                         }
                     }
 
@@ -2407,6 +2432,68 @@ private struct RecordingSettingsPane: View {
                         whyNeeded: "macOS requires this permission so ScreenScribble's built-in recorder can capture pixels from your screen (including annotations, keystrokes, and camera overlays) and save desktop/app audio to video.",
                         ifNotGranted: "Built-in Screen Recording cannot start. Annotations, Whiteboard, Keystrokes, Camera Overlays, and Virtual Screen (including recording with OBS) still work normally."
                     )
+
+                    if !recordingManager.hasScreenRecordingPermission {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("1. Open **Screen & System Audio Recording…**.\n2. After an update, stale ad-hoc entries are cleared automatically — if toggling still does nothing, click **Reset Stale Permissions** below (or remove old entries with **-** and add via **+**).\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: 8) {
+                                Button("Screen & System Audio Recording…") {
+                                    state.hasUsedScreenRecording = true
+                                    recordingManager.openScreenRecordingSettings()
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button("Reveal App") {
+                                    recordingManager.revealAppInFinder()
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button("Restart App") {
+                                    state.flushPendingPersistence()
+                                    AppRelauncher.relaunch()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            HStack(spacing: 10) {
+                                Button(isResettingTCC ? "Resetting…" : "Reset Stale Permissions") {
+                                    state.hasUsedScreenRecording = true
+                                    isResettingTCC = true
+                                    Task {
+                                        await recordingManager.resetStaleScreenCapturePermissionAndRePrompt()
+                                        isResettingTCC = false
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isResettingTCC)
+                                .help("Removes stale macOS ScreenCapture TCC entries from previous ad-hoc builds and registers the current version.")
+
+                                Button(didCopyResetCommand ? "Copied Command" : "Copy Terminal Reset Command") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(ScreenRecordingManager.tccResetTerminalCommand(), forType: .string)
+                                    didCopyResetCommand = true
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .seconds(1.8))
+                                        didCopyResetCommand = false
+                                    }
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                            }
+
+                            if let resetMessage = recordingManager.lastTCCResetMessage {
+                                Text(resetMessage)
+                                    .font(.caption2)
+                                    .foregroundStyle(recordingManager.lastTCCResetSucceeded ? Color.secondary : Color.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -2441,31 +2528,64 @@ private struct RecordingSettingsPane: View {
                     )
                 }
 
-                HStack {
-                    SettingsRowLabel(
-                        title: "Ad-Hoc Update Permission Reset",
-                        subtitle: "If macOS shows a stale entry after updating, reset and re-grant Screen Recording.",
-                        symbol: "arrow.counterclockwise",
-                        color: .secondary
-                    )
-                    Spacer()
-                    Button(isResettingTCC ? "Resetting…" : "Reset Stale Entry") {
-                        isResettingTCC = true
-                        Task {
-                            await recordingManager.resetStaleScreenCapturePermissionAndRePrompt()
-                            isResettingTCC = false
+                if recordingManager.hasScreenRecordingPermission {
+                    HStack {
+                        SettingsRowLabel(
+                            title: "Ad-Hoc Update Permission Reset",
+                            subtitle: "If recording still prompts or fails after updating, reset and re-grant Screen Recording.",
+                            symbol: "arrow.counterclockwise",
+                            color: .secondary
+                        )
+                        Spacer()
+                        Button(didCopyResetCommand ? "Copied" : "Copy Command") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(ScreenRecordingManager.tccResetTerminalCommand(), forType: .string)
+                            didCopyResetCommand = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.8))
+                                didCopyResetCommand = false
+                            }
                         }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+
+                        Button(isResettingTCC ? "Resetting…" : "Reset Stale Entry") {
+                            isResettingTCC = true
+                            Task {
+                                await recordingManager.resetStaleScreenCapturePermissionAndRePrompt()
+                                isResettingTCC = false
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(isResettingTCC)
                     }
-                    .controlSize(.small)
-                    .disabled(isResettingTCC)
                 }
             }
         }
         .formStyle(.grouped)
         .onAppear {
             recordingManager.refreshPermissionStatus()
+            if recordingManager.hasScreenRecordingPermission && !state.hasUsedScreenRecording {
+                state.hasUsedScreenRecording = true
+            }
             recordingManager.refreshMicrophones()
             state.refreshConnectedDisplays()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            recordingManager.refreshPermissionStatus()
+            if recordingManager.hasScreenRecordingPermission && !state.hasUsedScreenRecording {
+                state.hasUsedScreenRecording = true
+            }
+        }
+        .task(id: recordingManager.hasScreenRecordingPermission) {
+            guard !recordingManager.hasScreenRecordingPermission else { return }
+            while !Task.isCancelled && !recordingManager.hasScreenRecordingPermission {
+                try? await Task.sleep(for: .seconds(1.2))
+                recordingManager.refreshPermissionStatus()
+                if recordingManager.hasScreenRecordingPermission && !state.hasUsedScreenRecording {
+                    state.hasUsedScreenRecording = true
+                }
+            }
         }
     }
 

@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import ScreenCaptureKit
 import Testing
 import VideoToolbox
@@ -460,6 +461,192 @@ struct ScreenRecordingTests {
         let snapshot = reloaded.recordingConfigurationSnapshot()
         #expect(snapshot.autoBoostMicrophoneVolume == false)
         #expect(snapshot.enableMicrophoneVoiceIsolation == false)
+        #expect(reloaded.hasUsedScreenRecording == false)
+        reloaded.hasUsedScreenRecording = true
+        let reloadedAgain = SessionState(defaults: defaults)
+        #expect(reloadedAgain.hasUsedScreenRecording == true)
+    }
+
+    @Test func `ScreenRecordingManager formats TCC reset command safely and detects ad-hoc signing`() {
+        #expect(
+            ScreenRecordingManager.tccResetTerminalCommand(bundleID: "com.screenscribble.app")
+                == "tccutil reset ScreenCapture com.screenscribble.app"
+        )
+        #expect(
+            ScreenRecordingManager.tccResetTerminalCommand(bundleID: "com.example.bad id;rm")
+                == "tccutil reset ScreenCapture 'com.example.bad id;rm'"
+        )
+        #expect(
+            ScreenRecordingManager.tccResetTerminalCommand(bundleID: "")
+                == "tccutil reset ScreenCapture ''"
+        )
+        // Debug test host is ad-hoc signed with CODE_SIGN_IDENTITY = "-"
+        #expect(ScreenRecordingManager.isBundleAdHocSigned(at: Bundle.main.bundleURL) == true)
+    }
+
+    @Test @MainActor func `recording auto-hide menu bar and dock default to false, persist, and reach snapshot`() {
+        let suiteName = "com.screenscribble.tests.autohide.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        #expect(state.recordingAutoHideMenuBar == false)
+        #expect(state.recordingAutoHideDock == false)
+
+        let defaultSnapshot = state.recordingConfigurationSnapshot()
+        #expect(defaultSnapshot.autoHideMenuBar == false)
+        #expect(defaultSnapshot.autoHideDock == false)
+
+        state.recordingAutoHideMenuBar = true
+        let menuOnly = SessionState(defaults: defaults)
+        #expect(menuOnly.recordingAutoHideMenuBar == true)
+        #expect(menuOnly.recordingAutoHideDock == false)
+        #expect(menuOnly.recordingConfigurationSnapshot().autoHideMenuBar == true)
+        #expect(menuOnly.recordingConfigurationSnapshot().autoHideDock == false)
+
+        menuOnly.recordingAutoHideDock = true
+        let both = SessionState(defaults: defaults)
+        #expect(both.recordingAutoHideMenuBar == true)
+        #expect(both.recordingAutoHideDock == true)
+        #expect(both.recordingConfigurationSnapshot().autoHideMenuBar == true)
+        #expect(both.recordingConfigurationSnapshot().autoHideDock == true)
+
+        #expect(NSImage(systemSymbolName: "menubar.arrow.up.rectangle", accessibilityDescription: nil) != nil)
+        #expect(NSImage(systemSymbolName: "dock.arrow.down.rectangle", accessibilityDescription: nil) != nil)
+    }
+
+    @Test @MainActor func `RecordingDesktopChromeController hides only when needed, handles all menu bar modes, and restores idempotently`() {
+        struct MockState: Sendable {
+            var dock: Bool
+            var menuBar: DesktopChromeMenuBarState
+            var dockWrites: [Bool] = []
+            var menuBarWrites: [DesktopChromeMenuBarState] = []
+            var allowWrites: Bool = true
+        }
+
+        func makeController(_ initial: MockState) -> (RecordingDesktopChromeController, OSAllocatedUnfairLock<MockState>) {
+            let box = OSAllocatedUnfairLock(initialState: initial)
+            let backend = DesktopChromeSystemBackend(
+                getDockAutoHide: { box.withLock { $0.dock } },
+                setDockAutoHide: { value in
+                    box.withLock { st in
+                        guard st.allowWrites else { return false }
+                        st.dock = value
+                        st.dockWrites.append(value)
+                        return true
+                    }
+                },
+                getMenuBarState: { box.withLock { $0.menuBar } },
+                setMenuBarState: { value in
+                    box.withLock { st in
+                        guard st.allowWrites else { return false }
+                        st.menuBar = value
+                        st.menuBarWrites.append(value)
+                        return true
+                    }
+                }
+            )
+            return (RecordingDesktopChromeController(backend: backend), box)
+        }
+
+        // 1. Default macOS ("In Full Screen Only") + visible Dock: hides both, restores exact prior state, double-restore is a no-op.
+        let defaultInitial = DesktopChromeMenuBarState(
+            isAutoHideEnabled: false,
+            hideMenuBarPreference: false,
+            visibleInFullscreenPreference: nil
+        )
+        let (controller, box) = makeController(MockState(dock: false, menuBar: defaultInitial))
+
+        let noop = controller.apply(autoHideMenuBar: false, autoHideDock: false, generation: 1)
+        #expect(noop == .init(didHideMenuBar: false, didHideDock: false))
+        #expect(controller.hasPendingRestore == false)
+        #expect(box.withLock { $0.dockWrites.isEmpty && $0.menuBarWrites.isEmpty })
+
+        let applied = controller.apply(autoHideMenuBar: true, autoHideDock: true, generation: 2)
+        #expect(applied == .init(didHideMenuBar: true, didHideDock: true))
+        #expect(controller.hasPendingRestore == true)
+        #expect(box.withLock { $0.dock } == true)
+        #expect(box.withLock { $0.menuBar } == DesktopChromeMenuBarState(
+            isAutoHideEnabled: true,
+            hideMenuBarPreference: true,
+            visibleInFullscreenPreference: nil
+        ))
+
+        // Stale generation restore must not disturb generation 2.
+        let staleRestore = controller.restoreIfNeeded(forGeneration: 1)
+        #expect(staleRestore == .init(didRestoreMenuBar: false, didRestoreDock: false))
+        #expect(controller.hasPendingRestore == true)
+        #expect(box.withLock { $0.dock } == true)
+
+        // Matching generation restores original values exactly.
+        let restored = controller.restoreIfNeeded(forGeneration: 2)
+        #expect(restored == .init(didRestoreMenuBar: true, didRestoreDock: true))
+        #expect(controller.hasPendingRestore == false)
+        #expect(box.withLock { $0.dock } == false)
+        #expect(box.withLock { $0.menuBar } == defaultInitial)
+
+        // Idempotent second restore issues zero additional writes.
+        let writeCountsBefore = box.withLock { ($0.dockWrites.count, $0.menuBarWrites.count) }
+        let secondRestore = controller.restoreIfNeeded()
+        #expect(secondRestore == .init(didRestoreMenuBar: false, didRestoreDock: false))
+        #expect(box.withLock { ($0.dockWrites.count, $0.menuBarWrites.count) } == writeCountsBefore)
+
+        // 2. "Never" mode (visibleInFullscreenPreference == true): hides both desktop & fullscreen and restores both.
+        let neverInitial = DesktopChromeMenuBarState(
+            isAutoHideEnabled: false,
+            hideMenuBarPreference: false,
+            visibleInFullscreenPreference: true
+        )
+        let (neverCtrl, neverBox) = makeController(MockState(dock: true, menuBar: neverInitial))
+        let neverApplied = neverCtrl.apply(autoHideMenuBar: true, autoHideDock: true, generation: 1)
+        #expect(neverApplied == .init(didHideMenuBar: true, didHideDock: false))
+        #expect(neverBox.withLock { $0.menuBar } == DesktopChromeMenuBarState(
+            isAutoHideEnabled: true,
+            hideMenuBarPreference: true,
+            visibleInFullscreenPreference: false
+        ))
+        #expect(neverBox.withLock { $0.dockWrites.isEmpty })
+        let neverRestored = neverCtrl.restoreIfNeeded()
+        #expect(neverRestored == .init(didRestoreMenuBar: true, didRestoreDock: false))
+        #expect(neverBox.withLock { $0.menuBar } == neverInitial)
+        #expect(neverBox.withLock { $0.dock } == true)
+
+        // 3. "On Desktop Only" mode: desktop already hidden, only fullscreen preference changes and restores.
+        let desktopOnlyInitial = DesktopChromeMenuBarState(
+            isAutoHideEnabled: true,
+            hideMenuBarPreference: true,
+            visibleInFullscreenPreference: true
+        )
+        let (desktopCtrl, desktopBox) = makeController(MockState(dock: false, menuBar: desktopOnlyInitial))
+        #expect(desktopCtrl.apply(autoHideMenuBar: true, autoHideDock: false, generation: 1) == .init(didHideMenuBar: true, didHideDock: false))
+        #expect(desktopBox.withLock { $0.menuBar } == DesktopChromeMenuBarState(
+            isAutoHideEnabled: true,
+            hideMenuBarPreference: true,
+            visibleInFullscreenPreference: false
+        ))
+        #expect(desktopCtrl.restoreIfNeeded() == .init(didRestoreMenuBar: true, didRestoreDock: false))
+        #expect(desktopBox.withLock { $0.menuBar } == desktopOnlyInitial)
+
+        // 4. Already auto-hidden ("Always" + Dock hidden): zero writes, never unhides on stop.
+        let alwaysInitial = DesktopChromeMenuBarState(
+            isAutoHideEnabled: true,
+            hideMenuBarPreference: true,
+            visibleInFullscreenPreference: nil
+        )
+        let (alwaysCtrl, alwaysBox) = makeController(MockState(dock: true, menuBar: alwaysInitial))
+        #expect(alwaysCtrl.apply(autoHideMenuBar: true, autoHideDock: true, generation: 1) == .init(didHideMenuBar: false, didHideDock: false))
+        #expect(alwaysCtrl.hasPendingRestore == false)
+        #expect(alwaysCtrl.restoreIfNeeded() == .init(didRestoreMenuBar: false, didRestoreDock: false))
+        #expect(alwaysBox.withLock { $0.dockWrites.isEmpty && $0.menuBarWrites.isEmpty })
+
+        // 5. Failed backend writes leave no pending restore.
+        let (failCtrl, _) = makeController(MockState(dock: false, menuBar: defaultInitial, allowWrites: false))
+        #expect(failCtrl.apply(autoHideMenuBar: true, autoHideDock: true, generation: 1) == .init(didHideMenuBar: false, didHideDock: false))
+        #expect(failCtrl.hasPendingRestore == false)
+
+        // 6. Live backend symbols resolve read-only on this macOS host without mutating state.
+        #expect(DesktopChromeSystemBackend.live.getDockAutoHide() != nil)
+        #expect(DesktopChromeSystemBackend.live.getMenuBarState() != nil)
     }
 
     @Test func `MicrophoneInputVolumeController resolves default input and boosts volume without lowering`() {

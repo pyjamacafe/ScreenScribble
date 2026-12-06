@@ -259,6 +259,9 @@ final class AppController {
 
     func toggleRecording() {
         guard state.isAppEnabled else { return }
+        if !state.hasUsedScreenRecording {
+            state.hasUsedScreenRecording = true
+        }
         let snapshot = state.recordingConfigurationSnapshot()
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -288,17 +291,34 @@ final class AppController {
 
         let monitor = windowManager.keystrokeMonitor
         monitor.refreshPermissionStatus()
+        recordingManager.refreshPermissionStatus()
+        if recordingManager.hasScreenRecordingPermission && !state.hasUsedScreenRecording {
+            state.hasUsedScreenRecording = true
+        }
 
-        // After an in-app update, stale ad-hoc Accessibility TCC entries were cleared during swap.
-        // Always register the new binary in Accessibility so it's ready to toggle ON cleanly;
-        // if Show Keystrokes is enabled and permission isn't granted yet, also show the onboarding sheet.
-        if updateManager.didJustUpdate && !monitor.hasPermission {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(350))
-                guard let self else { return }
-                self.windowManager.keystrokeMonitor.requestAccessibilityAccess()
-                if self.state.showKeystrokes && !self.windowManager.keystrokeMonitor.hasPermission {
-                    self.onboardingController.present(state: self.state, keystrokeMonitor: self.windowManager.keystrokeMonitor)
+        // After an in-app update on ad-hoc builds, clear stale TCC entries from the previous cdhash
+        // and re-register the new binary so users can simply toggle ON without deleting old rows.
+        // Screen Recording is cleared silently unless the user has previously used recording.
+        if updateManager.didJustUpdate {
+            let needsAccessibility = !monitor.hasPermission
+            let needsScreenRecording = !recordingManager.hasScreenRecordingPermission
+                && ScreenRecordingManager.isBundleAdHocSigned()
+            let shouldPromptScreenRecording = state.hasUsedScreenRecording
+            if needsAccessibility || needsScreenRecording {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard let self else { return }
+                    if needsAccessibility {
+                        self.windowManager.keystrokeMonitor.requestAccessibilityAccess()
+                        if self.state.showKeystrokes && !self.windowManager.keystrokeMonitor.hasPermission {
+                            self.onboardingController.present(state: self.state, keystrokeMonitor: self.windowManager.keystrokeMonitor)
+                        }
+                    }
+                    if needsScreenRecording {
+                        await self.recordingManager.resetStaleScreenCapturePermission(
+                            rePrompt: shouldPromptScreenRecording
+                        )
+                    }
                 }
             }
             return
