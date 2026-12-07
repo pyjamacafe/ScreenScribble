@@ -150,7 +150,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
         root.addItem(makeItem(
             title: "Show Camera Overlay",
-            symbol: "video",
+            symbol: CameraDeviceInfo.featureSymbolName,
             shortcut: state.shortcut(for: .toggleCamera),
             isOn: state.showCameraOverlay,
             isEnabled: toolsEnabled,
@@ -706,19 +706,32 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         cameraManager: CameraCaptureManager,
         isEnabled: Bool
     ) -> NSMenuItem {
-        let total = cameraManager.availableDevices.count
-        let enabledCount = cameraManager.availableDevices.filter { state.isCameraEnabled($0.id) }.count
-        let title = total > 0 ? "Cameras (\(enabledCount)/\(total))" : "Cameras"
+        let selectedIDs = state.selectedCameraIDs
+        let deviceByID = Dictionary(uniqueKeysWithValues: cameraManager.availableDevices.map { ($0.id, $0) })
+        let selectedConnected = selectedIDs.compactMap { deviceByID[$0] }
+        let enabledConnectedCount = selectedConnected.filter { state.isCameraEnabled($0.id) }.count
+        let title = !selectedConnected.isEmpty ? "Cameras (\(enabledConnectedCount)/\(selectedConnected.count))" : "Cameras"
 
-        return makeSubmenuItem(title: title, symbol: "video.circle", isEnabled: isEnabled) { submenu in
-            if cameraManager.availableDevices.isEmpty {
-                submenu.addItem(makeInfoItem(title: "No Cameras Connected", symbol: "video.slash"))
-            } else {
-                for device in cameraManager.availableDevices {
+        return makeSubmenuItem(title: title, symbol: CameraDeviceInfo.featureSymbolName, isEnabled: isEnabled) { submenu in
+            if selectedIDs.isEmpty {
+                submenu.addItem(makeInfoItem(title: "No Cameras Selected", symbol: CameraDeviceInfo.emptySelectionSymbolName))
+                submenu.addItem(.separator())
+                submenu.addItem(makeItem(
+                    title: "Select Cameras in Settings…",
+                    symbol: "gearshape",
+                    action: { [weak controller] in
+                        controller?.openSettingsWindow(tab: .camera)
+                    }
+                ))
+                return
+            }
+
+            for cameraID in selectedIDs {
+                if let device = deviceByID[cameraID] {
                     let deviceEnabled = state.isCameraEnabled(device.id)
                     submenu.addItem(makeItem(
                         title: device.name,
-                        symbol: "video",
+                        symbol: device.symbolName,
                         isOn: deviceEnabled,
                         action: { [state] in
                             let newValue = !state.isCameraEnabled(device.id)
@@ -728,11 +741,19 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                             }
                         }
                     ))
+                } else {
+                    let offlineName = state.displayName(forCameraID: cameraID, connectedDevices: cameraManager.availableDevices)
+                    submenu.addItem(makeInfoItem(
+                        title: "\(offlineName) (Disconnected)",
+                        symbol: CameraDeviceInfo.symbolName(forName: offlineName, isExternal: false)
+                    ))
                 }
+            }
 
+            if !selectedConnected.isEmpty {
                 submenu.addItem(.separator())
 
-                for device in cameraManager.availableDevices {
+                for device in selectedConnected {
                     let deviceProfile = state.profile(for: device.id)
                     submenu.addItem(makeSubmenuItem(title: device.name, symbol: "slider.horizontal.3") { camMenu in
                         camMenu.addItem(makeItem(
@@ -803,7 +824,16 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 title: "Cycle All Camera Corners",
                 symbol: "pip.swap",
                 shortcut: state.shortcut(for: .cycleCameraPosition),
+                isEnabled: enabledConnectedCount > 0,
                 action: { [state] in state.cycleAllCameraPositions() }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Manage Cameras…",
+                symbol: "gearshape",
+                action: { [weak controller] in
+                    controller?.openSettingsWindow(tab: .camera)
+                }
             ))
         }
     }

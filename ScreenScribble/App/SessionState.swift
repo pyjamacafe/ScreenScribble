@@ -762,8 +762,10 @@ final class SessionState {
         static let keystrokeIgnoredApps = "keystrokeIgnoredApps"
         static let keystrokeIgnoredShortcuts = "keystrokeIgnoredShortcuts"
         static let showCameraOverlay = "showCameraOverlay"
+        static let selectedCameraIDs = "selectedCameraIDs"
         static let enabledCameraIDs = "enabledCameraIDs"
         static let selectedCameraID = "selectedCameraID"
+        static let knownCameraNames = "knownCameraNames"
         static let cameraProfiles = "cameraProfiles"
         static let hasCompletedOnboarding = "hasCompletedOnboarding"
         static let virtualDisplayPreset = "virtualDisplayPreset"
@@ -1231,8 +1233,30 @@ final class SessionState {
         }
     }
 
-    /// Ordered list of enabled camera `AVCaptureDevice.uniqueID`s (supports multiple simultaneous cameras).
-    /// When empty and `showCameraOverlay` is turned on, falls back to the system default camera.
+    /// Ordered list of explicitly selected/connected camera `AVCaptureDevice.uniqueID`s.
+    /// Only cameras in this list are allowed to connect to `AVCaptureSession`, appear in the menu bar
+    /// Cameras submenu, or receive dedicated configuration tabs in Settings.
+    var selectedCameraIDs: [String] {
+        didSet {
+            let deduped = Self.deduplicatedPreservingOrder(selectedCameraIDs)
+            if deduped != selectedCameraIDs {
+                selectedCameraIDs = deduped
+                return
+            }
+            guard selectedCameraIDs != oldValue else { return }
+            defaults.set(selectedCameraIDs, forKey: DefaultsKey.selectedCameraIDs)
+            let allowedSet = Set(selectedCameraIDs)
+            let filteredEnabled = enabledCameraIDs.filter { allowedSet.contains($0) }
+            if filteredEnabled != enabledCameraIDs {
+                enabledCameraIDs = filteredEnabled
+            }
+            if !isBatchUpdatingCamera {
+                onCameraConfigChanged?()
+            }
+        }
+    }
+
+    /// Ordered list of enabled (currently shown) camera `AVCaptureDevice.uniqueID`s (always a subset of `selectedCameraIDs`).
     var enabledCameraIDs: [String] {
         didSet {
             let deduped = Self.deduplicatedPreservingOrder(enabledCameraIDs)
@@ -1245,6 +1269,15 @@ final class SessionState {
             if !isBatchUpdatingCamera {
                 onCameraConfigChanged?()
             }
+        }
+    }
+
+    /// Last observed friendly display names for explicitly selected cameras so disconnected USB/Continuity
+    /// devices retain readable names and configuration tabs while unplugged.
+    var knownCameraNames: [String: String] {
+        didSet {
+            guard knownCameraNames != oldValue else { return }
+            defaults.set(knownCameraNames, forKey: DefaultsKey.knownCameraNames)
         }
     }
 
@@ -1642,13 +1675,25 @@ final class SessionState {
 
         self.showCameraOverlay = defaults.bool(forKey: DefaultsKey.showCameraOverlay)
         let legacySelectedID = defaults.string(forKey: DefaultsKey.selectedCameraID) ?? ""
+        let rawEnabled: [String]
         if let savedEnabled = defaults.stringArray(forKey: DefaultsKey.enabledCameraIDs) {
-            self.enabledCameraIDs = Self.deduplicatedPreservingOrder(savedEnabled)
+            rawEnabled = Self.deduplicatedPreservingOrder(savedEnabled)
         } else if !legacySelectedID.isEmpty {
-            self.enabledCameraIDs = [legacySelectedID]
+            rawEnabled = [legacySelectedID]
         } else {
-            self.enabledCameraIDs = []
+            rawEnabled = []
         }
+        if let savedSelected = defaults.stringArray(forKey: DefaultsKey.selectedCameraIDs) {
+            let dedupedSelected = Self.deduplicatedPreservingOrder(savedSelected)
+            let allowedSet = Set(dedupedSelected)
+            self.selectedCameraIDs = dedupedSelected
+            self.enabledCameraIDs = rawEnabled.filter { allowedSet.contains($0) }
+        } else {
+            // Migrate existing users cleanly: previously enabled cameras remain explicitly selected.
+            self.selectedCameraIDs = rawEnabled
+            self.enabledCameraIDs = rawEnabled
+        }
+        self.knownCameraNames = (defaults.dictionary(forKey: DefaultsKey.knownCameraNames) as? [String: String]) ?? [:]
         self.editingCameraID = legacySelectedID
         if let profileData = defaults.data(forKey: DefaultsKey.cameraProfiles),
            let decodedProfiles = try? Self.jsonDecoder.decode([String: CameraDeviceProfile].self, from: profileData) {
@@ -2156,8 +2201,89 @@ final class SessionState {
 
     static let defaultCameraProfileKey = "default"
 
+    func isCameraSelected(_ cameraID: String) -> Bool {
+        selectedCameraIDs.contains(cameraID)
+    }
+
+    func setCameraSelected(_ selected: Bool, for cameraID: String, name: String? = nil) {
+        guard !cameraID.isEmpty else { return }
+        var didChange = false
+        do {
+            isBatchUpdatingCamera = true
+            defer { isBatchUpdatingCamera = false }
+
+            if selected {
+                if let name, !name.isEmpty, knownCameraNames[cameraID] != name {
+                    knownCameraNames[cameraID] = name
+                }
+                if !selectedCameraIDs.contains(cameraID) {
+                    assignDefaultCameraCornerIfNeeded(for: cameraID)
+                    selectedCameraIDs.append(cameraID)
+                    didChange = true
+                }
+                if !enabledCameraIDs.contains(cameraID) {
+                    enabledCameraIDs.append(cameraID)
+                    didChange = true
+                }
+                if editingCameraID.isEmpty {
+                    editingCameraID = cameraID
+                }
+            } else {
+                let prevSelected = selectedCameraIDs.count
+                let prevEnabled = enabledCameraIDs.count
+                selectedCameraIDs.removeAll { $0 == cameraID }
+                enabledCameraIDs.removeAll { $0 == cameraID }
+                didChange = (selectedCameraIDs.count != prevSelected) || (enabledCameraIDs.count != prevEnabled)
+                if editingCameraID == cameraID {
+                    editingCameraID = selectedCameraIDs.first ?? ""
+                }
+            }
+        }
+        if didChange {
+            onCameraConfigChanged?()
+        }
+    }
+
+    func rememberCameraNames(_ devices: [CameraDeviceInfo]) {
+        guard !selectedCameraIDs.isEmpty, !devices.isEmpty else { return }
+        let selectedSet = Set(selectedCameraIDs)
+        var updated = knownCameraNames
+        var changed = false
+        for device in devices where selectedSet.contains(device.id) && !device.name.isEmpty {
+            if updated[device.id] != device.name {
+                updated[device.id] = device.name
+                changed = true
+            }
+        }
+        if changed {
+            knownCameraNames = updated
+        }
+    }
+
+    func displayName(forCameraID cameraID: String, connectedDevices: [CameraDeviceInfo]) -> String {
+        if let live = connectedDevices.first(where: { $0.id == cameraID }) {
+            return live.name
+        }
+        if let remembered = knownCameraNames[cameraID], !remembered.isEmpty {
+            return remembered
+        }
+        return "Saved Camera"
+    }
+
+    private func assignDefaultCameraCornerIfNeeded(for cameraID: String) {
+        guard cameraProfiles[cameraID] == nil else { return }
+        let occupiedIDs = selectedCameraIDs.isEmpty ? enabledCameraIDs : selectedCameraIDs
+        let usedPositions = Set(occupiedIDs.map { profile(for: $0).position })
+        let preferredCorner = CameraSmartPosition.cornerCycleOrder.first { !usedPositions.contains($0) }
+            ?? CameraSmartPosition.allCases.first { !usedPositions.contains($0) }
+            ?? .bottomRight
+        var newProfile = CameraDeviceProfile.default
+        newProfile.position = preferredCorner
+        cameraProfiles[cameraID] = newProfile
+    }
+
     func isCameraEnabled(_ cameraID: String) -> Bool {
-        enabledCameraIDs.contains(cameraID)
+        selectedCameraIDs.contains(cameraID) && enabledCameraIDs.contains(cameraID)
     }
 
     func setCameraEnabled(_ enabled: Bool, for cameraID: String) {
@@ -2168,21 +2294,15 @@ final class SessionState {
             defer { isBatchUpdatingCamera = false }
 
             if enabled {
+                if !selectedCameraIDs.contains(cameraID) {
+                    assignDefaultCameraCornerIfNeeded(for: cameraID)
+                    selectedCameraIDs.append(cameraID)
+                    didChange = true
+                }
                 if !enabledCameraIDs.contains(cameraID) {
-                    // Assign an unoccupied default corner if this camera has no saved profile yet
-                    if cameraProfiles[cameraID] == nil {
-                        let usedPositions = Set(enabledCameraIDs.map { profile(for: $0).position })
-                        let preferredCorner = CameraSmartPosition.cornerCycleOrder.first { !usedPositions.contains($0) }
-                            ?? CameraSmartPosition.allCases.first { !usedPositions.contains($0) }
-                            ?? .bottomRight
-                        var newProfile = CameraDeviceProfile.default
-                        newProfile.position = preferredCorner
-                        cameraProfiles[cameraID] = newProfile
-                    }
-                    if !enabledCameraIDs.contains(cameraID) {
-                        enabledCameraIDs.append(cameraID)
-                        didChange = true
-                    }
+                    assignDefaultCameraCornerIfNeeded(for: cameraID)
+                    enabledCameraIDs.append(cameraID)
+                    didChange = true
                 }
                 if editingCameraID.isEmpty {
                     editingCameraID = cameraID

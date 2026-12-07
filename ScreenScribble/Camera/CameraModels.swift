@@ -160,30 +160,263 @@ enum CameraEdgeStyle: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
-enum CameraBackgroundMode: String, CaseIterable, Identifiable, Codable, Sendable {
-    case off
-    case transparentCutout
-    case blurredBackground
+enum CameraCaptionFontPreset: String, CaseIterable, Identifiable, Sendable {
+    case system = ""
+    case systemRounded = ".systemRounded"
+    case systemSerif = ".systemSerif"
+    case systemMonospaced = ".systemMonospaced"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .off: return "Off"
-        case .transparentCutout: return "Transparent Cutout"
-        case .blurredBackground: return "Blurred Background"
+        case .system: return "System (SF Pro)"
+        case .systemRounded: return "System Rounded"
+        case .systemSerif: return "System Serif (New York)"
+        case .systemMonospaced: return "System Monospaced"
         }
     }
+}
 
-    var description: String {
-        switch self {
-        case .off:
-            return "Full camera feed with zero extra processing."
-        case .transparentCutout:
-            return "Uses Person Segmentation so only you float over your screen."
-        case .blurredBackground:
-            return "Uses Person Segmentation to keep you sharp with a softly blurred background."
+struct CameraCaptionLayout: Equatable, Sendable {
+    static let empty = CameraCaptionLayout(
+        pillSize: .zero,
+        textSize: .zero,
+        gap: 0,
+        horizontalPadding: 0,
+        verticalPadding: 0
+    )
+
+    let pillSize: CGSize
+    let textSize: CGSize
+    let gap: CGFloat
+    let horizontalPadding: CGFloat
+    let verticalPadding: CGFloat
+
+    var totalHeight: CGFloat {
+        pillSize.height > 0 ? gap + pillSize.height : 0
+    }
+}
+
+/// Optional text caption rendered centered underneath a floating camera overlay.
+/// When `text` is empty or whitespace-only, nothing is rendered and overlay height is unchanged.
+struct CameraCaptionStyle: Codable, Equatable, Sendable {
+    static let fontSizeRange: ClosedRange<CGFloat> = 10...48
+    static let defaultFontSize: CGFloat = 14
+    static let maxTextLength: Int = 120
+    static let maxLines: Int = 3
+    static let systemFontFamily: String = CameraCaptionFontPreset.system.rawValue
+
+    var text: String
+    /// Installed macOS font family name, or one of `CameraCaptionFontPreset.rawValue` (`""` = System).
+    var fontFamily: String
+    var fontSize: CGFloat
+    var isBold: Bool
+    var isItalic: Bool
+    var isUnderlined: Bool
+
+    static let `default` = CameraCaptionStyle(
+        text: "",
+        fontFamily: Self.systemFontFamily,
+        fontSize: Self.defaultFontSize,
+        isBold: false,
+        isItalic: false,
+        isUnderlined: false
+    )
+
+    init(
+        text: String = "",
+        fontFamily: String = Self.systemFontFamily,
+        fontSize: CGFloat = Self.defaultFontSize,
+        isBold: Bool = false,
+        isItalic: Bool = false,
+        isUnderlined: Bool = false
+    ) {
+        self.text = text
+        self.fontFamily = fontFamily
+        self.fontSize = fontSize
+        self.isBold = isBold
+        self.isItalic = isItalic
+        self.isUnderlined = isUnderlined
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case text, fontFamily, fontSize, isBold, isItalic, isUnderlined
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.fontFamily = try c.decodeIfPresent(String.self, forKey: .fontFamily) ?? Self.systemFontFamily
+        self.fontSize = try c.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? Self.defaultFontSize
+        self.isBold = try c.decodeIfPresent(Bool.self, forKey: .isBold) ?? false
+        self.isItalic = try c.decodeIfPresent(Bool.self, forKey: .isItalic) ?? false
+        self.isUnderlined = try c.decodeIfPresent(Bool.self, forKey: .isUnderlined) ?? false
+    }
+
+    var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var hasVisibleText: Bool {
+        !trimmedText.isEmpty
+    }
+
+    func clamped() -> CameraCaptionStyle {
+        let boundedText = text.count > Self.maxTextLength ? String(text.prefix(Self.maxTextLength)) : text
+        let safeSize = fontSize.isFinite ? fontSize : Self.defaultFontSize
+        let clampedSize = min(max(round(safeSize), Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
+        return CameraCaptionStyle(
+            text: boundedText,
+            fontFamily: fontFamily,
+            fontSize: clampedSize,
+            isBold: isBold,
+            isItalic: isItalic,
+            isUnderlined: isUnderlined
+        )
+    }
+
+    func resolvedFontInfo() -> (font: NSFont, needsSyntheticBold: Bool, needsSyntheticItalic: Bool) {
+        let safeSize = fontSize.isFinite ? fontSize : Self.defaultFontSize
+        let size = min(max(safeSize, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
+        let weight: NSFont.Weight = isBold ? .bold : .regular
+
+        let base: NSFont
+        switch fontFamily {
+        case CameraCaptionFontPreset.system.rawValue:
+            base = NSFont.systemFont(ofSize: size, weight: weight)
+        case CameraCaptionFontPreset.systemRounded.rawValue:
+            let sys = NSFont.systemFont(ofSize: size, weight: weight)
+            let desc = sys.fontDescriptor.withDesign(.rounded) ?? sys.fontDescriptor
+            base = NSFont(descriptor: desc, size: size) ?? sys
+        case CameraCaptionFontPreset.systemSerif.rawValue:
+            let sys = NSFont.systemFont(ofSize: size, weight: weight)
+            let desc = sys.fontDescriptor.withDesign(.serif) ?? sys.fontDescriptor
+            base = NSFont(descriptor: desc, size: size) ?? sys
+        case CameraCaptionFontPreset.systemMonospaced.rawValue:
+            base = NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+        default:
+            var requestedTraits: NSFontDescriptor.SymbolicTraits = []
+            if isBold { requestedTraits.insert(.bold) }
+            if isItalic { requestedTraits.insert(.italic) }
+            let familyDesc = NSFontDescriptor(fontAttributes: [.family: fontFamily])
+            let styledDesc = requestedTraits.isEmpty ? familyDesc : familyDesc.withSymbolicTraits(requestedTraits)
+            if let matched = NSFont(descriptor: styledDesc, size: size),
+               matched.familyName?.caseInsensitiveCompare(fontFamily) == .orderedSame {
+                base = matched
+            } else if let plain = NSFont(descriptor: familyDesc, size: size),
+                      plain.familyName?.caseInsensitiveCompare(fontFamily) == .orderedSame {
+                base = plain
+            } else if let named = NSFont(name: fontFamily, size: size) {
+                base = named
+            } else {
+                base = NSFont.systemFont(ofSize: size, weight: weight)
+            }
         }
+
+        var resolved = base
+        if isBold && !resolved.fontDescriptor.symbolicTraits.contains(.bold) {
+            let candidateDesc = resolved.fontDescriptor.withSymbolicTraits(
+                resolved.fontDescriptor.symbolicTraits.union(.bold)
+            )
+            if let candidate = NSFont(descriptor: candidateDesc, size: size),
+               candidate.fontDescriptor.symbolicTraits.contains(.bold),
+               Self.isSameFontFamily(candidate, as: base, requestedFamily: fontFamily) {
+                resolved = candidate
+            }
+        }
+        if isItalic && !resolved.fontDescriptor.symbolicTraits.contains(.italic) {
+            let candidateDesc = resolved.fontDescriptor.withSymbolicTraits(
+                resolved.fontDescriptor.symbolicTraits.union(.italic)
+            )
+            if let candidate = NSFont(descriptor: candidateDesc, size: size),
+               candidate.fontDescriptor.symbolicTraits.contains(.italic),
+               Self.isSameFontFamily(candidate, as: base, requestedFamily: fontFamily) {
+                resolved = candidate
+            }
+        }
+
+        let finalTraits = resolved.fontDescriptor.symbolicTraits
+        let needsSyntheticBold = isBold && !finalTraits.contains(.bold)
+        let needsSyntheticItalic = isItalic && !finalTraits.contains(.italic)
+        return (resolved, needsSyntheticBold, needsSyntheticItalic)
+    }
+
+    private static func isSameFontFamily(_ candidate: NSFont, as base: NSFont, requestedFamily: String) -> Bool {
+        if requestedFamily.isEmpty || requestedFamily.hasPrefix(".") {
+            return true
+        }
+        if let candFamily = candidate.familyName, let baseFamily = base.familyName {
+            return candFamily.caseInsensitiveCompare(baseFamily) == .orderedSame
+        }
+        return true
+    }
+
+    func attributedString(
+        textColor: NSColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98)
+    ) -> NSAttributedString {
+        let displayText = trimmedText
+        guard !displayText.isEmpty else { return NSAttributedString() }
+
+        let (font, needsSyntheticBold, needsSyntheticItalic) = resolvedFontInfo()
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byWordWrapping
+
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 2.0
+        shadow.shadowColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45)
+
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: paragraph,
+            .shadow: shadow
+        ]
+        if isUnderlined {
+            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if needsSyntheticItalic {
+            attrs[.obliqueness] = NSNumber(value: 0.22)
+        }
+        if needsSyntheticBold {
+            attrs[.strokeWidth] = NSNumber(value: -2.8)
+            attrs[.strokeColor] = textColor
+        }
+        return NSAttributedString(string: displayText, attributes: attrs)
+    }
+
+    func measuredLayout(forVideoWidth videoWidth: CGFloat, edgeStyle: CameraEdgeStyle) -> CameraCaptionLayout {
+        guard hasVisibleText, videoWidth > 0 else { return .empty }
+        let clampedSelf = clamped()
+        let attr = clampedSelf.attributedString()
+        let (font, _, needsSyntheticItalic) = clampedSelf.resolvedFontInfo()
+
+        let hPad = max(10, round(clampedSelf.fontSize * 0.65))
+        let vPad = max(4, round(clampedSelf.fontSize * 0.28))
+        let italicSlop: CGFloat = (clampedSelf.isItalic || needsSyntheticItalic) ? ceil(clampedSelf.fontSize * 0.22) : 2
+        let maxTextWidth = max(40, videoWidth - hPad * 2 - italicSlop)
+        let lineHeight = max(ceil(font.ascender - font.descender + font.leading), ceil(clampedSelf.fontSize * 1.25))
+        let maxTextHeight = lineHeight * CGFloat(Self.maxLines) + 2
+
+        let measured = attr.boundingRect(
+            with: NSSize(width: maxTextWidth, height: maxTextHeight),
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
+        )
+
+        let textW = min(maxTextWidth, ceil(measured.width) + italicSlop)
+        let textH = max(lineHeight, min(maxTextHeight, ceil(measured.height)))
+        let pillW = min(round(videoWidth), max(36, textW + hPad * 2))
+        let pillH = textH + vPad * 2
+        let gap: CGFloat = (edgeStyle == .feathered) ? 4 : 8
+        return CameraCaptionLayout(
+            pillSize: CGSize(width: round(pillW), height: round(pillH)),
+            textSize: CGSize(width: round(textW), height: round(textH)),
+            gap: gap,
+            horizontalPadding: hPad,
+            verticalPadding: vPad
+        )
     }
 }
 
@@ -469,7 +702,6 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     var aspectRatio: CameraAspectRatio
     var shape: CameraShape
     var edgeStyle: CameraEdgeStyle
-    var backgroundMode: CameraBackgroundMode
     var width: CGFloat
     var cornerRadius: CGFloat
     var edgeFeatherAmount: Double
@@ -481,12 +713,12 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     var hoverBehavior: CameraHoverBehavior
     var hoverOpacity: Double
     var startTucked: Bool
+    var caption: CameraCaptionStyle
 
     static let `default` = CameraDeviceProfile(
         aspectRatio: .ratio4x3,
         shape: .roundedRect,
         edgeStyle: .feathered,
-        backgroundMode: .off,
         width: 280,
         cornerRadius: 28,
         edgeFeatherAmount: 0.16,
@@ -497,14 +729,14 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         customOrigin: nil,
         hoverBehavior: .fade,
         hoverOpacity: 0.18,
-        startTucked: false
+        startTucked: false,
+        caption: .default
     )
 
     init(
         aspectRatio: CameraAspectRatio = .ratio4x3,
         shape: CameraShape = .roundedRect,
         edgeStyle: CameraEdgeStyle = .feathered,
-        backgroundMode: CameraBackgroundMode = .off,
         width: CGFloat = 280,
         cornerRadius: CGFloat = 28,
         edgeFeatherAmount: Double = 0.16,
@@ -515,12 +747,12 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         customOrigin: CGPoint? = nil,
         hoverBehavior: CameraHoverBehavior = .fade,
         hoverOpacity: Double = 0.18,
-        startTucked: Bool = false
+        startTucked: Bool = false,
+        caption: CameraCaptionStyle = .default
     ) {
         self.aspectRatio = aspectRatio
         self.shape = shape
         self.edgeStyle = edgeStyle
-        self.backgroundMode = backgroundMode
         self.width = width
         self.cornerRadius = cornerRadius
         self.edgeFeatherAmount = edgeFeatherAmount
@@ -532,11 +764,13 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.hoverBehavior = hoverBehavior
         self.hoverOpacity = hoverOpacity
         self.startTucked = startTucked
+        self.caption = caption
     }
 
     private enum CodingKeys: String, CodingKey {
-        case aspectRatio, shape, edgeStyle, backgroundMode, width, cornerRadius, edgeFeatherAmount
+        case aspectRatio, shape, edgeStyle, width, cornerRadius, edgeFeatherAmount
         case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity, startTucked
+        case caption
     }
 
     init(from decoder: Decoder) throws {
@@ -544,7 +778,6 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.aspectRatio = try c.decodeIfPresent(CameraAspectRatio.self, forKey: .aspectRatio) ?? .ratio4x3
         self.shape = try c.decodeIfPresent(CameraShape.self, forKey: .shape) ?? .roundedRect
         self.edgeStyle = try c.decodeIfPresent(CameraEdgeStyle.self, forKey: .edgeStyle) ?? .feathered
-        self.backgroundMode = try c.decodeIfPresent(CameraBackgroundMode.self, forKey: .backgroundMode) ?? .off
         self.width = try c.decodeIfPresent(CGFloat.self, forKey: .width) ?? 280
         self.cornerRadius = try c.decodeIfPresent(CGFloat.self, forKey: .cornerRadius) ?? 28
         self.edgeFeatherAmount = try c.decodeIfPresent(Double.self, forKey: .edgeFeatherAmount) ?? 0.16
@@ -556,6 +789,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.hoverBehavior = try c.decodeIfPresent(CameraHoverBehavior.self, forKey: .hoverBehavior) ?? .fade
         self.hoverOpacity = try c.decodeIfPresent(Double.self, forKey: .hoverOpacity) ?? 0.18
         self.startTucked = try c.decodeIfPresent(Bool.self, forKey: .startTucked) ?? false
+        self.caption = try c.decodeIfPresent(CameraCaptionStyle.self, forKey: .caption) ?? .default
     }
 
     func clamped() -> CameraDeviceProfile {
@@ -563,18 +797,18 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
             aspectRatio: aspectRatio,
             shape: shape,
             edgeStyle: edgeStyle,
-            backgroundMode: backgroundMode,
-            width: min(max(width, Self.widthRange.lowerBound), Self.widthRange.upperBound),
-            cornerRadius: min(max(cornerRadius, Self.cornerRadiusRange.lowerBound), Self.cornerRadiusRange.upperBound),
-            edgeFeatherAmount: min(max(edgeFeatherAmount, Self.edgeFeatherRange.lowerBound), Self.edgeFeatherRange.upperBound),
-            borderWidth: min(max(borderWidth, Self.borderWidthRange.lowerBound), Self.borderWidthRange.upperBound),
+            width: min(max(width.isFinite ? width : 280, Self.widthRange.lowerBound), Self.widthRange.upperBound),
+            cornerRadius: min(max(cornerRadius.isFinite ? cornerRadius : 28, Self.cornerRadiusRange.lowerBound), Self.cornerRadiusRange.upperBound),
+            edgeFeatherAmount: min(max(edgeFeatherAmount.isFinite ? edgeFeatherAmount : 0.16, Self.edgeFeatherRange.lowerBound), Self.edgeFeatherRange.upperBound),
+            borderWidth: min(max(borderWidth.isFinite ? borderWidth : 2.0, Self.borderWidthRange.lowerBound), Self.borderWidthRange.upperBound),
             isMirrored: isMirrored,
-            zoom: min(max(zoom, Self.zoomRange.lowerBound), Self.zoomRange.upperBound),
+            zoom: min(max(zoom.isFinite ? zoom : 1.0, Self.zoomRange.lowerBound), Self.zoomRange.upperBound),
             position: position,
             customOrigin: customOrigin,
             hoverBehavior: hoverBehavior,
-            hoverOpacity: min(max(hoverOpacity, Self.hoverOpacityRange.lowerBound), Self.hoverOpacityRange.upperBound),
-            startTucked: startTucked
+            hoverOpacity: min(max(hoverOpacity.isFinite ? hoverOpacity : 0.18, Self.hoverOpacityRange.lowerBound), Self.hoverOpacityRange.upperBound),
+            startTucked: startTucked,
+            caption: caption.clamped()
         )
     }
 
@@ -586,15 +820,43 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         return position.preferredTuckEdge
     }
 
-    var overlaySize: CGSize {
+    /// Bounding size of the camera video cutout itself (excluding any caption pill underneath).
+    var videoSize: CGSize {
         aspectRatio.size(forBaseWidth: width, shape: shape)
+    }
+
+    func captionLayout(forVideoWidth videoWidth: CGFloat? = nil) -> CameraCaptionLayout {
+        caption.measuredLayout(forVideoWidth: videoWidth ?? videoSize.width, edgeStyle: edgeStyle)
+    }
+
+    /// Total overlay panel size (matches `videoSize` exactly when caption text is empty).
+    var overlaySize: CGSize {
+        let base = videoSize
+        let extra = captionLayout(forVideoWidth: base.width).totalHeight
+        guard extra > 0 else { return base }
+        return CGSize(width: base.width, height: base.height + extra)
     }
 }
 
 // MARK: - Discovered Camera Metadata
 
 struct CameraDeviceInfo: Identifiable, Equatable, Hashable, Sendable {
+    static let featureSymbolName = "web.camera"
+    static let featureFilledSymbolName = "web.camera.fill"
+    static let emptySelectionSymbolName = "camera.badge.ellipsis"
+
     let id: String
     let name: String
     let isExternal: Bool
+
+    var symbolName: String {
+        Self.symbolName(forName: name, isExternal: isExternal)
+    }
+
+    static func symbolName(forName name: String, isExternal: Bool) -> String {
+        if name.localizedCaseInsensitiveContains("iphone") {
+            return "iphone"
+        }
+        return isExternal ? "web.camera.fill" : "web.camera"
+    }
 }

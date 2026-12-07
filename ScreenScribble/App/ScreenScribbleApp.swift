@@ -4,8 +4,12 @@ import SwiftUI
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
+    private let navigation = SettingsNavigationState()
 
-    func present(controller: AppController) {
+    func present(controller: AppController, tab: SettingsView.SettingsTab? = nil) {
+        if let tab {
+            navigation.selectedTab = tab
+        }
         if let existing = window {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 NSApplication.shared.setActivationPolicy(.regular)
@@ -20,7 +24,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             updateManager: controller.updateManager,
             keystrokeMonitor: controller.windowManager.keystrokeMonitor,
             cameraCaptureManager: controller.windowManager.cameraCaptureManager,
-            recordingManager: controller.recordingManager
+            recordingManager: controller.recordingManager,
+            navigation: navigation
         )
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(contentViewController: hosting)
@@ -101,9 +106,9 @@ final class AppController {
         presentOnboardingOnFirstLaunchIfNeeded()
     }
 
-    func openSettingsWindow() {
+    func openSettingsWindow(tab: SettingsView.SettingsTab? = nil) {
         windowManager.hideOverlay(suppressAutoClear: true)
-        settingsWindowController.present(controller: self)
+        settingsWindowController.present(controller: self, tab: tab)
     }
 
     /// Master power switch for ScreenScribble.

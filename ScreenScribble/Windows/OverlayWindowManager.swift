@@ -1,53 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
-import os
 import SwiftUI
-
-/// Lock-protected single-slot buffer ensuring segmented camera frames delivered to `@MainActor`
-/// always apply the newest `CGImage` and drop superseded frames immediately.
-private final class LatestFrameSlot: Sendable {
-    private struct Storage: @unchecked Sendable {
-        var image: CGImage?
-        var hasPending: Bool = false
-        var drainScheduled: Bool = false
-    }
-
-    private let lock = OSAllocatedUnfairLock(initialState: Storage())
-
-    /// Stores the newest frame (replacing any undelivered frame) and returns `true` when the caller
-    /// should enqueue a main-queue drain.
-    func store(_ image: CGImage?) -> Bool {
-        lock.withLock { storage in
-            storage.image = image
-            storage.hasPending = true
-            if storage.drainScheduled {
-                return false
-            }
-            storage.drainScheduled = true
-            return true
-        }
-    }
-
-    /// Atomically pops the latest pending frame. Returns `nil` if nothing is pending, or `.some(nil)`
-    /// for an explicit request to clear the displayed segmented frame.
-    func take() -> CGImage?? {
-        lock.withLock { storage in
-            storage.drainScheduled = false
-            guard storage.hasPending else { return nil }
-            storage.hasPending = false
-            let latest = storage.image
-            storage.image = nil
-            return .some(latest)
-        }
-    }
-
-    func clear() {
-        lock.withLock { storage in
-            storage.image = nil
-            storage.hasPending = false
-        }
-    }
-}
 
 /// Orchestrates per-display CanvasPanels (only on user-enabled displays), the opt-in floating Liquid Glass
 /// ToolbarPanel, the independent KeyCastr-style KeystrokeHUDPanel, global hotkeys, and zero-CPU idle sleep.
@@ -74,7 +27,6 @@ final class OverlayWindowManager {
     private var keystrokeHUDPanel: KeystrokeHUDPanel?
     private var cameraOverlayPanels: [String: CameraOverlayPanel] = [:]
     private var lastAppliedCameraProfiles: [String: CameraDeviceProfile] = [:]
-    private var cameraFrameSlots: [String: LatestFrameSlot] = [:]
     private var isSyncingCameraOverlay: Bool = false
     private var needsCameraOverlayResync: Bool = false
     private var pendingCameraResyncPrompt: Bool = false
@@ -231,7 +183,9 @@ final class OverlayWindowManager {
             self?.syncKeystrokeHUDPanel()
         }
         cameraCaptureManager.onDevicesChanged = { [weak self] in
-            guard let self, self.state.showCameraOverlay else { return }
+            guard let self else { return }
+            self.state.rememberCameraNames(self.cameraCaptureManager.availableDevices)
+            guard self.state.showCameraOverlay else { return }
             self.syncCameraOverlay(promptIfNeeded: false)
         }
     }
@@ -759,22 +713,30 @@ final class OverlayWindowManager {
 
     // MARK: - Camera Overlay Lifecycle (Multi-Camera, Independent & Above Canvas)
 
-    private func resolvedActiveCameraIDs() -> [String] {
-        let connectedIDs = Set(cameraCaptureManager.availableDevices.map(\.id))
+    /// Resolves only cameras that are explicitly selected, currently enabled, and physically connected.
+    /// Never auto-connects unselected cameras or falls back to a system default device.
+    nonisolated static func resolveActiveCameraIDs(
+        selectedCameraIDs: [String],
+        enabledCameraIDs: [String],
+        connectedDeviceIDs: Set<String>
+    ) -> [String] {
+        let selectedSet = Set(selectedCameraIDs)
         var seen = Set<String>()
-        var enabledConnected: [String] = []
-        for id in state.enabledCameraIDs where connectedIDs.contains(id) {
+        var active: [String] = []
+        for id in enabledCameraIDs where selectedSet.contains(id) && connectedDeviceIDs.contains(id) {
             if seen.insert(id).inserted {
-                enabledConnected.append(id)
+                active.append(id)
             }
         }
-        if !enabledConnected.isEmpty {
-            return enabledConnected
-        }
-        if let defaultID = cameraCaptureManager.defaultDeviceID {
-            return [defaultID]
-        }
-        return []
+        return active
+    }
+
+    private func resolvedActiveCameraIDs() -> [String] {
+        Self.resolveActiveCameraIDs(
+            selectedCameraIDs: state.selectedCameraIDs,
+            enabledCameraIDs: state.enabledCameraIDs,
+            connectedDeviceIDs: Set(cameraCaptureManager.availableDevices.map(\.id))
+        )
     }
 
     private func syncCameraOverlay(promptIfNeeded: Bool) {
@@ -818,27 +780,14 @@ final class OverlayWindowManager {
             }
             cameraOverlayPanels.removeAll()
             lastAppliedCameraProfiles.removeAll()
-            for slot in cameraFrameSlots.values {
-                slot.clear()
-            }
-            cameraFrameSlots.removeAll()
             cameraCaptureManager.stopAll()
             return
         }
 
         cameraCaptureManager.refreshDevices()
+        state.rememberCameraNames(cameraCaptureManager.availableDevices)
         let activeIDs = resolvedActiveCameraIDs()
         let activeSet = Set(activeIDs)
-
-        // If user enabled Camera Overlay with no explicit camera checked yet, auto-check the default camera
-        // so Settings and Menu Bar immediately reflect it (re-synced via the outer loop without re-entrancy).
-        if state.enabledCameraIDs.isEmpty, let firstID = activeIDs.first {
-            state.setCameraEnabled(true, for: firstID)
-            if !state.enabledCameraIDs.isEmpty {
-                needsCameraOverlayResync = true
-                return
-            }
-        }
 
         cameraCaptureManager.syncActiveCameras(
             desiredDeviceIDs: activeIDs,
@@ -854,7 +803,6 @@ final class OverlayWindowManager {
             panel.close()
             cameraOverlayPanels.removeValue(forKey: id)
             lastAppliedCameraProfiles.removeValue(forKey: id)
-            cameraFrameSlots.removeValue(forKey: id)?.clear()
         }
 
         // Create or update one floating panel per active camera
@@ -903,7 +851,6 @@ final class OverlayWindowManager {
                 boardMode: state.boardMode,
                 optionKeyHeld: optionHeld
             )
-            installCoalescedBackgroundMode(profile.backgroundMode, for: cameraID, panel: panel)
         }
 
         updateCameraPanelPlacement(for: nil, animated: false)
@@ -957,9 +904,6 @@ final class OverlayWindowManager {
                 boardMode: state.boardMode,
                 optionKeyHeld: optionHeld
             )
-            if previous?.backgroundMode != profile.backgroundMode {
-                installCoalescedBackgroundMode(profile.backgroundMode, for: cameraID, panel: panel)
-            }
 
             let sizeChanged = (previous?.overlaySize != profile.overlaySize)
             let positionAlsoChanged = (previous?.position != profile.position || previous?.customOrigin != profile.customOrigin)
@@ -975,33 +919,6 @@ final class OverlayWindowManager {
         if needsHoverSync {
             syncCameraHoverMonitors()
             evaluateCameraHoverState()
-        }
-    }
-
-    private func installCoalescedBackgroundMode(
-        _ mode: CameraBackgroundMode,
-        for cameraID: String,
-        panel: CameraOverlayPanel
-    ) {
-        let slot: LatestFrameSlot
-        if let existing = cameraFrameSlots[cameraID] {
-            slot = existing
-        } else {
-            let created = LatestFrameSlot()
-            cameraFrameSlots[cameraID] = created
-            slot = created
-        }
-        if mode == .off {
-            slot.clear()
-        }
-        cameraCaptureManager.setBackgroundMode(mode, for: cameraID) { [weak panel, slot] cgImage in
-            guard slot.store(cgImage) else { return }
-            DispatchQueue.main.async { [weak panel, slot] in
-                MainActor.assumeIsolated {
-                    guard let next = slot.take() else { return }
-                    panel?.updateSegmentedFrame(next)
-                }
-            }
         }
     }
 
@@ -1271,10 +1188,6 @@ final class OverlayWindowManager {
         case .setEdgeStyle(let style):
             var profile = state.profile(for: cameraID)
             profile.edgeStyle = style
-            state.setProfile(profile, for: cameraID)
-        case .setBackgroundMode(let mode):
-            var profile = state.profile(for: cameraID)
-            profile.backgroundMode = mode
             state.setProfile(profile, for: cameraID)
         case .setShape(let shape):
             var profile = state.profile(for: cameraID)

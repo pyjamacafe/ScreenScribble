@@ -1506,8 +1506,10 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertEqual(configCallbackCount, 1)
 
         // Reload with duplicate persisted entries -> deduplicated cleanly
+        defaults.set(["cam-alpha", "cam-alpha", "cam-beta", "cam-alpha"], forKey: "selectedCameraIDs")
         defaults.set(["cam-alpha", "cam-alpha", "cam-beta", "cam-alpha"], forKey: "enabledCameraIDs")
         let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.selectedCameraIDs, ["cam-alpha", "cam-beta"])
         XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-alpha", "cam-beta"])
     }
 

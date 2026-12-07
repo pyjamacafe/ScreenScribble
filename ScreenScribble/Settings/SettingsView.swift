@@ -4,10 +4,20 @@ import Carbon.HIToolbox
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+@Observable
+final class SettingsNavigationState {
+    var selectedTab: SettingsView.SettingsTab
+
+    init(selectedTab: SettingsView.SettingsTab = .general) {
+        self.selectedTab = selectedTab
+    }
+}
+
 /// Native macOS Settings / Preferences window with a left sidebar, centered app identity header,
 /// and bottom-left update controls. Unloaded completely when closed so idle memory and CPU remain minimal.
 struct SettingsView: View {
-    private enum SettingsTab: String, CaseIterable, Identifiable {
+    enum SettingsTab: String, CaseIterable, Identifiable {
         case general
         case annotations
         case whiteboard
@@ -38,7 +48,7 @@ struct SettingsView: View {
             case .annotations: return "paintbrush.pointed"
             case .whiteboard: return "rectangle.on.rectangle"
             case .keystrokes: return "command.square"
-            case .camera: return "video.circle"
+            case .camera: return CameraDeviceInfo.featureSymbolName
             case .recording: return "record.circle"
             case .shortcuts: return "keyboard"
             case .about: return "info.circle"
@@ -56,7 +66,7 @@ struct SettingsView: View {
             case .keystrokes:
                 return "Display the keys and shortcuts you press in a floating pill overlay—great for coding tutorials and live demos. Password fields are always hidden automatically."
             case .camera:
-                return "Float one or more live webcam or iPhone (Continuity Camera) video feeds on screen with custom shapes, corners, hover-fade, edge tucking, and background cutout."
+                return "Float one or more explicitly selected webcam or iPhone (Continuity Camera) feeds with tabbed per-camera setup, optional captions, shapes, corners, hover-fade, and edge tucking."
             case .recording:
                 return "Record your screen, annotations, keystrokes, camera overlays, and audio natively at crisp 2K Retina quality using Apple hardware encoding (0% CPU when idle)."
             case .shortcuts:
@@ -72,7 +82,27 @@ struct SettingsView: View {
     @Bindable var keystrokeMonitor: KeystrokeMonitor
     @Bindable var cameraCaptureManager: CameraCaptureManager
     @Bindable var recordingManager: ScreenRecordingManager
-    @State private var selectedTab: SettingsTab = .general
+    @Bindable var navigation: SettingsNavigationState
+
+    init(
+        state: SessionState,
+        updateManager: UpdateManager,
+        keystrokeMonitor: KeystrokeMonitor,
+        cameraCaptureManager: CameraCaptureManager,
+        recordingManager: ScreenRecordingManager,
+        navigation: SettingsNavigationState? = nil
+    ) {
+        self.state = state
+        self.updateManager = updateManager
+        self.keystrokeMonitor = keystrokeMonitor
+        self.cameraCaptureManager = cameraCaptureManager
+        self.recordingManager = recordingManager
+        self.navigation = navigation ?? SettingsNavigationState()
+    }
+
+    private var selectedTab: SettingsTab {
+        navigation.selectedTab
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -112,7 +142,7 @@ struct SettingsView: View {
                         isSelected: selectedTab == tab,
                         showBadge: tab == .about && updateManager.availableRelease != nil
                     ) {
-                        selectedTab = tab
+                        navigation.selectedTab = tab
                     }
                 }
             }
@@ -1625,24 +1655,111 @@ private struct KeystrokesSettingsPane: View {
 
 // MARK: - Camera Pane
 
+private enum CameraPaneTab: Hashable {
+    case overview
+    case camera(String)
+}
+
+private struct CameraConfigTabButton: View {
+    let title: String
+    let symbolName: String
+    let statusDotColor: Color?
+    let badgeText: String?
+    let isSelected: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let statusDotColor {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 6, height: 6)
+                }
+                Image(systemName: symbolName)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let badgeText {
+                    Text(badgeText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08)),
+                            in: Capsule()
+                        )
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: 196)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.accentColor.opacity(0.14)
+                            : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor.opacity(0.42) : Color.primary.opacity(isHovered ? 0.12 : 0.0),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct CameraCaptionPillPreview: NSViewRepresentable {
+    let style: CameraCaptionStyle
+    let videoWidth: CGFloat
+    let edgeStyle: CameraEdgeStyle
+
+    func makeNSView(context: Context) -> CameraCaptionPillView {
+        CameraCaptionPillView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: CameraCaptionPillView, context: Context) {
+        let layout = style.measuredLayout(forVideoWidth: videoWidth, edgeStyle: edgeStyle)
+        nsView.update(style: style, layout: layout)
+    }
+}
+
 private struct CameraSettingsPane: View {
+    private static let installedFontFamilies: [String] = {
+        NSFontManager.shared.availableFontFamilies
+            .filter { !$0.isEmpty && !$0.hasPrefix(".") }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }()
+
     @Bindable var state: SessionState
     @Bindable var cameraCaptureManager: CameraCaptureManager
 
-    private func resolvedEditingID(in devices: [CameraDeviceInfo]) -> String {
-        if !state.editingCameraID.isEmpty,
-           devices.contains(where: { $0.id == state.editingCameraID }) {
-            return state.editingCameraID
-        }
-        if let firstEnabled = state.enabledCameraIDs.first(where: { id in
-            devices.contains(where: { $0.id == id })
-        }) {
-            return firstEnabled
-        }
-        return devices.first?.id ?? SessionState.defaultCameraProfileKey
-    }
-
+    @State private var activeSubTab: CameraPaneTab = .overview
     @State private var selectedOrientation: CameraOrientation = .landscape
+
+    private var resolvedSubTab: CameraPaneTab {
+        if case .camera(let id) = activeSubTab, state.isCameraSelected(id) {
+            return .camera(id)
+        }
+        return .overview
+    }
 
     private func updateProfile(for id: String, _ mutate: (inout CameraDeviceProfile) -> Void) {
         var updated = state.profile(for: id)
@@ -1650,437 +1767,876 @@ private struct CameraSettingsPane: View {
         state.setProfile(updated, for: id)
     }
 
-    var body: some View {
-        let devices = cameraCaptureManager.availableDevices
-        let editingID = resolvedEditingID(in: devices)
-        let profile = state.profile(for: editingID)
-        let editingName = devices.first(where: { $0.id == editingID })?.name ?? "Default Camera"
-        let orientation: CameraOrientation = profile.aspectRatio == .ratio1x1
-            ? selectedOrientation
-            : profile.aspectRatio.orientation
-
-        Form {
-            Section("Floating Camera Overlays") {
-                Toggle(isOn: $state.showCameraOverlay) {
-                    SettingsRowLabel(
-                        title: "Show Camera Overlays",
-                        subtitle: "Float one or more live cameras above annotations. Toggle globally with \(state.shortcut(for: .toggleCamera).displayString).",
-                        symbol: "video",
-                        color: .blue
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        HStack(alignment: .top, spacing: 10) {
-                            SettingsIconBadge(
-                                symbol: "camera.aperture",
-                                color: cameraCaptureManager.hasPermission ? .green : (cameraCaptureManager.isPermissionDenied ? .orange : .secondary)
-                            )
-                            .padding(.top, 1)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Camera Access")
-                                if cameraCaptureManager.hasPermission {
-                                    Text("Granted — cameras shut off completely when hidden (0% idle CPU).")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                } else if cameraCaptureManager.isPermissionDenied {
-                                    Text("Denied — enable ScreenScribble in System Settings → Privacy & Security → Camera.")
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
-                                } else {
-                                    Text("Prompted only when you enable Camera Overlays.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        Spacer()
-                        if cameraCaptureManager.hasPermission {
-                            Image(systemName: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                        } else if cameraCaptureManager.isPermissionDenied {
-                            Button("Open Camera Settings…") {
-                                cameraCaptureManager.openCameraPrivacySettings()
-                            }
-                            .buttonStyle(.borderedProminent)
-                        } else {
-                            Button("Grant Access") {
-                                Task {
-                                    _ = await cameraCaptureManager.requestAccessIfNeeded()
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-
-                    SettingsPermissionExplanation(
-                        whyNeeded: "Lets ScreenScribble read live video from your Mac's webcam, USB camera, or iPhone (Continuity Camera) only while Camera Overlays are turned on.",
-                        ifNotGranted: "Floating Camera Overlays will stay blank and cannot show your video feed. Annotations, Whiteboard, Keystrokes, Virtual Screen, and Screen Recording (without webcam PiP) still work normally."
-                    )
-                }
-
-                if let error = cameraCaptureManager.lastErrorMessage, state.showCameraOverlay {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                HStack {
-                    SettingsRowLabel(
-                        title: "macOS Video Effects",
-                        subtitle: "Portrait, Studio Light, and Background Replacement in macOS Control Center (applies app-wide across active cameras).",
-                        symbol: "wand.and.stars",
-                        color: .purple
-                    )
-                    Spacer()
-                    Button("Open Video Effects…") {
-                        cameraCaptureManager.openSystemVideoEffects()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!state.showCameraOverlay)
-                }
-            }
-
-            Section("Active Cameras (Multi-Select)") {
-                if devices.isEmpty {
-                    Text("No cameras detected. Connect a webcam or iPhone (Continuity Camera) to configure it here.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(devices) { device in
-                        let isEnabled = state.isCameraEnabled(device.id)
-                        let isSelectedForEdit = (editingID == device.id)
-                        let deviceProfile = isSelectedForEdit ? profile : state.profile(for: device.id)
-                        let isPhone = device.name.localizedCaseInsensitiveContains("iphone")
-
-                        HStack(spacing: 10) {
-                            Toggle(isOn: Binding(
-                                get: { isEnabled },
-                                set: { enabled in
-                                    state.setCameraEnabled(enabled, for: device.id)
-                                    if enabled {
-                                        state.editingCameraID = device.id
-                                    }
-                                }
-                            )) {
-                                HStack(alignment: .top, spacing: 10) {
-                                    SettingsIconBadge(
-                                        symbol: isPhone ? "iphone" : (device.isExternal ? "web.camera" : "video.fill"),
-                                        color: isEnabled ? .teal : .secondary
-                                    )
-                                    .padding(.top, 1)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(device.name)
-                                                .fontWeight(isSelectedForEdit ? .semibold : .regular)
-                                            if device.isExternal {
-                                                Text("External")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(Color.primary.opacity(0.08), in: Capsule())
-                                            }
-                                        }
-                                        Text("\(deviceProfile.aspectRatio.title) · \(deviceProfile.shape.title) · \(deviceProfile.edgeStyle.title) · \(deviceProfile.customOrigin == nil ? deviceProfile.position.title : "Custom")")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-
-                            Spacer()
-
-                            Button(isSelectedForEdit ? "Editing" : "Configure") {
-                                state.editingCameraID = device.id
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .tint(isSelectedForEdit ? .accentColor : nil)
-                        }
-                    }
-
-                    Text("Check multiple cameras to display them simultaneously. Click **Configure** on any camera to customize its individual settings below.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("Framing & Shape — \(editingName)") {
-                Picker(selection: Binding(
-                    get: { orientation },
-                    set: { newOrientation in
-                        selectedOrientation = newOrientation
-                        updateProfile(for: editingID) { updated in
-                            updated.aspectRatio = updated.aspectRatio.flipped(to: newOrientation)
-                        }
-                    }
-                )) {
-                    ForEach(CameraOrientation.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "Orientation", symbol: "rectangle.portrait.rotate", color: .blue)
-                }
-                .pickerStyle(.segmented)
-                .disabled(profile.shape == .circle)
-
-                Picker(selection: Binding(
-                    get: { profile.aspectRatio },
-                    set: { newValue in
-                        if newValue != .ratio1x1 {
-                            selectedOrientation = newValue.orientation
-                        }
-                        updateProfile(for: editingID) { $0.aspectRatio = newValue }
-                    }
-                )) {
-                    ForEach(CameraAspectRatio.cases(for: orientation)) { ratio in
-                        Text(ratio.title).tag(ratio)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "Aspect Ratio", symbol: "aspectratio", color: .indigo)
-                }
-                .pickerStyle(.segmented)
-                .disabled(profile.shape == .circle)
-
-                Picker(selection: Binding(
-                    get: { profile.shape },
-                    set: { newValue in updateProfile(for: editingID) { $0.shape = newValue } }
-                )) {
-                    ForEach(CameraShape.allCases) { shape in
-                        Text(shape.title).tag(shape)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "Shape", symbol: "circle.square", color: .purple)
-                }
-                .pickerStyle(.segmented)
-
-                HStack {
-                    SettingsRowLabel(title: "Overlay Width", symbol: "arrow.left.and.right", color: .teal)
-                    Slider(
-                        value: Binding(
-                            get: { Double(profile.width) },
-                            set: { newValue in updateProfile(for: editingID) { $0.width = CGFloat(newValue) } }
-                        ),
-                        in: Double(CameraDeviceProfile.widthRange.lowerBound)...Double(CameraDeviceProfile.widthRange.upperBound),
-                        step: 4
-                    )
-                    Text("\(Int(profile.width.rounded())) pt")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 52, alignment: .trailing)
-                }
-
-                HStack {
-                    SettingsRowLabel(title: "Digital Zoom", symbol: "plus.magnifyingglass", color: .blue)
-                    Slider(
-                        value: Binding(
-                            get: { profile.zoom },
-                            set: { newValue in updateProfile(for: editingID) { $0.zoom = newValue } }
-                        ),
-                        in: CameraDeviceProfile.zoomRange,
-                        step: 0.05
-                    )
-                    Text("\(profile.zoom, specifier: "%.2f")×")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 52, alignment: .trailing)
-                }
-
-                Toggle(isOn: Binding(
-                    get: { profile.isMirrored },
-                    set: { newValue in updateProfile(for: editingID) { $0.isMirrored = newValue } }
-                )) {
-                    SettingsRowLabel(
-                        title: "Mirror Horizontally",
-                        symbol: "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                        color: .orange
-                    )
-                }
-
-                HStack {
-                    Text("All settings below apply only to \(editingName).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        state.resetProfile(for: editingID)
-                    } label: {
-                        Label("Reset Camera Preset", systemImage: "arrow.counterclockwise")
-                    }
-                    .controlSize(.small)
-                }
-            }
-
-            Section("Background & Edge Style — \(editingName)") {
-                Picker(selection: Binding(
-                    get: { profile.backgroundMode },
-                    set: { newValue in updateProfile(for: editingID) { $0.backgroundMode = newValue } }
-                )) {
-                    ForEach(CameraBackgroundMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "Person Segmentation", symbol: "person.crop.rectangle", color: .purple)
-                }
-                .pickerStyle(.segmented)
-
-                Text(profile.backgroundMode.description)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Picker(selection: Binding(
-                    get: { profile.edgeStyle },
-                    set: { newValue in updateProfile(for: editingID) { $0.edgeStyle = newValue } }
-                )) {
-                    ForEach(CameraEdgeStyle.allCases) { style in
-                        Text(style.title).tag(style)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "Edge Style", symbol: "square.dashed", color: .teal)
-                }
-                .pickerStyle(.segmented)
-
-                Text(profile.edgeStyle.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if profile.edgeStyle == .feathered {
-                    HStack {
-                        SettingsRowLabel(title: "Edge Softness", symbol: "aqi.medium", color: .cyan)
-                        Slider(
-                            value: Binding(
-                                get: { profile.edgeFeatherAmount },
-                                set: { newValue in updateProfile(for: editingID) { $0.edgeFeatherAmount = newValue } }
-                            ),
-                            in: CameraDeviceProfile.edgeFeatherRange,
-                            step: 0.01
-                        )
-                        Text("\(Int((profile.edgeFeatherAmount * 100).rounded()))%")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                }
-
-                if profile.shape == .roundedRect {
-                    HStack {
-                        SettingsRowLabel(title: "Corner Radius", symbol: "square.on.square", color: .indigo)
-                        Slider(
-                            value: Binding(
-                                get: { Double(profile.cornerRadius) },
-                                set: { newValue in updateProfile(for: editingID) { $0.cornerRadius = CGFloat(newValue) } }
-                            ),
-                            in: Double(CameraDeviceProfile.cornerRadiusRange.lowerBound)...Double(CameraDeviceProfile.cornerRadiusRange.upperBound),
-                            step: 2
-                        )
-                        Text("\(Int(profile.cornerRadius.rounded())) pt")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 52, alignment: .trailing)
-                    }
-                }
-
-                if profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout {
-                    HStack {
-                        SettingsRowLabel(title: "Border Width", symbol: "square.inset.filled", color: .secondary)
-                        Slider(
-                            value: Binding(
-                                get: { Double(profile.borderWidth) },
-                                set: { newValue in updateProfile(for: editingID) { $0.borderWidth = CGFloat(newValue) } }
-                            ),
-                            in: Double(CameraDeviceProfile.borderWidthRange.lowerBound)...Double(CameraDeviceProfile.borderWidthRange.upperBound),
-                            step: 0.5
-                        )
-                        Text("\(profile.borderWidth, specifier: "%.1f") pt")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 52, alignment: .trailing)
-                    }
-                }
-            }
-
-            Section("Position & Cursor Hover — \(editingName)") {
-                HStack {
-                    Picker(selection: Binding(
-                        get: { profile.position },
-                        set: { state.snapCamera(editingID, to: $0) }
-                    )) {
-                        ForEach(CameraSmartPosition.allCases) { pos in
-                            Text(pos.title).tag(pos)
-                        }
-                    } label: {
-                        SettingsRowLabel(title: "Smart Position", symbol: "pip", color: .blue)
-                    }
-
-                    Button {
-                        state.cycleCameraPosition(for: editingID)
-                    } label: {
-                        Label("Cycle Corner", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                Toggle(isOn: Binding(
-                    get: { profile.startTucked },
-                    set: { newValue in updateProfile(for: editingID) { $0.startTucked = newValue } }
-                )) {
-                    SettingsRowLabel(
-                        title: "Start Tucked to Edge",
-                        subtitle: "Begin tucked at the nearest left/right screen edge with a clickable PiP handle when this camera turns on.",
-                        symbol: "pip.enter",
-                        color: .indigo
-                    )
-                }
-
-                Text("Hold **⌥ Option** to drag or right-click any camera overlay (cameras stay click-through otherwise so you can draw and click behind them). Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Picker(selection: Binding(
-                    get: { profile.hoverBehavior },
-                    set: { newValue in updateProfile(for: editingID) { $0.hoverBehavior = newValue } }
-                )) {
-                    ForEach(CameraHoverBehavior.allCases) { behavior in
-                        Text(behavior.title).tag(behavior)
-                    }
-                } label: {
-                    SettingsRowLabel(title: "Cursor Hover", symbol: "cursorarrow.motionlines", color: .orange)
-                }
-                .pickerStyle(.segmented)
-
-                Text(profile.hoverBehavior.description)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if profile.hoverBehavior != .off {
-                    HStack {
-                        SettingsRowLabel(title: "Hover Opacity", symbol: "circle.lefthalf.filled", color: .secondary)
-                        Slider(
-                            value: Binding(
-                                get: { profile.hoverOpacity },
-                                set: { newValue in updateProfile(for: editingID) { $0.hoverOpacity = newValue } }
-                            ),
-                            in: CameraDeviceProfile.hoverOpacityRange,
-                            step: 0.01
-                        )
-                        Text("\(Int((profile.hoverOpacity * 100).rounded()))%")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                }
+    private func disconnectCamera(_ cameraID: String) {
+        let currentIndex = state.selectedCameraIDs.firstIndex(of: cameraID)
+        let wasViewingThisTab = (activeSubTab == .camera(cameraID))
+        state.setCameraSelected(false, for: cameraID)
+        if wasViewingThisTab {
+            if let currentIndex, !state.selectedCameraIDs.isEmpty {
+                let nextIndex = min(currentIndex, state.selectedCameraIDs.count - 1)
+                let nextID = state.selectedCameraIDs[nextIndex]
+                activeSubTab = .camera(nextID)
+                state.editingCameraID = nextID
+            } else {
+                activeSubTab = .overview
             }
         }
-        .formStyle(.grouped)
+    }
+
+    private func statusDotColor(for cameraID: String, isConnected: Bool) -> Color {
+        guard isConnected else { return .secondary.opacity(0.45) }
+        guard state.isCameraEnabled(cameraID) else { return .orange }
+        if state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID) {
+            return .green
+        }
+        return .teal
+    }
+
+    var body: some View {
+        let devices = cameraCaptureManager.availableDevices
+        let deviceByID = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
+        let currentTab = resolvedSubTab
+
+        VStack(spacing: 0) {
+            cameraTabStrip(devices: devices, deviceByID: deviceByID, currentTab: currentTab)
+            Divider()
+
+            Form {
+                switch currentTab {
+                case .overview:
+                    overviewSections(devices: devices, deviceByID: deviceByID)
+                case .camera(let cameraID):
+                    cameraConfigSections(
+                        cameraID: cameraID,
+                        liveDevice: deviceByID[cameraID],
+                        connectedDevices: devices
+                    )
+                }
+            }
+            .formStyle(.grouped)
+        }
         .onAppear {
             cameraCaptureManager.refreshAuthorizationStatus()
             cameraCaptureManager.refreshDevices()
-            if state.editingCameraID.isEmpty, let first = cameraCaptureManager.availableDevices.first {
-                state.editingCameraID = first.id
+            state.rememberCameraNames(cameraCaptureManager.availableDevices)
+            if case .camera(let id) = activeSubTab, !state.isCameraSelected(id) {
+                activeSubTab = .overview
             }
         }
+        .onChange(of: cameraCaptureManager.availableDevices) { _, updated in
+            state.rememberCameraNames(updated)
+        }
+        .onChange(of: state.selectedCameraIDs) { _, updated in
+            if case .camera(let id) = activeSubTab, !updated.contains(id) {
+                activeSubTab = .overview
+            }
+        }
+    }
+
+    private func cameraTabStrip(
+        devices: [CameraDeviceInfo],
+        deviceByID: [String: CameraDeviceInfo],
+        currentTab: CameraPaneTab
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                CameraConfigTabButton(
+                    title: "Cameras",
+                    symbolName: CameraDeviceInfo.featureSymbolName,
+                    statusDotColor: nil,
+                    badgeText: state.selectedCameraIDs.isEmpty ? nil : "\(state.selectedCameraIDs.count)",
+                    isSelected: currentTab == .overview,
+                    helpText: "Manage active/connected and available cameras"
+                ) {
+                    activeSubTab = .overview
+                }
+
+                if !state.selectedCameraIDs.isEmpty {
+                    Divider()
+                        .frame(height: 18)
+                        .padding(.horizontal, 2)
+
+                    ForEach(state.selectedCameraIDs, id: \.self) { cameraID in
+                        let live = deviceByID[cameraID]
+                        let name = state.displayName(forCameraID: cameraID, connectedDevices: devices)
+                        let symbol = live?.symbolName ?? CameraDeviceInfo.symbolName(forName: name, isExternal: false)
+                        let dotColor = statusDotColor(for: cameraID, isConnected: live != nil)
+                        let statusText: String = {
+                            guard live != nil else { return "\(name) (Offline)" }
+                            if !state.isCameraEnabled(cameraID) { return "\(name) (Hidden)" }
+                            if state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID) {
+                                return "\(name) (Live)"
+                            }
+                            return "\(name) (Connected)"
+                        }()
+
+                        CameraConfigTabButton(
+                            title: name,
+                            symbolName: symbol,
+                            statusDotColor: dotColor,
+                            badgeText: nil,
+                            isSelected: currentTab == .camera(cameraID),
+                            helpText: statusText
+                        ) {
+                            state.editingCameraID = cameraID
+                            activeSubTab = .camera(cameraID)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+    }
+
+    @ViewBuilder
+    private func overviewSections(
+        devices: [CameraDeviceInfo],
+        deviceByID: [String: CameraDeviceInfo]
+    ) -> some View {
+        let selectedIDs = state.selectedCameraIDs
+        let unselectedDevices = devices.filter { !state.isCameraSelected($0.id) }
+
+        Section("Floating Camera Overlays") {
+            Toggle(isOn: $state.showCameraOverlay) {
+                SettingsRowLabel(
+                    title: "Show Camera Overlays",
+                    subtitle: "Float your selected live cameras above annotations. Toggle globally with \(state.shortcut(for: .toggleCamera).displayString).",
+                    symbol: CameraDeviceInfo.featureSymbolName,
+                    color: .blue
+                )
+            }
+
+            if state.showCameraOverlay && selectedIDs.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("No cameras are selected yet. Click **Connect** on a camera under Available Cameras below to start displaying it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    HStack(alignment: .top, spacing: 10) {
+                        SettingsIconBadge(
+                            symbol: "camera.aperture",
+                            color: cameraCaptureManager.hasPermission ? .green : (cameraCaptureManager.isPermissionDenied ? .orange : .secondary)
+                        )
+                        .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Camera Access")
+                            if cameraCaptureManager.hasPermission {
+                                Text("Granted — only selected cameras connect, and shut off completely when hidden (0% idle CPU).")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else if cameraCaptureManager.isPermissionDenied {
+                                Text("Denied — enable ScreenScribble in System Settings → Privacy & Security → Camera.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("Prompted only when you enable Camera Overlays with a selected camera.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Spacer()
+                    if cameraCaptureManager.hasPermission {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                    } else if cameraCaptureManager.isPermissionDenied {
+                        Button("Open Camera Settings…") {
+                            cameraCaptureManager.openCameraPrivacySettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Grant Access") {
+                            Task {
+                                _ = await cameraCaptureManager.requestAccessIfNeeded()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                SettingsPermissionExplanation(
+                    whyNeeded: "Lets ScreenScribble read live video strictly from cameras you explicitly select while Camera Overlays are turned on.",
+                    ifNotGranted: "Floating Camera Overlays will stay blank and cannot show your video feed. Annotations, Whiteboard, Keystrokes, Virtual Screen, and Screen Recording (without webcam PiP) still work normally."
+                )
+            }
+
+            if let error = cameraCaptureManager.lastErrorMessage, state.showCameraOverlay {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                SettingsRowLabel(
+                    title: "macOS Video Effects",
+                    subtitle: "Portrait, Studio Light, and Background Replacement in macOS Control Center (applies app-wide across active cameras).",
+                    symbol: "wand.and.stars",
+                    color: .purple
+                )
+                Spacer()
+                Button("Open Video Effects…") {
+                    cameraCaptureManager.openSystemVideoEffects()
+                }
+                .buttonStyle(.bordered)
+                .disabled(!state.showCameraOverlay)
+            }
+        }
+
+        Section(selectedIDs.isEmpty ? "Active / Connected Cameras" : "Active / Connected Cameras (\(selectedIDs.count))") {
+            if selectedIDs.isEmpty {
+                HStack(spacing: 10) {
+                    SettingsIconBadge(symbol: CameraDeviceInfo.emptySelectionSymbolName, color: .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("No Cameras Selected")
+                            .fontWeight(.medium)
+                        Text("Only cameras you explicitly connect appear in the menu bar and get a configuration tab above.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+            } else {
+                ForEach(selectedIDs, id: \.self) { cameraID in
+                    let live = deviceByID[cameraID]
+                    let name = state.displayName(forCameraID: cameraID, connectedDevices: devices)
+                    let isConnected = (live != nil)
+                    let isEnabled = state.isCameraEnabled(cameraID)
+                    let isLiveCapturing = isConnected && isEnabled && state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID)
+                    let deviceProfile = state.profile(for: cameraID)
+                    let symbol = live?.symbolName ?? CameraDeviceInfo.symbolName(forName: name, isExternal: false)
+                    let badgeColor: Color = !isConnected ? .secondary : (isLiveCapturing ? .green : (isEnabled ? .teal : .orange))
+
+                    HStack(spacing: 10) {
+                        HStack(alignment: .top, spacing: 10) {
+                            SettingsIconBadge(symbol: symbol, color: badgeColor)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(name)
+                                        .fontWeight(.medium)
+                                        .lineLimit(1)
+                                    if live?.isExternal == true {
+                                        cameraStatusPill("External", tint: .secondary)
+                                    }
+                                    if !isConnected {
+                                        cameraStatusPill("Offline", tint: .secondary)
+                                    } else if isLiveCapturing {
+                                        cameraStatusPill("Live", tint: .green)
+                                    } else if !isEnabled {
+                                        cameraStatusPill("Hidden", tint: .orange)
+                                    }
+                                }
+                                let captionNote = deviceProfile.caption.hasVisibleText ? " · “\(deviceProfile.caption.trimmedText)”" : ""
+                                Text("\(deviceProfile.aspectRatio.title) · \(deviceProfile.shape.title) · \(deviceProfile.edgeStyle.title) · \(deviceProfile.customOrigin == nil ? deviceProfile.position.title : "Custom")\(captionNote)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Toggle(isOn: Binding(
+                            get: { state.isCameraEnabled(cameraID) },
+                            set: { state.setCameraEnabled($0, for: cameraID) }
+                        )) {
+                            EmptyView()
+                        }
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .help(isEnabled ? "Hide overlay (stays in menu bar & tabs)" : "Show overlay when Camera Overlays are active")
+
+                        Button("Configure") {
+                            state.editingCameraID = cameraID
+                            activeSubTab = .camera(cameraID)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            disconnectCamera(cameraID)
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Disconnect and remove from Active list & menu bar")
+                    }
+                }
+
+                Text("Only these cameras can connect and appear in the menu bar. Click a camera's tab above or **Configure** to customize it. Toggle a switch to temporarily hide it without removing it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        Section {
+            if devices.isEmpty {
+                Text("No cameras detected. Plug in a webcam or enable iPhone (Continuity Camera), then click Refresh.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if unselectedDevices.isEmpty {
+                Text("All detected cameras are currently in your Active / Connected list.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(unselectedDevices) { device in
+                    HStack(spacing: 10) {
+                        SettingsIconBadge(symbol: device.symbolName, color: .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(device.name)
+                                    .lineLimit(1)
+                                if device.isExternal {
+                                    cameraStatusPill("External", tint: .secondary)
+                                }
+                            }
+                            Text("Available — not connected and hidden from menu bar")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            state.setCameraSelected(true, for: device.id, name: device.name)
+                        } label: {
+                            Label("Connect", systemImage: "plus.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Text("Newly discovered and unselected cameras stay here and are never activated automatically.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            HStack {
+                Text(unselectedDevices.isEmpty ? "Available Cameras" : "Available Cameras (\(unselectedDevices.count))")
+                Spacer()
+                Button {
+                    cameraCaptureManager.refreshDevices()
+                    state.rememberCameraNames(cameraCaptureManager.availableDevices)
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Re-scan connected cameras")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cameraConfigSections(
+        cameraID: String,
+        liveDevice: CameraDeviceInfo?,
+        connectedDevices: [CameraDeviceInfo]
+    ) -> some View {
+        let profile = state.profile(for: cameraID)
+        let cameraName = state.displayName(forCameraID: cameraID, connectedDevices: connectedDevices)
+        let isConnected = (liveDevice != nil)
+        let isEnabled = state.isCameraEnabled(cameraID)
+        let isLiveCapturing = isConnected && isEnabled && state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID)
+        let symbol = liveDevice?.symbolName ?? CameraDeviceInfo.symbolName(forName: cameraName, isExternal: false)
+        let badgeColor: Color = !isConnected ? .secondary : (isLiveCapturing ? .green : (isEnabled ? .teal : .orange))
+        let orientation: CameraOrientation = profile.aspectRatio == .ratio1x1
+            ? selectedOrientation
+            : profile.aspectRatio.orientation
+        let videoSize = profile.videoSize
+        let totalSize = profile.overlaySize
+        let statusLine: String = {
+            let sizeDesc = "\(Int(videoSize.width)) × \(Int(videoSize.height)) pt"
+                + (totalSize.height > videoSize.height ? " (+\(Int((totalSize.height - videoSize.height).rounded())) pt caption)" : "")
+            if !isConnected {
+                return "Offline (disconnected) · settings are saved · \(sizeDesc)"
+            }
+            if isLiveCapturing {
+                return "Live · \(sizeDesc)"
+            }
+            if isEnabled {
+                return "Connected · ready when overlays are turned on · \(sizeDesc)"
+            }
+            return "Connected · hidden in overlay · \(sizeDesc)"
+        }()
+
+        Section {
+            HStack(spacing: 10) {
+                SettingsIconBadge(symbol: symbol, color: badgeColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(cameraName)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                        if liveDevice?.isExternal == true {
+                            cameraStatusPill("External", tint: .secondary)
+                        }
+                        if !isConnected {
+                            cameraStatusPill("Offline", tint: .secondary)
+                        } else if isLiveCapturing {
+                            cameraStatusPill("Live", tint: .green)
+                        }
+                    }
+                    Text(statusLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle(isOn: Binding(
+                    get: { state.isCameraEnabled(cameraID) },
+                    set: { state.setCameraEnabled($0, for: cameraID) }
+                )) {
+                    Text("Show")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                Button {
+                    state.resetProfile(for: cameraID)
+                } label: {
+                    Label("Reset", systemImage: "arrow.counterclockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Reset framing, caption, edge style, and position to defaults")
+
+                Button(role: .destructive) {
+                    disconnectCamera(cameraID)
+                } label: {
+                    Label("Disconnect", systemImage: "minus.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Disconnect and move back to Available Cameras")
+            }
+        }
+
+        Section("Framing & Shape") {
+            Picker(selection: Binding(
+                get: { orientation },
+                set: { newOrientation in
+                    selectedOrientation = newOrientation
+                    updateProfile(for: cameraID) { updated in
+                        updated.aspectRatio = updated.aspectRatio.flipped(to: newOrientation)
+                    }
+                }
+            )) {
+                ForEach(CameraOrientation.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            } label: {
+                SettingsRowLabel(title: "Orientation", symbol: "rectangle.portrait.rotate", color: .blue)
+            }
+            .pickerStyle(.segmented)
+            .disabled(profile.shape == .circle)
+
+            Picker(selection: Binding(
+                get: { profile.aspectRatio },
+                set: { newValue in
+                    if newValue != .ratio1x1 {
+                        selectedOrientation = newValue.orientation
+                    }
+                    updateProfile(for: cameraID) { $0.aspectRatio = newValue }
+                }
+            )) {
+                ForEach(CameraAspectRatio.cases(for: orientation)) { ratio in
+                    Text(ratio.title).tag(ratio)
+                }
+            } label: {
+                SettingsRowLabel(title: "Aspect Ratio", symbol: "aspectratio", color: .indigo)
+            }
+            .pickerStyle(.segmented)
+            .disabled(profile.shape == .circle)
+
+            Picker(selection: Binding(
+                get: { profile.shape },
+                set: { newValue in updateProfile(for: cameraID) { $0.shape = newValue } }
+            )) {
+                ForEach(CameraShape.allCases) { shape in
+                    Text(shape.title).tag(shape)
+                }
+            } label: {
+                SettingsRowLabel(title: "Shape", symbol: "circle.square", color: .purple)
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                SettingsRowLabel(title: "Overlay Width", symbol: "arrow.left.and.right", color: .teal)
+                Slider(
+                    value: Binding(
+                        get: { Double(profile.width) },
+                        set: { newValue in updateProfile(for: cameraID) { $0.width = CGFloat(newValue) } }
+                    ),
+                    in: Double(CameraDeviceProfile.widthRange.lowerBound)...Double(CameraDeviceProfile.widthRange.upperBound),
+                    step: 4
+                )
+                Text("\(Int(profile.width.rounded())) pt")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 52, alignment: .trailing)
+            }
+
+            HStack {
+                SettingsRowLabel(title: "Digital Zoom", symbol: "plus.magnifyingglass", color: .blue)
+                Slider(
+                    value: Binding(
+                        get: { profile.zoom },
+                        set: { newValue in updateProfile(for: cameraID) { $0.zoom = newValue } }
+                    ),
+                    in: CameraDeviceProfile.zoomRange,
+                    step: 0.05
+                )
+                Text("\(profile.zoom, specifier: "%.2f")×")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 52, alignment: .trailing)
+            }
+
+            Toggle(isOn: Binding(
+                get: { profile.isMirrored },
+                set: { newValue in updateProfile(for: cameraID) { $0.isMirrored = newValue } }
+            )) {
+                SettingsRowLabel(
+                    title: "Mirror Horizontally",
+                    subtitle: "Flips only the video feed; caption text always stays readable.",
+                    symbol: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                    color: .orange
+                )
+            }
+        }
+
+        Section("Caption Text") {
+            HStack(spacing: 8) {
+                SettingsRowLabel(
+                    title: "Label Below Camera",
+                    symbol: "captions.bubble",
+                    color: .blue
+                )
+                Spacer(minLength: 12)
+                HStack(spacing: 4) {
+                    TextField(
+                        "Leave empty to show nothing",
+                        text: Binding(
+                            get: { profile.caption.text },
+                            set: { newValue in
+                                let bounded = newValue.count > CameraCaptionStyle.maxTextLength
+                                    ? String(newValue.prefix(CameraCaptionStyle.maxTextLength))
+                                    : newValue
+                                updateProfile(for: cameraID) { $0.caption.text = bounded }
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 240)
+
+                    if !profile.caption.text.isEmpty {
+                        Button {
+                            updateProfile(for: cameraID) { $0.caption.text = "" }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear caption text")
+                    }
+                }
+            }
+
+            Picker(selection: Binding(
+                get: { profile.caption.fontFamily },
+                set: { newFamily in updateProfile(for: cameraID) { $0.caption.fontFamily = newFamily } }
+            )) {
+                ForEach(CameraCaptionFontPreset.allCases) { preset in
+                    Text(preset.title).tag(preset.rawValue)
+                }
+                if !Self.installedFontFamilies.isEmpty {
+                    Divider()
+                    ForEach(Self.installedFontFamilies, id: \.self) { family in
+                        Text(family).tag(family)
+                    }
+                }
+                if !profile.caption.fontFamily.isEmpty,
+                   CameraCaptionFontPreset(rawValue: profile.caption.fontFamily) == nil,
+                   !Self.installedFontFamilies.contains(profile.caption.fontFamily) {
+                    Divider()
+                    Text(profile.caption.fontFamily).tag(profile.caption.fontFamily)
+                }
+            } label: {
+                SettingsRowLabel(title: "Font", symbol: "textformat", color: .indigo)
+            }
+
+            HStack {
+                SettingsRowLabel(title: "Style", symbol: "character.textbox", color: .purple)
+                Spacer()
+                HStack(spacing: 6) {
+                    captionFormatToggle(
+                        symbol: "bold",
+                        help: "Bold",
+                        isOn: profile.caption.isBold
+                    ) {
+                        updateProfile(for: cameraID) { $0.caption.isBold.toggle() }
+                    }
+                    captionFormatToggle(
+                        symbol: "italic",
+                        help: "Italic",
+                        isOn: profile.caption.isItalic
+                    ) {
+                        updateProfile(for: cameraID) { $0.caption.isItalic.toggle() }
+                    }
+                    captionFormatToggle(
+                        symbol: "underline",
+                        help: "Underline",
+                        isOn: profile.caption.isUnderlined
+                    ) {
+                        updateProfile(for: cameraID) { $0.caption.isUnderlined.toggle() }
+                    }
+                }
+            }
+
+            HStack {
+                SettingsRowLabel(title: "Font Size", symbol: "textformat.size", color: .teal)
+                Slider(
+                    value: Binding(
+                        get: { Double(profile.caption.fontSize) },
+                        set: { newSize in updateProfile(for: cameraID) { $0.caption.fontSize = CGFloat(newSize) } }
+                    ),
+                    in: Double(CameraCaptionStyle.fontSizeRange.lowerBound)...Double(CameraCaptionStyle.fontSizeRange.upperBound),
+                    step: 1
+                )
+                Text("\(Int(profile.caption.fontSize.rounded())) pt")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, alignment: .trailing)
+            }
+
+            if profile.caption.hasVisibleText {
+                let previewMaxWidth = min(profile.videoSize.width, 460)
+                let previewLayout = profile.caption.measuredLayout(forVideoWidth: previewMaxWidth, edgeStyle: profile.edgeStyle)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Preview")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.secondary.opacity(0.14), Color.secondary.opacity(0.06)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        CameraCaptionPillPreview(
+                            style: profile.caption,
+                            videoWidth: previewMaxWidth,
+                            edgeStyle: profile.edgeStyle
+                        )
+                        .frame(width: previewLayout.pillSize.width, height: previewLayout.pillSize.height)
+                        .padding(.vertical, 10)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: previewLayout.pillSize.height + 20)
+                }
+            } else {
+                Text("Shown centered underneath this camera overlay only when text is entered.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        Section("Edge Style") {
+            Picker(selection: Binding(
+                get: { profile.edgeStyle },
+                set: { newValue in updateProfile(for: cameraID) { $0.edgeStyle = newValue } }
+            )) {
+                ForEach(CameraEdgeStyle.allCases) { style in
+                    Text(style.title).tag(style)
+                }
+            } label: {
+                SettingsRowLabel(title: "Edge Style", symbol: "square.dashed", color: .teal)
+            }
+            .pickerStyle(.segmented)
+
+            Text(profile.edgeStyle.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if profile.edgeStyle == .feathered {
+                HStack {
+                    SettingsRowLabel(title: "Edge Softness", symbol: "aqi.medium", color: .cyan)
+                    Slider(
+                        value: Binding(
+                            get: { profile.edgeFeatherAmount },
+                            set: { newValue in updateProfile(for: cameraID) { $0.edgeFeatherAmount = newValue } }
+                        ),
+                        in: CameraDeviceProfile.edgeFeatherRange,
+                        step: 0.01
+                    )
+                    Text("\(Int((profile.edgeFeatherAmount * 100).rounded()))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+
+            if profile.shape == .roundedRect {
+                HStack {
+                    SettingsRowLabel(title: "Corner Radius", symbol: "square.on.square", color: .indigo)
+                    Slider(
+                        value: Binding(
+                            get: { Double(profile.cornerRadius) },
+                            set: { newValue in updateProfile(for: cameraID) { $0.cornerRadius = CGFloat(newValue) } }
+                        ),
+                        in: Double(CameraDeviceProfile.cornerRadiusRange.lowerBound)...Double(CameraDeviceProfile.cornerRadiusRange.upperBound),
+                        step: 2
+                    )
+                    Text("\(Int(profile.cornerRadius.rounded())) pt")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
+                }
+            }
+
+            if profile.edgeStyle == .clean {
+                HStack {
+                    SettingsRowLabel(title: "Border Width", symbol: "square.inset.filled", color: .secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(profile.borderWidth) },
+                            set: { newValue in updateProfile(for: cameraID) { $0.borderWidth = CGFloat(newValue) } }
+                        ),
+                        in: Double(CameraDeviceProfile.borderWidthRange.lowerBound)...Double(CameraDeviceProfile.borderWidthRange.upperBound),
+                        step: 0.5
+                    )
+                    Text("\(profile.borderWidth, specifier: "%.1f") pt")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
+                }
+            }
+        }
+
+        Section("Position & Cursor Hover") {
+            HStack {
+                Picker(selection: Binding(
+                    get: { profile.position },
+                    set: { state.snapCamera(cameraID, to: $0) }
+                )) {
+                    ForEach(CameraSmartPosition.allCases) { pos in
+                        Text(pos.title).tag(pos)
+                    }
+                } label: {
+                    SettingsRowLabel(title: "Smart Position", symbol: "pip", color: .blue)
+                }
+
+                Button {
+                    state.cycleCameraPosition(for: cameraID)
+                } label: {
+                    Label("Cycle Corner", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Toggle(isOn: Binding(
+                get: { profile.startTucked },
+                set: { newValue in updateProfile(for: cameraID) { $0.startTucked = newValue } }
+            )) {
+                SettingsRowLabel(
+                    title: "Start Tucked to Edge",
+                    subtitle: "Begin tucked at the nearest left/right screen edge with a clickable PiP handle when this camera turns on.",
+                    symbol: "pip.enter",
+                    color: .indigo
+                )
+            }
+
+            Text("Hold **⌥ Option** to drag or right-click any camera overlay (cameras stay click-through otherwise so you can draw and click behind them). Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker(selection: Binding(
+                get: { profile.hoverBehavior },
+                set: { newValue in updateProfile(for: cameraID) { $0.hoverBehavior = newValue } }
+            )) {
+                ForEach(CameraHoverBehavior.allCases) { behavior in
+                    Text(behavior.title).tag(behavior)
+                }
+            } label: {
+                SettingsRowLabel(title: "Cursor Hover", symbol: "cursorarrow.motionlines", color: .orange)
+            }
+            .pickerStyle(.segmented)
+
+            Text(profile.hoverBehavior.description)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if profile.hoverBehavior != .off {
+                HStack {
+                    SettingsRowLabel(title: "Hover Opacity", symbol: "circle.lefthalf.filled", color: .secondary)
+                    Slider(
+                        value: Binding(
+                            get: { profile.hoverOpacity },
+                            set: { newValue in updateProfile(for: cameraID) { $0.hoverOpacity = newValue } }
+                        ),
+                        in: CameraDeviceProfile.hoverOpacityRange,
+                        step: 0.01
+                    )
+                    Text("\(Int((profile.hoverOpacity * 100).rounded()))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    private func cameraStatusPill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+
+    private func captionFormatToggle(
+        symbol: String,
+        help: String,
+        isOn: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isOn ? Color.white : Color.primary)
+                .frame(width: 30, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isOn ? Color.accentColor : Color.primary.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isOn ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
 
@@ -2722,7 +3278,7 @@ private struct ShortcutsSettingsPane: View {
         switch action {
         case .toggleOverlay: return ("pencil.and.outline", .blue)
         case .toggleKeystrokes: return ("command.square", .indigo)
-        case .toggleCamera: return ("video", .teal)
+        case .toggleCamera: return (CameraDeviceInfo.featureSymbolName, .teal)
         case .cycleCameraPosition: return ("pip.swap", .purple)
         case .toggleRecording: return ("record.circle", .red)
         case .openSettings: return ("gearshape", .secondary)

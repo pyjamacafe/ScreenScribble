@@ -1,47 +1,20 @@
 import AppKit
 import AVFoundation
-import CoreImage
 import Foundation
 import Observation
-import Vision
 
-/// Serialized AVFoundation capture session owner for a single camera. All session configuration and
-/// start/stop calls run exclusively on its serial `queue` so camera startup never blocks the main thread
-/// and stopping completely releases hardware resources (turning off the macOS green camera dot and dropping idle CPU to 0%).
-///
-/// When `backgroundMode` is `.off`, no `AVCaptureVideoDataOutput` is attached (0% per-frame CPU/GPU overhead).
-/// When `.transparentCutout` or `.blurredBackground` is active, an `AVCaptureVideoDataOutput` runs Vision
-/// `VNGeneratePersonSegmentationRequest` (`.fast`) + Metal-backed `CIContext` compositing on a dedicated serial queue.
-private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+/// Serialized AVFoundation capture session owner for a single explicitly selected camera.
+/// All session configuration and start/stop calls run exclusively on its serial `queue` so camera startup
+/// never blocks the main thread and stopping completely releases hardware resources (turning off the macOS
+/// green camera dot and dropping idle CPU to 0%).
+private final class CaptureSessionController: @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue: DispatchQueue
-    private let videoOutputQueue: DispatchQueue
     private var currentDeviceID: String?
-
-    private var videoOutput: AVCaptureVideoDataOutput?
-    private var backgroundMode: CameraBackgroundMode = .off
-    private var onSegmentedFrame: (@Sendable (CGImage?) -> Void)?
     private var isInvalidated: Bool = false
-    private var lastSegmentationTime: CFTimeInterval = 0
-    /// ~32.2 ms avoids aliasing against 30 fps webcams (~33.3 ms) while halving 60 fps feeds to 30 fps.
-    private static let minSegmentationInterval: CFTimeInterval = 1.0 / 31.0
-    private static let maxSegmentedDimension: CGFloat = 640.0
 
-    private static let sharedCIContext = CIContext(options: [
-        .useSoftwareRenderer: false,
-        .cacheIntermediates: false
-    ])
-    private var sequenceHandler: VNSequenceRequestHandler?
-    private var segmentationRequest: VNGeneratePersonSegmentationRequest?
-
-    init(labelSuffix: String, sessionQueue: DispatchQueue) {
+    init(sessionQueue: DispatchQueue) {
         self.queue = sessionQueue
-        self.videoOutputQueue = DispatchQueue(
-            label: "com.screenscribble.camera.segmentation.\(labelSuffix)",
-            qos: .userInitiated,
-            autoreleaseFrequency: .workItem
-        )
-        super.init()
     }
 
     deinit {
@@ -61,180 +34,13 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
         }
     }
 
-    func setBackgroundMode(
-        _ mode: CameraBackgroundMode,
-        onFrame: (@Sendable (CGImage?) -> Void)?
-    ) {
-        queue.async { [weak self] in
-            guard let self, !self.isInvalidated else { return }
-            let needsOutput = (mode != .off)
-            let hadOutput = (self.videoOutput != nil)
-
-            self.videoOutputQueue.sync {
-                self.backgroundMode = mode
-                self.onSegmentedFrame = onFrame
-            }
-
-            if needsOutput && !hadOutput {
-                self.attachVideoOutputLocked()
-            } else if !needsOutput && hadOutput {
-                self.detachVideoOutputLocked()
-                onFrame?(nil)
-            }
-        }
-    }
-
-    private func attachVideoOutputLocked() {
-        guard videoOutput == nil else { return }
-        let output = AVCaptureVideoDataOutput()
-        // Prefer native bi-planar YUV (420v/420f) so webcams avoid forced BGRA conversion;
-        // both Vision and CIImage consume YUV pixel buffers natively with zero quality loss.
-        let supportedFormats = output.availableVideoPixelFormatTypes
-        if supportedFormats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-            output.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-            ]
-        } else if supportedFormats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-            output.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-            ]
-        } else {
-            output.videoSettings = nil
-        }
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: videoOutputQueue)
-
-        session.beginConfiguration()
-        if session.canAddOutput(output) {
-            session.addOutput(output)
-            videoOutput = output
-        }
-        session.commitConfiguration()
-    }
-
-    private func detachVideoOutputLocked() {
-        if let existing = videoOutput {
-            existing.setSampleBufferDelegate(nil, queue: nil)
-            session.beginConfiguration()
-            session.removeOutput(existing)
-            session.commitConfiguration()
-            videoOutput = nil
-        }
-        videoOutputQueue.sync {
-            self.sequenceHandler = nil
-            self.segmentationRequest = nil
-        }
-    }
-
-    nonisolated func captureOutput(
-        _ output: AVCaptureOutput,
-        didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
-    ) {
-        let mode = self.backgroundMode
-        let callback = self.onSegmentedFrame
-        guard mode != .off,
-              let callback,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-            return
-        }
-
-        // Throttle Vision + CoreImage compositing cleanly at ~30 fps without aliasing 30 fps webcams.
-        let now = CACurrentMediaTime()
-        guard now - lastSegmentationTime >= Self.minSegmentationInterval else {
-            return
-        }
-        lastSegmentationTime = now
-
-        let handler: VNSequenceRequestHandler
-        if let existing = sequenceHandler {
-            handler = existing
-        } else {
-            let created = VNSequenceRequestHandler()
-            sequenceHandler = created
-            handler = created
-        }
-
-        let request: VNGeneratePersonSegmentationRequest
-        if let existing = segmentationRequest {
-            request = existing
-        } else {
-            let created = VNGeneratePersonSegmentationRequest()
-            created.qualityLevel = .fast
-            created.outputPixelFormat = kCVPixelFormatType_OneComponent8
-            segmentationRequest = created
-            request = created
-        }
-
-        do {
-            try handler.perform([request], on: pixelBuffer, orientation: .up)
-        } catch {
-            return
-        }
-
-        guard let maskPixelBuffer = request.results?.first?.pixelBuffer else {
-            return
-        }
-
-        var inputImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let rawExtent = inputImage.extent
-        let maxSide = max(rawExtent.width, rawExtent.height)
-        if maxSide > Self.maxSegmentedDimension {
-            let downscale = Self.maxSegmentedDimension / maxSide
-            inputImage = inputImage.transformed(by: CGAffineTransform(scaleX: downscale, y: downscale))
-        }
-        let extent = inputImage.extent
-        guard extent.width > 0, extent.height > 0 else { return }
-
-        let maskImage = CIImage(cvPixelBuffer: maskPixelBuffer)
-        let maskExtent = maskImage.extent
-        guard maskExtent.width > 0, maskExtent.height > 0 else { return }
-
-        let scaleX = extent.width / maskExtent.width
-        let scaleY = extent.height / maskExtent.height
-        let scaledMask = maskImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-
-        let backgroundImage: CIImage
-        switch mode {
-        case .off:
-            return
-        case .transparentCutout:
-            backgroundImage = CIImage.empty()
-        case .blurredBackground:
-            // Downscale by 0.25x before Gaussian blur (~16x fewer blur taps, identical smooth bokeh).
-            let quarter = inputImage.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
-            let blurredQuarter = quarter
-                .clampedToExtent()
-                .applyingGaussianBlur(sigma: 4.5)
-                .cropped(to: quarter.extent)
-            backgroundImage = blurredQuarter
-                .transformed(by: CGAffineTransform(scaleX: 4.0, y: 4.0))
-                .cropped(to: extent)
-        }
-
-        // Functional filter avoids retaining input/background/mask pixel buffers across frames.
-        let outputImage = inputImage.applyingFilter(
-            "CIBlendWithMask",
-            parameters: [
-                kCIInputBackgroundImageKey: backgroundImage,
-                kCIInputMaskImageKey: scaledMask
-            ]
-        ).cropped(to: extent)
-
-        guard let cgImage = Self.sharedCIContext.createCGImage(outputImage, from: extent) else {
-            return
-        }
-
-        callback(cgImage)
-    }
-
     func start(deviceID: String, completion: @escaping @Sendable (Result<String, Error>) -> Void) {
         queue.async { [weak self] in
             guard let self, !self.isInvalidated else { return }
 
             let device = Self.resolveDevice(id: deviceID)
             guard let device else {
-                self.stopLocked(clearBackgroundMode: false)
+                self.stopLocked()
                 completion(.failure(CameraCaptureError.noCameraAvailable))
                 return
             }
@@ -282,11 +88,6 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
 
             self.session.commitConfiguration()
 
-            let needsVideoOutput = self.videoOutputQueue.sync { self.backgroundMode != .off }
-            if needsVideoOutput && self.videoOutput == nil {
-                self.attachVideoOutputLocked()
-            }
-
             // Cap capture frame rate to 30 fps when supported so 60 fps webcams don't double CPU load.
             Self.capFrameRate(of: device, maxFPS: 30)
 
@@ -300,7 +101,7 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
     func stopForSleep() {
         queue.async { [weak self] in
             guard let self, !self.isInvalidated else { return }
-            self.stopLocked(clearBackgroundMode: false)
+            self.stopLocked()
         }
     }
 
@@ -309,21 +110,14 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
         // immediately after calling `stop()` never cancels `stopLocked()` before `session.stopRunning()` runs.
         queue.async {
             self.isInvalidated = true
-            self.stopLocked(clearBackgroundMode: true)
+            self.stopLocked()
             completion?()
         }
     }
 
-    private func stopLocked(clearBackgroundMode: Bool) {
+    private func stopLocked() {
         if session.isRunning {
             session.stopRunning()
-        }
-        detachVideoOutputLocked()
-        if clearBackgroundMode {
-            videoOutputQueue.sync {
-                self.backgroundMode = .off
-                self.onSegmentedFrame = nil
-            }
         }
         session.beginConfiguration()
         for output in session.outputs {
@@ -358,11 +152,8 @@ private final class CaptureSessionController: NSObject, AVCaptureVideoDataOutput
     }
 
     private static func resolveDevice(id: String) -> AVCaptureDevice? {
-        let devices = discoverVideoDevices()
-        if !id.isEmpty {
-            return devices.first(where: { $0.uniqueID == id })
-        }
-        return AVCaptureDevice.default(for: .video) ?? devices.first
+        guard !id.isEmpty else { return nil }
+        return discoverVideoDevices().first(where: { $0.uniqueID == id })
     }
 
     static func discoverVideoDeviceSnapshot() -> (devices: [CameraDeviceInfo], defaultID: String?) {
@@ -421,7 +212,6 @@ final class CameraCaptureManager {
 
     @ObservationIgnored private var controllers: [String: CaptureSessionController] = [:]
     @ObservationIgnored private var sessionQueuesByDeviceID: [String: DispatchQueue] = [:]
-    @ObservationIgnored private var backgroundModesByDeviceID: [String: CameraBackgroundMode] = [:]
     @ObservationIgnored private var desiredDeviceIDs: [String] = []
     @ObservationIgnored private var restartTasksByDeviceID: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var restartAttemptsByDeviceID: [String: Int] = [:]
@@ -537,10 +327,7 @@ final class CameraCaptureManager {
     }
 
     private func makeController(for deviceID: String) -> CaptureSessionController {
-        CaptureSessionController(
-            labelSuffix: String(deviceID.prefix(16)),
-            sessionQueue: sessionQueue(for: deviceID)
-        )
+        CaptureSessionController(sessionQueue: sessionQueue(for: deviceID))
     }
 
     func session(for deviceID: String) -> AVCaptureSession {
@@ -550,36 +337,6 @@ final class CameraCaptureManager {
         let controller = makeController(for: deviceID)
         controllers[deviceID] = controller
         return controller.session
-    }
-
-    func setBackgroundMode(
-        _ mode: CameraBackgroundMode,
-        for deviceID: String,
-        onFrame: (@Sendable (CGImage?) -> Void)?
-    ) {
-        let currentMode = backgroundModesByDeviceID[deviceID]
-        if currentMode == mode {
-            return
-        }
-        if currentMode == nil && mode == .off {
-            backgroundModesByDeviceID[deviceID] = .off
-            return
-        }
-
-        let controller: CaptureSessionController
-        if let existing = controllers[deviceID] {
-            controller = existing
-        } else {
-            guard mode != .off else {
-                backgroundModesByDeviceID[deviceID] = .off
-                return
-            }
-            let created = makeController(for: deviceID)
-            controllers[deviceID] = created
-            controller = created
-        }
-        backgroundModesByDeviceID[deviceID] = mode
-        controller.setBackgroundMode(mode, onFrame: onFrame)
     }
 
     func requestAccessIfNeeded() async -> Bool {
@@ -626,7 +383,6 @@ final class CameraCaptureManager {
         for (id, controller) in controllers where !desiredSet.contains(id) {
             restartTasksByDeviceID.removeValue(forKey: id)?.cancel()
             restartAttemptsByDeviceID.removeValue(forKey: id)
-            backgroundModesByDeviceID.removeValue(forKey: id)
             controller.stop()
             controllers.removeValue(forKey: id)
             activeDeviceIDs.remove(id)
@@ -672,7 +428,6 @@ final class CameraCaptureManager {
         }
         restartTasksByDeviceID.removeAll()
         restartAttemptsByDeviceID.removeAll()
-        backgroundModesByDeviceID.removeAll()
 
         let activeControllers = Array(controllers.values)
         controllers.removeAll()

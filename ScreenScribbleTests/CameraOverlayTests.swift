@@ -75,15 +75,17 @@ final class CameraOverlayTests: XCTestCase {
 
         let state = SessionState(defaults: defaults)
 
-        // Disabled by default on fresh install (zero camera prompt)
+        // Disabled by default on fresh install (zero camera prompt, no auto-selected camera)
         XCTAssertFalse(state.showCameraOverlay)
+        XCTAssertTrue(state.selectedCameraIDs.isEmpty)
         XCTAssertTrue(state.enabledCameraIDs.isEmpty)
 
-        // Enable three cameras simultaneously — each automatically gets a distinct unoccupied corner
+        // Enable three cameras simultaneously — each automatically gets selected & a distinct unoccupied corner
         state.setCameraEnabled(true, for: "cam-continuity-iphone")
         state.setCameraEnabled(true, for: "cam-facetime-hd")
         state.setCameraEnabled(true, for: "cam-usb-desk")
 
+        XCTAssertEqual(state.selectedCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd", "cam-usb-desk"])
         XCTAssertEqual(state.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd", "cam-usb-desk"])
         XCTAssertEqual(state.profile(for: "cam-continuity-iphone").position, .bottomRight)
         XCTAssertEqual(state.profile(for: "cam-facetime-hd").position, .bottomLeft)
@@ -95,7 +97,6 @@ final class CameraOverlayTests: XCTestCase {
                 aspectRatio: .ratio7x5,
                 shape: .roundedRect,
                 edgeStyle: .feathered,
-                backgroundMode: .transparentCutout,
                 width: 999,
                 cornerRadius: 40,
                 edgeFeatherAmount: 0.99,
@@ -113,7 +114,6 @@ final class CameraOverlayTests: XCTestCase {
         let savedA = state.profile(for: "cam-continuity-iphone")
         XCTAssertEqual(savedA.aspectRatio, .ratio7x5)
         XCTAssertEqual(savedA.edgeStyle, .feathered)
-        XCTAssertEqual(savedA.backgroundMode, .transparentCutout)
         XCTAssertEqual(savedA.width, CameraDeviceProfile.widthRange.upperBound)
         XCTAssertEqual(savedA.edgeFeatherAmount, CameraDeviceProfile.edgeFeatherRange.upperBound, accuracy: 0.001)
         XCTAssertEqual(savedA.borderWidth, CameraDeviceProfile.borderWidthRange.upperBound)
@@ -123,12 +123,11 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertEqual(savedA.hoverBehavior, .fadeClickThrough)
         XCTAssertEqual(savedA.hoverOpacity, 0.0, accuracy: 0.001)
 
-        // Customize camera B independently (different shape, edge style, background mode, hover, and free-drag origin)
+        // Customize camera B independently (different shape, edge style, hover, and free-drag origin)
         var camB = state.profile(for: "cam-facetime-hd")
         camB.aspectRatio = .ratio5x7
         camB.shape = .circle
         camB.edgeStyle = .clean
-        camB.backgroundMode = .blurredBackground
         camB.hoverBehavior = .fadeAndBlur
         camB.hoverOpacity = 0.35
         state.setProfile(camB, for: "cam-facetime-hd")
@@ -139,6 +138,7 @@ final class CameraOverlayTests: XCTestCase {
         // Reload from UserDefaults — verifies multi-camera selection and individual profiles persist
         let reloaded = SessionState(defaults: defaults)
         XCTAssertTrue(reloaded.showCameraOverlay)
+        XCTAssertEqual(reloaded.selectedCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd", "cam-usb-desk"])
         XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd", "cam-usb-desk"])
 
         let reloadedA = reloaded.profile(for: "cam-continuity-iphone")
@@ -147,21 +147,18 @@ final class CameraOverlayTests: XCTestCase {
 
         XCTAssertEqual(reloadedA.aspectRatio, .ratio7x5)
         XCTAssertEqual(reloadedA.edgeStyle, .feathered)
-        XCTAssertEqual(reloadedA.backgroundMode, .transparentCutout)
         XCTAssertEqual(reloadedA.hoverBehavior, .fadeClickThrough)
         XCTAssertEqual(reloadedA.hoverOpacity, 0.0, accuracy: 0.001)
         XCTAssertEqual(reloadedA.position, .centerRight)
 
         XCTAssertEqual(reloadedB.shape, .circle)
         XCTAssertEqual(reloadedB.edgeStyle, .clean)
-        XCTAssertEqual(reloadedB.backgroundMode, .blurredBackground)
         XCTAssertEqual(reloadedB.hoverBehavior, .fadeAndBlur)
         XCTAssertEqual(reloadedB.hoverOpacity, 0.35, accuracy: 0.001)
         XCTAssertEqual(reloadedB.customOrigin, CGPoint(x: 410, y: 260))
 
         XCTAssertEqual(reloadedC.position, .topLeft)
         XCTAssertEqual(reloadedC.edgeStyle, .feathered)
-        XCTAssertEqual(reloadedC.backgroundMode, .off)
 
         // Snapping camera B clears only camera B's custom origin
         reloaded.snapCamera("cam-facetime-hd", to: .centerLeft)
@@ -174,8 +171,14 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertEqual(reloaded.profile(for: "cam-facetime-hd").position, .bottomRight) // centerLeft -> bottomRight
         XCTAssertEqual(reloaded.profile(for: "cam-usb-desk").position, .topRight) // topLeft -> topRight
 
-        // Disabling one camera keeps the others enabled
+        // Hiding one camera disables its overlay while keeping it in selectedCameraIDs (menu bar & tabs)
         reloaded.setCameraEnabled(false, for: "cam-usb-desk")
+        XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
+        XCTAssertEqual(reloaded.selectedCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd", "cam-usb-desk"])
+
+        // Disconnecting removes it from both selectedCameraIDs and enabledCameraIDs
+        reloaded.setCameraSelected(false, for: "cam-usb-desk")
+        XCTAssertEqual(reloaded.selectedCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
         XCTAssertEqual(reloaded.enabledCameraIDs, ["cam-continuity-iphone", "cam-facetime-hd"])
 
         // Global toggle hides all activated cameras without losing enabledCameraIDs or individual profiles,
@@ -407,5 +410,253 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertFalse(session.isRunning)
         XCTAssertTrue(session.inputs.isEmpty)
         XCTAssertTrue(session.outputs.isEmpty)
+    }
+
+    @MainActor
+    func testExplicitCameraSelectionMigrationKnownNamesAndNoAutoFallback() {
+        // Never auto-connects unselected cameras or falls back to a default camera when empty.
+        XCTAssertEqual(
+            OverlayWindowManager.resolveActiveCameraIDs(
+                selectedCameraIDs: [],
+                enabledCameraIDs: [],
+                connectedDeviceIDs: ["cam-1", "cam-2"]
+            ),
+            []
+        )
+        XCTAssertEqual(
+            OverlayWindowManager.resolveActiveCameraIDs(
+                selectedCameraIDs: ["cam-2"],
+                enabledCameraIDs: ["cam-1", "cam-2", "cam-offline"],
+                connectedDeviceIDs: ["cam-1", "cam-2"]
+            ),
+            ["cam-2"]
+        )
+
+        let suiteName = "com.screenscribble.tests.explicitcams.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Legacy upgrade: only `enabledCameraIDs` persisted -> migrates directly into `selectedCameraIDs`.
+        defaults.set(["cam-old-1", "cam-old-2"], forKey: "enabledCameraIDs")
+        let migrated = SessionState(defaults: defaults)
+        XCTAssertEqual(migrated.selectedCameraIDs, ["cam-old-1", "cam-old-2"])
+        XCTAssertEqual(migrated.enabledCameraIDs, ["cam-old-1", "cam-old-2"])
+
+        // Selecting a new camera records its friendly name and ignores unselected devices in `rememberCameraNames`.
+        migrated.setCameraSelected(true, for: "cam-usb", name: "Logitech 4K")
+        let discovered = [
+            CameraDeviceInfo(id: "cam-usb", name: "Logitech Brio 4K", isExternal: true),
+            CameraDeviceInfo(id: "cam-unselected", name: "iPhone Camera", isExternal: true)
+        ]
+        migrated.rememberCameraNames(discovered)
+        XCTAssertEqual(migrated.knownCameraNames["cam-usb"], "Logitech Brio 4K")
+        XCTAssertNil(migrated.knownCameraNames["cam-unselected"])
+        XCTAssertEqual(migrated.displayName(forCameraID: "cam-usb", connectedDevices: []), "Logitech Brio 4K")
+        XCTAssertEqual(migrated.displayName(forCameraID: "cam-unknown", connectedDevices: []), "Saved Camera")
+
+        // Disconnecting updates `editingCameraID` to the first remaining selected camera and persists empty selection.
+        migrated.editingCameraID = "cam-usb"
+        migrated.setCameraSelected(false, for: "cam-usb")
+        XCTAssertEqual(migrated.editingCameraID, "cam-old-1")
+        XCTAssertFalse(migrated.isCameraSelected("cam-usb"))
+        XCTAssertFalse(migrated.isCameraEnabled("cam-usb"))
+
+        migrated.setCameraSelected(false, for: "cam-old-1")
+        migrated.setCameraSelected(false, for: "cam-old-2")
+        let reloadedEmpty = SessionState(defaults: defaults)
+        XCTAssertTrue(reloadedEmpty.selectedCameraIDs.isEmpty)
+        XCTAssertTrue(reloadedEmpty.enabledCameraIDs.isEmpty)
+    }
+
+    func testLegacyCameraProfileWithBackgroundModeDecodesCleanly() throws {
+        let legacyJSON = Data("""
+        {
+            "aspectRatio": "ratio16x9",
+            "shape": "circle",
+            "edgeStyle": "clean",
+            "backgroundMode": "transparentCutout",
+            "width": 320,
+            "isMirrored": false
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(CameraDeviceProfile.self, from: legacyJSON)
+        XCTAssertEqual(decoded.aspectRatio, .ratio16x9)
+        XCTAssertEqual(decoded.shape, .circle)
+        XCTAssertEqual(decoded.edgeStyle, .clean)
+        XCTAssertEqual(decoded.width, 320)
+        XCTAssertFalse(decoded.isMirrored)
+        XCTAssertEqual(decoded.caption, .default)
+        XCTAssertFalse(decoded.caption.hasVisibleText)
+    }
+
+    @MainActor
+    func testCameraCaptionStyleFormattingMeasurementPersistenceAndPanelLayout() {
+        // Empty and whitespace-only captions render nothing and add zero height.
+        var profile = CameraDeviceProfile.default
+        profile.shape = .circle
+        profile.width = 260
+        profile.edgeStyle = .clean
+        profile.isMirrored = true
+        XCTAssertEqual(profile.videoSize, CGSize(width: 260, height: 260))
+        XCTAssertEqual(profile.overlaySize, CGSize(width: 260, height: 260))
+
+        profile.caption.text = "   \n\t  "
+        XCTAssertFalse(profile.caption.hasVisibleText)
+        XCTAssertEqual(profile.captionLayout(), .empty)
+        XCTAssertEqual(profile.overlaySize, CGSize(width: 260, height: 260))
+
+        // Clamping guards NaN, out-of-range sizes, and text over maxTextLength.
+        let unClamped = CameraCaptionStyle(
+            text: String(repeating: "A", count: CameraCaptionStyle.maxTextLength + 30),
+            fontFamily: "Helvetica Neue",
+            fontSize: .nan,
+            isBold: true,
+            isItalic: true,
+            isUnderlined: true
+        ).clamped()
+        XCTAssertEqual(unClamped.text.count, CameraCaptionStyle.maxTextLength)
+        XCTAssertEqual(unClamped.fontSize, CameraCaptionStyle.defaultFontSize)
+        XCTAssertEqual(CameraCaptionStyle(fontSize: 2).clamped().fontSize, CameraCaptionStyle.fontSizeRange.lowerBound)
+        XCTAssertEqual(CameraCaptionStyle(fontSize: 200).clamped().fontSize, CameraCaptionStyle.fontSizeRange.upperBound)
+
+        // Formatting attributes: bold, italic, underline, and synthetic italic fallback for System Rounded.
+        let systemStyled = CameraCaptionStyle(
+            text: "Host Cam",
+            fontFamily: CameraCaptionFontPreset.system.rawValue,
+            fontSize: 18,
+            isBold: true,
+            isItalic: true,
+            isUnderlined: true
+        )
+        let sysAttr = systemStyled.attributedString()
+        let sysAttrs = sysAttr.attributes(at: 0, effectiveRange: nil)
+        let sysFont = sysAttrs[.font] as? NSFont
+        XCTAssertNotNil(sysFont)
+        XCTAssertEqual(sysFont?.pointSize ?? 0, 18, accuracy: 0.1)
+        XCTAssertEqual(sysAttrs[.underlineStyle] as? Int, NSUnderlineStyle.single.rawValue)
+        XCTAssertTrue(sysFont?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        XCTAssertTrue(
+            sysFont?.fontDescriptor.symbolicTraits.contains(.italic) == true
+                || ((sysAttrs[.obliqueness] as? NSNumber)?.doubleValue ?? 0) > 0
+        )
+
+        let roundedItalic = CameraCaptionStyle(
+            text: "Rounded",
+            fontFamily: CameraCaptionFontPreset.systemRounded.rawValue,
+            fontSize: 16,
+            isBold: false,
+            isItalic: true,
+            isUnderlined: false
+        )
+        let roundedAttrs = roundedItalic.attributedString().attributes(at: 0, effectiveRange: nil)
+        let roundedFont = roundedAttrs[.font] as? NSFont
+        XCTAssertTrue(
+            roundedFont?.fontDescriptor.symbolicTraits.contains(.italic) == true
+                || ((roundedAttrs[.obliqueness] as? NSNumber)?.doubleValue ?? 0) > 0
+        )
+        XCTAssertNil(roundedAttrs[.underlineStyle])
+
+        // Persistence round-trip via SessionState.
+        let suiteName = "com.screenscribble.tests.cameracaption.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = SessionState(defaults: defaults)
+        profile.caption = systemStyled
+        state.setProfile(profile, for: "cam-captioned")
+        let reloadedCaption = SessionState(defaults: defaults).profile(for: "cam-captioned").caption
+        XCTAssertEqual(reloadedCaption, systemStyled)
+
+        // Overlay panel geometry: empty hides caption; non-empty keeps circle 1:1 above centered caption.
+        let manager = CameraCaptureManager()
+        let session = manager.session(for: "cam-captioned")
+        var emptyProfile = profile
+        emptyProfile.caption = .default
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-captioned",
+            cameraName: "Host",
+            session: session,
+            profile: emptyProfile
+        )
+        defer {
+            panel.detachSession()
+            panel.close()
+        }
+        XCTAssertFalse(panel.overlayContentView.isCaptionVisible)
+        XCTAssertEqual(panel.overlayContentView.videoFrameInContent.size, CGSize(width: 260, height: 260))
+
+        let captionedSize = profile.overlaySize
+        XCTAssertEqual(captionedSize.width, 260)
+        XCTAssertGreaterThan(captionedSize.height, 260)
+        panel.apply(profile: profile)
+        panel.setContentSize(captionedSize)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(panel.overlayContentView.isCaptionVisible)
+        let videoRect = panel.overlayContentView.videoFrameInContent
+        let captionRect = panel.overlayContentView.captionFrameInContent
+        XCTAssertEqual(videoRect.width, 260, accuracy: 0.5)
+        XCTAssertEqual(videoRect.height, 260, accuracy: 0.5)
+        XCTAssertEqual(captionRect.minY, 0, accuracy: 0.5)
+        XCTAssertLessThan(captionRect.maxY, videoRect.minY)
+        XCTAssertEqual(captionRect.midX, panel.overlayContentView.bounds.midX, accuracy: 1.0)
+    }
+
+    func testCameraSymbolsResolveToValidSFImages() {
+        XCTAssertEqual(CameraDeviceInfo.featureSymbolName, "web.camera")
+        let symbols = [
+            CameraDeviceInfo.featureSymbolName,
+            CameraDeviceInfo.featureFilledSymbolName,
+            CameraDeviceInfo.emptySelectionSymbolName,
+            CameraDeviceInfo.symbolName(forName: "FaceTime HD Camera", isExternal: false),
+            CameraDeviceInfo.symbolName(forName: "Logitech Brio 4K", isExternal: true),
+            CameraDeviceInfo.symbolName(forName: "Piyush's iPhone Camera", isExternal: true)
+        ]
+        for symbol in symbols {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: symbol, accessibilityDescription: nil),
+                "Missing SF Symbol: \(symbol)"
+            )
+        }
+    }
+
+    @MainActor
+    func testStatusBarCamerasSubmenuShowsOnlySelectedCamerasWithIcons() {
+        let controller = AppController()
+        let prevSelected = controller.state.selectedCameraIDs
+        let prevEnabled = controller.state.enabledCameraIDs
+        let prevNames = controller.state.knownCameraNames
+        defer {
+            controller.state.selectedCameraIDs = prevSelected
+            controller.state.enabledCameraIDs = prevEnabled
+            controller.state.knownCameraNames = prevNames
+        }
+
+        let menuController = StatusBarMenuController(controller: controller)
+
+        // 1. Empty selection -> shows empty state and Settings shortcut, never arbitrary unselected devices.
+        controller.state.selectedCameraIDs = []
+        let emptyMenu = NSMenu()
+        menuController.rebuildMenu(emptyMenu)
+        let emptyCamSubmenu = emptyMenu.items.first(where: { $0.title.hasPrefix("Cameras") })?.submenu
+        XCTAssertNotNil(emptyCamSubmenu)
+        let emptyTitles = emptyCamSubmenu?.items.filter { !$0.isSeparatorItem }.map(\.title) ?? []
+        XCTAssertEqual(emptyTitles, ["No Cameras Selected", "Select Cameras in Settings…"])
+        for item in emptyCamSubmenu?.items ?? [] where !item.isSeparatorItem {
+            XCTAssertNotNil(item.image, "Missing SF Symbol on \(item.title)")
+        }
+
+        // 2. Explicitly selected offline camera -> appears with remembered name + Disconnected status and icon.
+        controller.state.setCameraSelected(true, for: "synthetic-offline-cam", name: "Studio Desk Cam")
+        let selectedMenu = NSMenu()
+        menuController.rebuildMenu(selectedMenu)
+        let selectedCamSubmenu = selectedMenu.items.first(where: { $0.title.hasPrefix("Cameras") })?.submenu
+        XCTAssertNotNil(selectedCamSubmenu)
+        let selectedTitles = selectedCamSubmenu?.items.filter { !$0.isSeparatorItem }.map(\.title) ?? []
+        XCTAssertTrue(selectedTitles.contains("Studio Desk Cam (Disconnected)"))
+        XCTAssertTrue(selectedTitles.contains("Manage Cameras…"))
+        XCTAssertFalse(selectedTitles.contains("No Cameras Selected"))
+        for item in selectedCamSubmenu?.items ?? [] where !item.isSeparatorItem {
+            XCTAssertNotNil(item.image, "Missing SF Symbol on \(item.title)")
+        }
     }
 }

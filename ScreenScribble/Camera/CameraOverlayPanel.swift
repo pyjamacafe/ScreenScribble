@@ -30,6 +30,8 @@ final class CameraOverlayPanel: NSPanel {
         let shape: CameraShape
         let edgeStyle: CameraEdgeStyle
         let cornerRadiusX10: Int
+        let captionWidth: Int
+        let captionHeight: Int
         let isTucked: Bool
         let hasShadow: Bool
     }
@@ -64,7 +66,7 @@ final class CameraOverlayPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
+        hasShadow = (profile.edgeStyle == .clean)
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovable = false
@@ -174,7 +176,7 @@ final class CameraOverlayPanel: NSPanel {
     }
 
     func apply(profile: CameraDeviceProfile, animated: Bool = false) {
-        let wantsShadow = !isTucked && (profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout)
+        let wantsShadow = !isTucked && (profile.edgeStyle == .clean)
         if hasShadow != wantsShadow {
             hasShadow = wantsShadow
         }
@@ -184,12 +186,15 @@ final class CameraOverlayPanel: NSPanel {
 
     private func currentShadowSignature() -> ShadowSilhouetteSignature {
         let profile = overlayContentView.currentProfile
+        let captionSize = profile.captionLayout(forVideoWidth: frame.size.width).pillSize
         return ShadowSilhouetteSignature(
             width: Int(frame.size.width.rounded()),
             height: Int(frame.size.height.rounded()),
             shape: profile.shape,
             edgeStyle: profile.edgeStyle,
             cornerRadiusX10: Int((profile.cornerRadius * 10).rounded()),
+            captionWidth: Int(captionSize.width.rounded()),
+            captionHeight: Int(captionSize.height.rounded()),
             isTucked: isTucked,
             hasShadow: hasShadow
         )
@@ -210,10 +215,6 @@ final class CameraOverlayPanel: NSPanel {
 
     func detachSession() {
         overlayContentView.detachSession()
-    }
-
-    func updateSegmentedFrame(_ image: CGImage?) {
-        overlayContentView.updateSegmentedFrame(image)
     }
 
     func updateFrame(_ targetFrame: NSRect, animated: Bool) {
@@ -306,13 +307,80 @@ enum CameraContextMenuAction: Sendable {
     case tuck(CameraTuckEdge)
     case untuck
     case setEdgeStyle(CameraEdgeStyle)
-    case setBackgroundMode(CameraBackgroundMode)
     case setShape(CameraShape)
     case setAspectRatio(CameraAspectRatio)
     case setHoverBehavior(CameraHoverBehavior)
     case toggleMirror
     case hideThisCamera
     case hideAllCameras
+}
+
+// MARK: - Camera Caption Pill View
+
+/// Translucent, click-through caption badge rendered underneath a floating camera overlay
+/// (and reused inside Settings for an exact live style preview).
+final class CameraCaptionPillView: NSView {
+    private var style: CameraCaptionStyle = .default
+    private var cachedAttributedString: NSAttributedString = NSAttributedString()
+    private var captionLayout: CameraCaptionLayout = .empty
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.11, alpha: 0.78).cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18).cgColor
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        updateCornerRadius()
+    }
+
+    func update(style: CameraCaptionStyle, layout: CameraCaptionLayout) {
+        let clamped = style.clamped()
+        let styleChanged = (clamped != self.style)
+        let layoutChanged = (layout != self.captionLayout)
+        guard styleChanged || layoutChanged else { return }
+        self.style = clamped
+        self.captionLayout = layout
+        if styleChanged {
+            self.cachedAttributedString = clamped.attributedString()
+        }
+        updateCornerRadius()
+        needsDisplay = true
+    }
+
+    private func updateCornerRadius() {
+        layer?.cornerRadius = min(bounds.height * 0.5, 14)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard cachedAttributedString.length > 0, bounds.width > 2, bounds.height > 2 else { return }
+        let hPad = min(captionLayout.horizontalPadding, bounds.width * 0.4)
+        let availableW = max(1, bounds.width - hPad * 2)
+        let drawHeight = min(bounds.height, max(1, captionLayout.textSize.height))
+        let drawY = max(0, (bounds.height - drawHeight) * 0.5)
+        let textRect = NSRect(x: hPad, y: drawY, width: availableW, height: drawHeight)
+        cachedAttributedString.draw(
+            with: textRect,
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
+        )
+    }
 }
 
 // MARK: - GPU-Composited Camera Overlay Content View
@@ -329,7 +397,6 @@ final class CameraOverlayContentView: NSView {
         let scaleX100: Int
         let shape: CameraShape
         let edgeStyle: CameraEdgeStyle
-        let backgroundMode: CameraBackgroundMode
         let cornerRadiusX10: Int
         let featherX1000: Int
         let borderWidthX10: Int
@@ -340,11 +407,16 @@ final class CameraOverlayContentView: NSView {
     private var profile: CameraDeviceProfile
 
     var currentProfile: CameraDeviceProfile { profile }
+    var isCaptionVisible: Bool { !captionPillView.isHidden }
+    var videoFrameInContent: CGRect { sharpVideoHostView.frame }
+    var captionFrameInContent: CGRect { captionPillView.frame }
 
-    // Primary sharp video host (hosts both live preview layer and optional segmented output layer)
+    // Primary sharp video host
     private let sharpVideoHostView: NSView
     private let sharpPreviewLayer: AVCaptureVideoPreviewLayer
-    private let segmentedLayer = CALayer()
+
+    // Optional un-mirrored caption pill centered underneath the video cutout
+    private let captionPillView = CameraCaptionPillView(frame: .zero)
 
     // Reused mask layers to avoid allocating new CALayers on every rebuild
     private let hoverMaskLayer = CAShapeLayer()
@@ -375,7 +447,7 @@ final class CameraOverlayContentView: NSView {
     private var lastMaskSignature: MaskSignature?
 
     var wantsWindowShadow: Bool {
-        profile.edgeStyle == .clean && profile.backgroundMode != .transparentCutout
+        profile.edgeStyle == .clean
     }
 
     var onPositionCommitted: ((NSPoint, CameraSmartPosition?) -> Void)?
@@ -391,13 +463,9 @@ final class CameraOverlayContentView: NSView {
 
         self.sharpPreviewLayer = AVCaptureVideoPreviewLayer()
         self.sharpPreviewLayer.videoGravity = .resizeAspectFill
-        if profile.backgroundMode == .off {
-            self.sharpPreviewLayer.session = session
-        }
+        self.sharpPreviewLayer.session = session
 
-        self.segmentedLayer.contentsGravity = .resizeAspectFill
-        self.segmentedLayer.masksToBounds = true
-        self.segmentedLayer.isHidden = true
+        self.captionPillView.isHidden = true
 
         self.hoverBlurView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
         self.hoverBlurView.material = .hudWindow
@@ -414,7 +482,7 @@ final class CameraOverlayContentView: NSView {
         self.tuckHandleView.wantsLayer = true
         self.tuckHandleView.layer?.cornerRadius = 11
         self.tuckHandleView.layer?.borderWidth = 1.0
-        self.tuckHandleView.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        self.tuckHandleView.layer?.borderColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.24).cgColor
         self.tuckHandleView.isHidden = true
         self.tuckHandleView.alphaValue = 0
 
@@ -430,10 +498,10 @@ final class CameraOverlayContentView: NSView {
 
         addSubview(sharpVideoHostView)
         addSubview(hoverBlurView)
+        addSubview(captionPillView)
         addSubview(tuckHandleView)
 
         sharpVideoHostView.layer?.addSublayer(sharpPreviewLayer)
-        sharpVideoHostView.layer?.addSublayer(segmentedLayer)
 
         borderLayer.fillColor = NSColor.clear.cgColor
         layer?.addSublayer(borderLayer)
@@ -472,13 +540,14 @@ final class CameraOverlayContentView: NSView {
 
         let targetVideoAlpha: CGFloat = isTucked ? 0.0 : 1.0
         let targetHandleAlpha: CGFloat = isTucked ? 1.0 : 0.0
-        borderLayer.isHidden = isTucked || !(profile.edgeStyle == .clean && profile.borderWidth > 0.1 && profile.backgroundMode != .transparentCutout)
+        borderLayer.isHidden = isTucked || !(profile.edgeStyle == .clean && profile.borderWidth > 0.1)
 
         if animated {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 self.sharpVideoHostView.animator().alphaValue = targetVideoAlpha
+                self.captionPillView.animator().alphaValue = targetVideoAlpha
                 self.tuckHandleView.animator().alphaValue = targetHandleAlpha
             }, completionHandler: { [weak self] in
                 Task { @MainActor in
@@ -489,6 +558,7 @@ final class CameraOverlayContentView: NSView {
             })
         } else {
             sharpVideoHostView.alphaValue = targetVideoAlpha
+            captionPillView.alphaValue = targetVideoAlpha
             tuckHandleView.alphaValue = targetHandleAlpha
             tuckHandleView.isHidden = !isTucked
             if !isTucked {
@@ -499,9 +569,10 @@ final class CameraOverlayContentView: NSView {
 
     private func layoutTuckHandle() {
         guard let edge = tuckedEdge else { return }
+        let videoRect = sharpVideoHostView.frame.height > 1 ? sharpVideoHostView.frame : bounds
         let handleW = CameraTuckEdge.handlePeekWidth
-        let handleH = min(64, max(44, bounds.height * 0.36))
-        let y = round((bounds.height - handleH) * 0.5)
+        let handleH = min(64, max(44, videoRect.height * 0.36))
+        let y = videoRect.minY + round((videoRect.height - handleH) * 0.5)
         let x: CGFloat = (edge == .left) ? (bounds.width - handleW) : 0
         tuckHandleView.frame = NSRect(x: x, y: y, width: handleW, height: handleH)
         tuckChevronView.frame = tuckHandleView.bounds
@@ -512,33 +583,17 @@ final class CameraOverlayContentView: NSView {
 
     func apply(profile: CameraDeviceProfile) {
         self.profile = profile.clamped()
-        if self.profile.backgroundMode == .off {
-            segmentedLayer.contents = nil
-        }
         layoutLayersAndMasks(forceMaskUpdate: false)
     }
 
     func updateSession(_ newSession: AVCaptureSession) {
         guard session !== newSession else { return }
         session = newSession
-        if profile.backgroundMode == .off {
-            sharpPreviewLayer.session = newSession
-        }
+        sharpPreviewLayer.session = newSession
     }
 
     func detachSession() {
         sharpPreviewLayer.session = nil
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        segmentedLayer.contents = nil
-        CATransaction.commit()
-    }
-
-    func updateSegmentedFrame(_ image: CGImage?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        segmentedLayer.contents = image
-        CATransaction.commit()
     }
 
     func setHoverBlurVisible(_ visible: Bool, animated: Bool) {
@@ -578,45 +633,63 @@ final class CameraOverlayContentView: NSView {
         guard bounds.width > 1, bounds.height > 1 else { return }
 
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let usesSegmentation = (profile.backgroundMode != .off)
+        let captionLayout = profile.captionLayout(forVideoWidth: bounds.width)
+        let reservedCaptionHeight = captionLayout.totalHeight > 0
+            ? min(captionLayout.totalHeight, max(0, bounds.height - 40))
+            : 0
+        let videoRect = CGRect(
+            x: 0,
+            y: reservedCaptionHeight,
+            width: bounds.width,
+            height: max(1, bounds.height - reservedCaptionHeight)
+        )
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        sharpVideoHostView.frame = bounds
-        hoverBlurView.frame = bounds
+        sharpVideoHostView.frame = videoRect
+        hoverBlurView.frame = videoRect
 
         // Set bounds + position (never `frame`) so non-identity zoom/mirror transforms are preserved.
         let hostBounds = sharpVideoHostView.bounds
         let hostCenter = CGPoint(x: hostBounds.midX, y: hostBounds.midY)
         sharpPreviewLayer.bounds = hostBounds
         sharpPreviewLayer.position = hostCenter
-        segmentedLayer.bounds = hostBounds
-        segmentedLayer.position = hostCenter
 
-        // Apply horizontal mirroring and digital zoom via GPU layer transform.
+        // Apply horizontal mirroring and digital zoom solely to the video layer (caption stays un-mirrored).
         let z = CGFloat(profile.zoom)
         let xScale: CGFloat = profile.isMirrored ? -z : z
-        let transform = CATransform3DMakeScale(xScale, z, 1.0)
-        sharpPreviewLayer.transform = transform
-        segmentedLayer.transform = transform
+        sharpPreviewLayer.transform = CATransform3DMakeScale(xScale, z, 1.0)
 
-        // Toggle live preview layer vs. segmented output layer, detaching preview session
-        // when segmentation is active so AVFoundation doesn't run a duplicate hidden stream.
-        let desiredPreviewSession: AVCaptureSession? = usesSegmentation ? nil : session
-        if sharpPreviewLayer.session !== desiredPreviewSession {
-            sharpPreviewLayer.session = desiredPreviewSession
+        if sharpPreviewLayer.session !== session {
+            sharpPreviewLayer.session = session
         }
-        sharpPreviewLayer.isHidden = usesSegmentation
-        segmentedLayer.isHidden = !usesSegmentation
+        sharpPreviewLayer.isHidden = false
+
+        // Position optional un-mirrored caption pill centered underneath the camera cutout.
+        if captionLayout.pillSize.height > 0 && reservedCaptionHeight > 0 {
+            let pillW = min(bounds.width, captionLayout.pillSize.width)
+            let pillH = min(reservedCaptionHeight, captionLayout.pillSize.height)
+            captionPillView.frame = CGRect(
+                x: round((bounds.width - pillW) * 0.5),
+                y: 0,
+                width: pillW,
+                height: pillH
+            )
+            captionPillView.update(style: profile.caption, layout: captionLayout)
+            captionPillView.isHidden = false
+            captionPillView.alphaValue = (tuckedEdge != nil) ? 0.0 : 1.0
+        } else {
+            captionPillView.isHidden = true
+            captionPillView.frame = .zero
+        }
 
         let maskSignature = MaskSignature(
-            width: Int(bounds.width.rounded()),
-            height: Int(bounds.height.rounded()),
+            width: Int(videoRect.width.rounded()),
+            height: Int(videoRect.height.rounded()),
             scaleX100: Int((scale * 100).rounded()),
             shape: profile.shape,
             edgeStyle: profile.edgeStyle,
-            backgroundMode: profile.backgroundMode,
             cornerRadiusX10: Int((profile.cornerRadius * 10).rounded()),
             featherX1000: Int((profile.edgeFeatherAmount * 1000).rounded()),
             borderWidthX10: Int((profile.borderWidth * 10).rounded())
@@ -624,19 +697,22 @@ final class CameraOverlayContentView: NSView {
 
         if forceMaskUpdate || maskSignature != lastMaskSignature {
             lastMaskSignature = maskSignature
-            rebuildMasksAndBorders(in: bounds, scale: scale)
+            rebuildMasksAndBorders(videoRect: videoRect, scale: scale)
+        } else if borderLayer.frame != videoRect {
+            borderLayer.frame = videoRect
         }
 
         CATransaction.commit()
     }
 
-    private func rebuildMasksAndBorders(in bounds: CGRect, scale: CGFloat) {
-        let minDim = min(bounds.width, bounds.height)
+    private func rebuildMasksAndBorders(videoRect: CGRect, scale: CGFloat) {
+        let localBounds = CGRect(origin: .zero, size: videoRect.size)
+        let minDim = min(localBounds.width, localBounds.height)
         let hostLayer = sharpVideoHostView.layer
-        let outerPath = shapePath(in: bounds, cornerRadius: profile.cornerRadius)
+        let outerPath = shapePath(in: localBounds, cornerRadius: profile.cornerRadius)
 
-        // Hover blur always matches the outer silhouette using a reused CAShapeLayer.
-        hoverMaskLayer.frame = bounds
+        // Hover blur always matches the outer video silhouette using a reused CAShapeLayer.
+        hoverMaskLayer.frame = localBounds
         hoverMaskLayer.path = outerPath
         if hoverBlurView.layer?.mask !== hoverMaskLayer {
             hoverBlurView.layer?.mask = hoverMaskLayer
@@ -649,7 +725,7 @@ final class CameraOverlayContentView: NSView {
             let featherRadius = max(4, minDim * CGFloat(profile.edgeFeatherAmount) * 0.55)
             let inset = featherRadius * 0.65
             let maskLayer = updatedFeatheredMaskLayer(
-                bounds: sharpVideoHostView.bounds,
+                bounds: localBounds,
                 inset: inset,
                 blurRadius: featherRadius,
                 scale: scale
@@ -663,13 +739,13 @@ final class CameraOverlayContentView: NSView {
 
         case .clean:
             featheredMaskLayer.contents = nil
-            let showBorder = (profile.borderWidth > 0.1 && profile.backgroundMode != .transparentCutout)
-            let isNonSquareCircle = (profile.shape == .circle && abs(bounds.width - bounds.height) > 0.5)
+            let showBorder = (profile.borderWidth > 0.1)
+            let isNonSquareCircle = (profile.shape == .circle && abs(localBounds.width - localBounds.height) > 0.5)
 
             if isNonSquareCircle {
                 hostLayer?.cornerRadius = 0
                 hostLayer?.masksToBounds = false
-                sharpMaskLayer.frame = sharpVideoHostView.bounds
+                sharpMaskLayer.frame = localBounds
                 sharpMaskLayer.path = outerPath
                 if hostLayer?.mask !== sharpMaskLayer {
                     hostLayer?.mask = sharpMaskLayer
@@ -678,31 +754,31 @@ final class CameraOverlayContentView: NSView {
                 borderLayer.cornerRadius = 0
                 borderLayer.borderWidth = 0
                 if showBorder {
-                    borderLayer.frame = bounds
+                    borderLayer.frame = videoRect
                     let half = profile.borderWidth * 0.5
                     borderLayer.path = shapePath(
-                        in: bounds.insetBy(dx: half, dy: half),
+                        in: localBounds.insetBy(dx: half, dy: half),
                         cornerRadius: max(0, profile.cornerRadius - half)
                     )
                     borderLayer.lineWidth = profile.borderWidth
-                    borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.85).cgColor
+                    borderLayer.strokeColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.85).cgColor
                 } else {
                     borderLayer.path = nil
                 }
             } else {
-                let (radius, curve) = nativeCornerStyle(for: bounds)
+                let (radius, curve) = nativeCornerStyle(for: localBounds)
                 hostLayer?.mask = nil
                 hostLayer?.cornerRadius = radius
                 hostLayer?.cornerCurve = curve
                 hostLayer?.masksToBounds = true
 
                 borderLayer.path = nil
-                borderLayer.frame = bounds
+                borderLayer.frame = videoRect
                 borderLayer.cornerRadius = radius
                 borderLayer.cornerCurve = curve
                 if showBorder {
                     borderLayer.borderWidth = profile.borderWidth
-                    borderLayer.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+                    borderLayer.borderColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.85).cgColor
                 } else {
                     borderLayer.borderWidth = 0
                 }
@@ -972,18 +1048,6 @@ final class CameraOverlayContentView: NSView {
         edgeRoot.submenu = edgeMenu
         menu.addItem(edgeRoot)
 
-        let bgMenu = NSMenu(title: "Background")
-        for mode in CameraBackgroundMode.allCases {
-            let item = NSMenuItem(title: mode.title, action: #selector(handleSetBackgroundMode(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode.rawValue
-            item.state = (profile.backgroundMode == mode) ? .on : .off
-            bgMenu.addItem(item)
-        }
-        let bgRoot = NSMenuItem(title: "Background", action: nil, keyEquivalent: "")
-        bgRoot.submenu = bgMenu
-        menu.addItem(bgRoot)
-
         let shapeMenu = NSMenu(title: "Shape")
         for shape in CameraShape.allCases {
             let item = NSMenuItem(title: shape.title, action: #selector(handleSetShape(_:)), keyEquivalent: "")
@@ -1064,12 +1128,6 @@ final class CameraOverlayContentView: NSView {
         guard let raw = sender.representedObject as? String,
               let style = CameraEdgeStyle(rawValue: raw) else { return }
         onContextMenuAction?(.setEdgeStyle(style))
-    }
-
-    @objc private func handleSetBackgroundMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = CameraBackgroundMode(rawValue: raw) else { return }
-        onContextMenuAction?(.setBackgroundMode(mode))
     }
 
     @objc private func handleSetShape(_ sender: NSMenuItem) {
