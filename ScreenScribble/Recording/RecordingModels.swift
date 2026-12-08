@@ -374,11 +374,11 @@ struct RecordingConfigurationSnapshot: Sendable {
     let enableMicrophoneVoiceIsolation: Bool
     let showCursor: Bool
     let hideToolbar: Bool
-    let autoHideMenuBar: Bool
-    let autoHideDock: Bool
     let revealOnFinish: Bool
     let autoEnable720pHiDPIVirtualScreen: Bool
     let virtualDisplayAutoMirror: Bool
+    let virtualDisplayAutoHideMenuBar: Bool
+    let virtualDisplayAutoHideDock: Bool
 }
 
 enum RecordingFileNaming {

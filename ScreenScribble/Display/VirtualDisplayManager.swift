@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import Observation
 import os
@@ -86,6 +87,302 @@ struct VirtualDisplayModeCandidate: Equatable, Sendable {
     }
 }
 
+// MARK: - Desktop Chrome Auto-Hide Controller (Menu Bar & Dock)
+
+struct DesktopChromeMenuBarState: Equatable, Sendable {
+    /// Live WindowServer menu bar auto-hide flag (`CGSGetMenuBarAutohideEnabled`).
+    var isAutoHideEnabled: Bool
+    /// Persisted `.GlobalPreferences` `_HIHideMenuBar` value (`nil` if key was absent).
+    var hideMenuBarPreference: Bool?
+    /// Persisted `.GlobalPreferences` `AppleMenuBarVisibleInFullscreen` value (`nil` if key was absent).
+    var visibleInFullscreenPreference: Bool?
+}
+
+struct DesktopChromeSystemBackend: Sendable {
+    var getDockAutoHide: @Sendable () -> Bool?
+    var setDockAutoHide: @Sendable (Bool) -> Bool
+    var getMenuBarState: @Sendable () -> DesktopChromeMenuBarState?
+    var setMenuBarState: @Sendable (DesktopChromeMenuBarState) -> Bool
+
+    private static let hideMenuBarPrefKey = "_HIHideMenuBar"
+    private static let visibleInFullscreenPrefKey = "AppleMenuBarVisibleInFullscreen"
+    private static let menuBarHidingChangedNotification = Notification.Name("AppleInterfaceMenuBarHidingChangedNotification")
+
+    private enum DynamicSymbols {
+        typealias CoreDockGetAutoHideFn = @convention(c) () -> DarwinBoolean
+        typealias CoreDockSetAutoHideFn = @convention(c) (DarwinBoolean) -> Void
+        typealias CGSMainConnectionIDFn = @convention(c) () -> Int32
+        typealias CGSGetMenuBarAutohideFn = @convention(c) (Int32, UnsafeMutablePointer<UInt8>) -> Int32
+        typealias CGSSetMenuBarAutohideFn = @convention(c) (Int32, UInt32) -> Int32
+
+        private static func openFramework(_ path: String) -> UnsafeMutableRawPointer? {
+            dlopen(path, RTLD_LAZY | RTLD_NOLOAD) ?? dlopen(path, RTLD_LAZY)
+        }
+
+        private static func resolve<T>(_ symbolNames: [String], in paths: [String], as type: T.Type) -> T? {
+            for path in paths {
+                guard let handle = openFramework(path) else { continue }
+                for name in symbolNames {
+                    if let sym = dlsym(handle, name) {
+                        return unsafeBitCast(sym, to: type)
+                    }
+                }
+            }
+            return nil
+        }
+
+        private static let appServicesPath = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        private static let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+
+        static let coreDockGetAutoHide: CoreDockGetAutoHideFn? = resolve(
+            ["CoreDockGetAutoHideEnabled"],
+            in: [appServicesPath],
+            as: CoreDockGetAutoHideFn.self
+        )
+        static let coreDockSetAutoHide: CoreDockSetAutoHideFn? = resolve(
+            ["CoreDockSetAutoHideEnabled"],
+            in: [appServicesPath],
+            as: CoreDockSetAutoHideFn.self
+        )
+        static let mainConnectionID: CGSMainConnectionIDFn? = resolve(
+            ["CGSMainConnectionID", "SLSMainConnectionID"],
+            in: [appServicesPath, skyLightPath],
+            as: CGSMainConnectionIDFn.self
+        )
+        static let getMenuBarAutohide: CGSGetMenuBarAutohideFn? = resolve(
+            ["CGSGetMenuBarAutohideEnabled", "SLSGetMenuBarAutohideEnabled"],
+            in: [appServicesPath, skyLightPath],
+            as: CGSGetMenuBarAutohideFn.self
+        )
+        static let setMenuBarAutohide: CGSSetMenuBarAutohideFn? = resolve(
+            ["CGSSetMenuBarAutohideEnabled", "SLSSetMenuBarAutohideEnabled"],
+            in: [appServicesPath, skyLightPath],
+            as: CGSSetMenuBarAutohideFn.self
+        )
+    }
+
+    private static func readGlobalBoolPreference(forKey key: String) -> Bool? {
+        guard let raw = CFPreferencesCopyValue(
+            key as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) else {
+            return nil
+        }
+        return (raw as? NSNumber)?.boolValue
+    }
+
+    private static func writeGlobalBoolPreference(_ value: Bool?, forKey key: String) {
+        let cfValue: CFPropertyList? = value.map { $0 ? kCFBooleanTrue : kCFBooleanFalse }
+        CFPreferencesSetValue(
+            key as CFString,
+            cfValue,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+    }
+
+    static let live = DesktopChromeSystemBackend(
+        getDockAutoHide: {
+            DynamicSymbols.coreDockGetAutoHide?().boolValue
+        },
+        setDockAutoHide: { enabled in
+            guard let setDock = DynamicSymbols.coreDockSetAutoHide else { return false }
+            setDock(DarwinBoolean(enabled))
+            return true
+        },
+        getMenuBarState: {
+            guard let mainConn = DynamicSymbols.mainConnectionID,
+                  let getMenuBar = DynamicSymbols.getMenuBarAutohide else {
+                return nil
+            }
+            var enabledByte: UInt8 = 0
+            guard getMenuBar(mainConn(), &enabledByte) == 0 else {
+                return nil
+            }
+            return DesktopChromeMenuBarState(
+                isAutoHideEnabled: enabledByte != 0,
+                hideMenuBarPreference: readGlobalBoolPreference(forKey: hideMenuBarPrefKey),
+                visibleInFullscreenPreference: readGlobalBoolPreference(forKey: visibleInFullscreenPrefKey)
+            )
+        },
+        setMenuBarState: { target in
+            guard let mainConn = DynamicSymbols.mainConnectionID,
+                  let setMenuBar = DynamicSymbols.setMenuBarAutohide else {
+                return false
+            }
+            let prevHidePref = readGlobalBoolPreference(forKey: hideMenuBarPrefKey)
+            let prevFullscreenPref = readGlobalBoolPreference(forKey: visibleInFullscreenPrefKey)
+            let didChangeHidePref = (prevHidePref != target.hideMenuBarPreference)
+            let didChangeFullscreenPref = (prevFullscreenPref != target.visibleInFullscreenPreference)
+
+            if didChangeHidePref {
+                writeGlobalBoolPreference(target.hideMenuBarPreference, forKey: hideMenuBarPrefKey)
+            }
+            if didChangeFullscreenPref {
+                writeGlobalBoolPreference(target.visibleInFullscreenPreference, forKey: visibleInFullscreenPrefKey)
+            }
+            if didChangeHidePref || didChangeFullscreenPref {
+                CFPreferencesSynchronize(
+                    kCFPreferencesAnyApplication,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                )
+            }
+
+            let status = setMenuBar(mainConn(), target.isAutoHideEnabled ? 1 : 0)
+            guard status == 0 else {
+                if didChangeHidePref {
+                    writeGlobalBoolPreference(prevHidePref, forKey: hideMenuBarPrefKey)
+                }
+                if didChangeFullscreenPref {
+                    writeGlobalBoolPreference(prevFullscreenPref, forKey: visibleInFullscreenPrefKey)
+                }
+                if didChangeHidePref || didChangeFullscreenPref {
+                    CFPreferencesSynchronize(
+                        kCFPreferencesAnyApplication,
+                        kCFPreferencesCurrentUser,
+                        kCFPreferencesAnyHost
+                    )
+                }
+                return false
+            }
+
+            DistributedNotificationCenter.default().postNotificationName(
+                menuBarHidingChangedNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            return true
+        }
+    )
+}
+
+/// Temporarily enables system-wide macOS menu bar and/or Dock auto-hide while the Virtual Screen
+/// is active (so they stay hidden across multiple start/stop recording sessions and when switching apps),
+/// and idempotently restores each to its exact prior state on deactivation, live toggle-off, or termination.
+@MainActor
+final class DesktopChromeAutoHideController {
+    struct ApplyResult: Equatable, Sendable {
+        let didHideMenuBar: Bool
+        let didHideDock: Bool
+        let didRestoreMenuBar: Bool
+        let didRestoreDock: Bool
+
+        init(
+            didHideMenuBar: Bool,
+            didHideDock: Bool,
+            didRestoreMenuBar: Bool = false,
+            didRestoreDock: Bool = false
+        ) {
+            self.didHideMenuBar = didHideMenuBar
+            self.didHideDock = didHideDock
+            self.didRestoreMenuBar = didRestoreMenuBar
+            self.didRestoreDock = didRestoreDock
+        }
+
+        var didChangeAnything: Bool {
+            didHideMenuBar || didHideDock || didRestoreMenuBar || didRestoreDock
+        }
+    }
+
+    struct RestoreResult: Equatable, Sendable {
+        let didRestoreMenuBar: Bool
+        let didRestoreDock: Bool
+    }
+
+    private let backend: DesktopChromeSystemBackend
+    private var previousMenuBarState: DesktopChromeMenuBarState?
+    private var previousDockAutoHide: Bool?
+    private var activeGeneration: UInt64?
+
+    var hasPendingRestore: Bool {
+        previousMenuBarState != nil || previousDockAutoHide != nil
+    }
+
+    init(backend: DesktopChromeSystemBackend = .live) {
+        self.backend = backend
+    }
+
+    @discardableResult
+    func apply(
+        autoHideMenuBar: Bool,
+        autoHideDock: Bool,
+        generation: UInt64
+    ) -> ApplyResult {
+        var didHideMenuBar = false
+        var didHideDock = false
+        var didRestoreMenuBar = false
+        var didRestoreDock = false
+
+        if autoHideMenuBar {
+            if previousMenuBarState == nil, let current = backend.getMenuBarState() {
+                let needsDesktopHide = !current.isAutoHideEnabled
+                let needsFullscreenHide = (current.visibleInFullscreenPreference == true)
+                if needsDesktopHide || needsFullscreenHide {
+                    let target = DesktopChromeMenuBarState(
+                        isAutoHideEnabled: true,
+                        hideMenuBarPreference: needsDesktopHide ? true : current.hideMenuBarPreference,
+                        visibleInFullscreenPreference: needsFullscreenHide ? false : current.visibleInFullscreenPreference
+                    )
+                    if backend.setMenuBarState(target) {
+                        previousMenuBarState = current
+                        didHideMenuBar = true
+                    }
+                }
+            }
+        } else if let prevMenuBar = previousMenuBarState {
+            previousMenuBarState = nil
+            didRestoreMenuBar = backend.setMenuBarState(prevMenuBar)
+        }
+
+        if autoHideDock {
+            if previousDockAutoHide == nil,
+               let currentDock = backend.getDockAutoHide(),
+               !currentDock {
+                if backend.setDockAutoHide(true) {
+                    previousDockAutoHide = currentDock
+                    didHideDock = true
+                }
+            }
+        } else if let prevDock = previousDockAutoHide {
+            previousDockAutoHide = nil
+            didRestoreDock = backend.setDockAutoHide(prevDock)
+        }
+
+        activeGeneration = hasPendingRestore ? generation : nil
+        return ApplyResult(
+            didHideMenuBar: didHideMenuBar,
+            didHideDock: didHideDock,
+            didRestoreMenuBar: didRestoreMenuBar,
+            didRestoreDock: didRestoreDock
+        )
+    }
+
+    @discardableResult
+    func restoreIfNeeded(forGeneration generation: UInt64? = nil) -> RestoreResult {
+        if let generation, activeGeneration != generation {
+            return RestoreResult(didRestoreMenuBar: false, didRestoreDock: false)
+        }
+        var didRestoreMenuBar = false
+        var didRestoreDock = false
+
+        if let prevMenuBar = previousMenuBarState {
+            previousMenuBarState = nil
+            didRestoreMenuBar = backend.setMenuBarState(prevMenuBar)
+        }
+        if let prevDock = previousDockAutoHide {
+            previousDockAutoHide = nil
+            didRestoreDock = backend.setDockAutoHide(prevDock)
+        }
+        activeGeneration = nil
+        return RestoreResult(didRestoreMenuBar: didRestoreMenuBar, didRestoreDock: didRestoreDock)
+    }
+}
+
 // MARK: - Virtual Display Manager
 
 /// Manages a 16:9 HiDPI virtual display backed by CoreGraphics' `CGVirtualDisplay` API
@@ -120,13 +417,17 @@ final class VirtualDisplayManager {
     @ObservationIgnored private var displayGeneration: UInt64 = 0
     @ObservationIgnored private let lockedDisplayGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
     @ObservationIgnored private var isWaitingForDisplayOnline: Bool = false
+    @ObservationIgnored private let desktopChromeController: DesktopChromeAutoHideController
+    @ObservationIgnored private var activeAutoHideMenuBar: Bool = false
+    @ObservationIgnored private var activeAutoHideDock: Bool = false
     @ObservationIgnored private var configureTask: Task<Void, Never>?
     @ObservationIgnored private var reconcileModeTask: Task<Void, Never>?
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
     @ObservationIgnored private var screenParametersObserver: NSObjectProtocol?
     @ObservationIgnored private var didWakeObserver: NSObjectProtocol?
 
-    init() {
+    init(desktopChromeBackend: DesktopChromeSystemBackend = .live) {
+        self.desktopChromeController = DesktopChromeAutoHideController(backend: desktopChromeBackend)
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -197,12 +498,17 @@ final class VirtualDisplayManager {
 
     // MARK: - Lifecycle
 
-    func enable(preset: VirtualDisplayPreset, autoMirror: Bool) {
+    func enable(
+        preset: VirtualDisplayPreset,
+        autoMirror: Bool,
+        autoHideMenuBar: Bool = false,
+        autoHideDock: Bool = false
+    ) {
         configureTask?.cancel()
         reconcileModeTask?.cancel()
         lastError = nil
 
-        // If already active, just switch resolution and mirror state without tearing down.
+        // If already active, just switch resolution, mirror, and desktop chrome state without tearing down.
         if let existing = virtualDisplay, isActive {
             guard let settings = makeSettings(for: preset) else {
                 lastError = "Virtual display API is unavailable on this version of macOS."
@@ -220,6 +526,9 @@ final class VirtualDisplayManager {
                 return
             }
             activePreset = preset
+            activeAutoHideMenuBar = autoHideMenuBar
+            activeAutoHideDock = autoHideDock
+            applyDesktopChromeIfNeeded(generation: displayGeneration)
             let vID = SSVirtualDisplayGetDisplayID(existing)
             guard vID != kCGNullDirectDisplay else {
                 disable()
@@ -281,11 +590,15 @@ final class VirtualDisplayManager {
         self.mirroredTargetDisplayID = targetInfo?.id
         self.mirroredTargetName = targetInfo?.name
         self.isWaitingForDisplayOnline = true
+        self.activeAutoHideMenuBar = autoHideMenuBar
+        self.activeAutoHideDock = autoHideDock
+
+        let chromeResult = applyDesktopChromeIfNeeded(generation: expectedGen)
 
         DiagnosticLogger.shared.log(
             "virtualDisplay",
             "created",
-            details: "id=\(vID) preset=\(preset.rawValue) target=\(targetInfo?.id ?? 0) autoMirror=\(autoMirror)"
+            details: "id=\(vID) preset=\(preset.rawValue) target=\(targetInfo?.id ?? 0) autoMirror=\(autoMirror) autoHideMenuBar=\(autoHideMenuBar)(applied=\(chromeResult.didHideMenuBar)) autoHideDock=\(autoHideDock)(applied=\(chromeResult.didHideDock))"
         )
 
         configureTask = Task { @MainActor [weak self] in
@@ -340,6 +653,9 @@ final class VirtualDisplayManager {
         isMirrored = false
         isActive = false
         lastError = nil
+        activeAutoHideMenuBar = false
+        activeAutoHideDock = false
+        restoreDesktopChromeIfNeeded()
 
         if let previousID {
             DiagnosticLogger.shared.log("virtualDisplay", "disabled", details: "id=\(previousID)")
@@ -356,12 +672,55 @@ final class VirtualDisplayManager {
         }
     }
 
+    /// Updates menu bar / Dock auto-hide live when the Virtual Screen is active; no-ops while inactive.
+    func setAutoHideDesktopChrome(menuBar: Bool, dock: Bool) {
+        guard isActive else { return }
+        activeAutoHideMenuBar = menuBar
+        activeAutoHideDock = dock
+        let result = applyDesktopChromeIfNeeded(generation: displayGeneration)
+        if result.didChangeAnything {
+            DiagnosticLogger.shared.log(
+                "virtualDisplay",
+                "desktopChromeUpdated",
+                details: "hideMenuBar=\(result.didHideMenuBar) hideDock=\(result.didHideDock) restoreMenuBar=\(result.didRestoreMenuBar) restoreDock=\(result.didRestoreDock)"
+            )
+        }
+    }
+
     func updatePreset(_ preset: VirtualDisplayPreset, autoMirror: Bool) {
         guard isActive else {
             activePreset = preset
             return
         }
-        enable(preset: preset, autoMirror: autoMirror)
+        enable(
+            preset: preset,
+            autoMirror: autoMirror,
+            autoHideMenuBar: activeAutoHideMenuBar,
+            autoHideDock: activeAutoHideDock
+        )
+    }
+
+    @discardableResult
+    private func applyDesktopChromeIfNeeded(generation: UInt64) -> DesktopChromeAutoHideController.ApplyResult {
+        guard activeAutoHideMenuBar || activeAutoHideDock || desktopChromeController.hasPendingRestore else {
+            return .init(didHideMenuBar: false, didHideDock: false)
+        }
+        return desktopChromeController.apply(
+            autoHideMenuBar: activeAutoHideMenuBar,
+            autoHideDock: activeAutoHideDock,
+            generation: generation
+        )
+    }
+
+    private func restoreDesktopChromeIfNeeded() {
+        let result = desktopChromeController.restoreIfNeeded()
+        if result.didRestoreMenuBar || result.didRestoreDock {
+            DiagnosticLogger.shared.log(
+                "virtualDisplay",
+                "desktopChromeRestored",
+                details: "menuBar=\(result.didRestoreMenuBar) dock=\(result.didRestoreDock)"
+            )
+        }
     }
 
     // MARK: - Mirroring & Reconciliation

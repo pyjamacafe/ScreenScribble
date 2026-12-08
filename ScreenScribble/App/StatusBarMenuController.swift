@@ -664,22 +664,6 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 action: { [state] in state.recordingHideToolbar.toggle() }
             ))
 
-            submenu.addItem(makeItem(
-                title: "Auto-Hide Menu Bar",
-                symbol: "menubar.arrow.up.rectangle",
-                isOn: state.recordingAutoHideMenuBar,
-                isEnabled: !locked,
-                action: { [state] in state.recordingAutoHideMenuBar.toggle() }
-            ))
-
-            submenu.addItem(makeItem(
-                title: "Auto-Hide Dock",
-                symbol: "dock.arrow.down.rectangle",
-                isOn: state.recordingAutoHideDock,
-                isEnabled: !locked,
-                action: { [state] in state.recordingAutoHideDock.toggle() }
-            ))
-
             submenu.addItem(.separator())
 
             if recManager.lastRecordingURL != nil {
@@ -853,7 +837,12 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                     if vdManager.isActive {
                         vdManager.disable()
                     } else {
-                        vdManager.enable(preset: state.virtualDisplayPreset, autoMirror: state.virtualDisplayAutoMirror)
+                        vdManager.enable(
+                            preset: state.virtualDisplayPreset,
+                            autoMirror: state.virtualDisplayAutoMirror,
+                            autoHideMenuBar: state.virtualDisplayAutoHideMenuBar,
+                            autoHideDock: state.virtualDisplayAutoHideDock
+                        )
                     }
                 }
             ))
@@ -892,6 +881,34 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                     let newValue = !state.virtualDisplayAutoMirror
                     state.virtualDisplayAutoMirror = newValue
                     vdManager.setAutoMirror(newValue)
+                }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Auto-Hide Menu Bar",
+                symbol: "menubar.arrow.up.rectangle",
+                isOn: state.virtualDisplayAutoHideMenuBar,
+                action: { [state, vdManager] in
+                    let newValue = !state.virtualDisplayAutoHideMenuBar
+                    state.virtualDisplayAutoHideMenuBar = newValue
+                    vdManager.setAutoHideDesktopChrome(
+                        menuBar: newValue,
+                        dock: state.virtualDisplayAutoHideDock
+                    )
+                }
+            ))
+
+            submenu.addItem(makeItem(
+                title: "Auto-Hide Dock",
+                symbol: "dock.arrow.down.rectangle",
+                isOn: state.virtualDisplayAutoHideDock,
+                action: { [state, vdManager] in
+                    let newValue = !state.virtualDisplayAutoHideDock
+                    state.virtualDisplayAutoHideDock = newValue
+                    vdManager.setAutoHideDesktopChrome(
+                        menuBar: state.virtualDisplayAutoHideMenuBar,
+                        dock: newValue
+                    )
                 }
             ))
         }

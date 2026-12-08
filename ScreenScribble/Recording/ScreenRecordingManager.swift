@@ -5,7 +5,6 @@ import CoreAudio
 import CoreGraphics
 import CoreMedia
 import CoreVideo
-import Darwin
 import Foundation
 import Observation
 import os
@@ -1489,277 +1488,6 @@ private final class RecordingStreamBridge: NSObject, SCStreamDelegate, SCStreamO
     }
 }
 
-// MARK: - Desktop Chrome Auto-Hide Controller (Menu Bar & Dock)
-
-struct DesktopChromeMenuBarState: Equatable, Sendable {
-    /// Live WindowServer menu bar auto-hide flag (`CGSGetMenuBarAutohideEnabled`).
-    var isAutoHideEnabled: Bool
-    /// Persisted `.GlobalPreferences` `_HIHideMenuBar` value (`nil` if key was absent).
-    var hideMenuBarPreference: Bool?
-    /// Persisted `.GlobalPreferences` `AppleMenuBarVisibleInFullscreen` value (`nil` if key was absent).
-    var visibleInFullscreenPreference: Bool?
-}
-
-struct DesktopChromeSystemBackend: Sendable {
-    var getDockAutoHide: @Sendable () -> Bool?
-    var setDockAutoHide: @Sendable (Bool) -> Bool
-    var getMenuBarState: @Sendable () -> DesktopChromeMenuBarState?
-    var setMenuBarState: @Sendable (DesktopChromeMenuBarState) -> Bool
-
-    private static let hideMenuBarPrefKey = "_HIHideMenuBar"
-    private static let visibleInFullscreenPrefKey = "AppleMenuBarVisibleInFullscreen"
-    private static let menuBarHidingChangedNotification = Notification.Name("AppleInterfaceMenuBarHidingChangedNotification")
-
-    private enum DynamicSymbols {
-        typealias CoreDockGetAutoHideFn = @convention(c) () -> DarwinBoolean
-        typealias CoreDockSetAutoHideFn = @convention(c) (DarwinBoolean) -> Void
-        typealias CGSMainConnectionIDFn = @convention(c) () -> Int32
-        typealias CGSGetMenuBarAutohideFn = @convention(c) (Int32, UnsafeMutablePointer<UInt8>) -> Int32
-        typealias CGSSetMenuBarAutohideFn = @convention(c) (Int32, UInt32) -> Int32
-
-        private static func openFramework(_ path: String) -> UnsafeMutableRawPointer? {
-            dlopen(path, RTLD_LAZY | RTLD_NOLOAD) ?? dlopen(path, RTLD_LAZY)
-        }
-
-        private static func resolve<T>(_ symbolNames: [String], in paths: [String], as type: T.Type) -> T? {
-            for path in paths {
-                guard let handle = openFramework(path) else { continue }
-                for name in symbolNames {
-                    if let sym = dlsym(handle, name) {
-                        return unsafeBitCast(sym, to: type)
-                    }
-                }
-            }
-            return nil
-        }
-
-        private static let appServicesPath = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
-        private static let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
-
-        static let coreDockGetAutoHide: CoreDockGetAutoHideFn? = resolve(
-            ["CoreDockGetAutoHideEnabled"],
-            in: [appServicesPath],
-            as: CoreDockGetAutoHideFn.self
-        )
-        static let coreDockSetAutoHide: CoreDockSetAutoHideFn? = resolve(
-            ["CoreDockSetAutoHideEnabled"],
-            in: [appServicesPath],
-            as: CoreDockSetAutoHideFn.self
-        )
-        static let mainConnectionID: CGSMainConnectionIDFn? = resolve(
-            ["CGSMainConnectionID", "SLSMainConnectionID"],
-            in: [appServicesPath, skyLightPath],
-            as: CGSMainConnectionIDFn.self
-        )
-        static let getMenuBarAutohide: CGSGetMenuBarAutohideFn? = resolve(
-            ["CGSGetMenuBarAutohideEnabled", "SLSGetMenuBarAutohideEnabled"],
-            in: [appServicesPath, skyLightPath],
-            as: CGSGetMenuBarAutohideFn.self
-        )
-        static let setMenuBarAutohide: CGSSetMenuBarAutohideFn? = resolve(
-            ["CGSSetMenuBarAutohideEnabled", "SLSSetMenuBarAutohideEnabled"],
-            in: [appServicesPath, skyLightPath],
-            as: CGSSetMenuBarAutohideFn.self
-        )
-    }
-
-    private static func readGlobalBoolPreference(forKey key: String) -> Bool? {
-        guard let raw = CFPreferencesCopyValue(
-            key as CFString,
-            kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser,
-            kCFPreferencesAnyHost
-        ) else {
-            return nil
-        }
-        return (raw as? NSNumber)?.boolValue
-    }
-
-    private static func writeGlobalBoolPreference(_ value: Bool?, forKey key: String) {
-        let cfValue: CFPropertyList? = value.map { $0 ? kCFBooleanTrue : kCFBooleanFalse }
-        CFPreferencesSetValue(
-            key as CFString,
-            cfValue,
-            kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser,
-            kCFPreferencesAnyHost
-        )
-    }
-
-    static let live = DesktopChromeSystemBackend(
-        getDockAutoHide: {
-            DynamicSymbols.coreDockGetAutoHide?().boolValue
-        },
-        setDockAutoHide: { enabled in
-            guard let setDock = DynamicSymbols.coreDockSetAutoHide else { return false }
-            setDock(DarwinBoolean(enabled))
-            return true
-        },
-        getMenuBarState: {
-            guard let mainConn = DynamicSymbols.mainConnectionID,
-                  let getMenuBar = DynamicSymbols.getMenuBarAutohide else {
-                return nil
-            }
-            var enabledByte: UInt8 = 0
-            guard getMenuBar(mainConn(), &enabledByte) == 0 else {
-                return nil
-            }
-            return DesktopChromeMenuBarState(
-                isAutoHideEnabled: enabledByte != 0,
-                hideMenuBarPreference: readGlobalBoolPreference(forKey: hideMenuBarPrefKey),
-                visibleInFullscreenPreference: readGlobalBoolPreference(forKey: visibleInFullscreenPrefKey)
-            )
-        },
-        setMenuBarState: { target in
-            guard let mainConn = DynamicSymbols.mainConnectionID,
-                  let setMenuBar = DynamicSymbols.setMenuBarAutohide else {
-                return false
-            }
-            let prevHidePref = readGlobalBoolPreference(forKey: hideMenuBarPrefKey)
-            let prevFullscreenPref = readGlobalBoolPreference(forKey: visibleInFullscreenPrefKey)
-            let didChangeHidePref = (prevHidePref != target.hideMenuBarPreference)
-            let didChangeFullscreenPref = (prevFullscreenPref != target.visibleInFullscreenPreference)
-
-            if didChangeHidePref {
-                writeGlobalBoolPreference(target.hideMenuBarPreference, forKey: hideMenuBarPrefKey)
-            }
-            if didChangeFullscreenPref {
-                writeGlobalBoolPreference(target.visibleInFullscreenPreference, forKey: visibleInFullscreenPrefKey)
-            }
-            if didChangeHidePref || didChangeFullscreenPref {
-                CFPreferencesSynchronize(
-                    kCFPreferencesAnyApplication,
-                    kCFPreferencesCurrentUser,
-                    kCFPreferencesAnyHost
-                )
-            }
-
-            let status = setMenuBar(mainConn(), target.isAutoHideEnabled ? 1 : 0)
-            guard status == 0 else {
-                if didChangeHidePref {
-                    writeGlobalBoolPreference(prevHidePref, forKey: hideMenuBarPrefKey)
-                }
-                if didChangeFullscreenPref {
-                    writeGlobalBoolPreference(prevFullscreenPref, forKey: visibleInFullscreenPrefKey)
-                }
-                if didChangeHidePref || didChangeFullscreenPref {
-                    CFPreferencesSynchronize(
-                        kCFPreferencesAnyApplication,
-                        kCFPreferencesCurrentUser,
-                        kCFPreferencesAnyHost
-                    )
-                }
-                return false
-            }
-
-            DistributedNotificationCenter.default().postNotificationName(
-                menuBarHidingChangedNotification,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            return true
-        }
-    )
-}
-
-/// Temporarily enables system-wide macOS menu bar and/or Dock auto-hide while a screen recording
-/// is active (so they stay hidden even when switching to other apps), and idempotently restores
-/// each to its exact prior state when recording stops, fails, cancels, or the app terminates.
-@MainActor
-final class RecordingDesktopChromeController {
-    struct ApplyResult: Equatable, Sendable {
-        let didHideMenuBar: Bool
-        let didHideDock: Bool
-    }
-
-    struct RestoreResult: Equatable, Sendable {
-        let didRestoreMenuBar: Bool
-        let didRestoreDock: Bool
-    }
-
-    private let backend: DesktopChromeSystemBackend
-    private var previousMenuBarState: DesktopChromeMenuBarState?
-    private var previousDockAutoHide: Bool?
-    private var activeGeneration: UInt64?
-
-    var hasPendingRestore: Bool {
-        previousMenuBarState != nil || previousDockAutoHide != nil
-    }
-
-    init(backend: DesktopChromeSystemBackend = .live) {
-        self.backend = backend
-    }
-
-    @discardableResult
-    func apply(
-        autoHideMenuBar: Bool,
-        autoHideDock: Bool,
-        generation: UInt64
-    ) -> ApplyResult {
-        var didHideMenuBar = false
-        var didHideDock = false
-
-        if autoHideMenuBar {
-            if previousMenuBarState == nil, let current = backend.getMenuBarState() {
-                let needsDesktopHide = !current.isAutoHideEnabled
-                let needsFullscreenHide = (current.visibleInFullscreenPreference == true)
-                if needsDesktopHide || needsFullscreenHide {
-                    let target = DesktopChromeMenuBarState(
-                        isAutoHideEnabled: true,
-                        hideMenuBarPreference: needsDesktopHide ? true : current.hideMenuBarPreference,
-                        visibleInFullscreenPreference: needsFullscreenHide ? false : current.visibleInFullscreenPreference
-                    )
-                    if backend.setMenuBarState(target) {
-                        previousMenuBarState = current
-                        didHideMenuBar = true
-                    }
-                }
-            }
-        } else if let prevMenuBar = previousMenuBarState {
-            previousMenuBarState = nil
-            _ = backend.setMenuBarState(prevMenuBar)
-        }
-
-        if autoHideDock {
-            if previousDockAutoHide == nil,
-               let currentDock = backend.getDockAutoHide(),
-               !currentDock {
-                if backend.setDockAutoHide(true) {
-                    previousDockAutoHide = currentDock
-                    didHideDock = true
-                }
-            }
-        } else if let prevDock = previousDockAutoHide {
-            previousDockAutoHide = nil
-            _ = backend.setDockAutoHide(prevDock)
-        }
-
-        activeGeneration = hasPendingRestore ? generation : nil
-        return ApplyResult(didHideMenuBar: didHideMenuBar, didHideDock: didHideDock)
-    }
-
-    @discardableResult
-    func restoreIfNeeded(forGeneration generation: UInt64? = nil) -> RestoreResult {
-        if let generation, activeGeneration != generation {
-            return RestoreResult(didRestoreMenuBar: false, didRestoreDock: false)
-        }
-        var didRestoreMenuBar = false
-        var didRestoreDock = false
-
-        if let prevMenuBar = previousMenuBarState {
-            previousMenuBarState = nil
-            didRestoreMenuBar = backend.setMenuBarState(prevMenuBar)
-        }
-        if let prevDock = previousDockAutoHide {
-            previousDockAutoHide = nil
-            didRestoreDock = backend.setDockAutoHide(prevDock)
-        }
-        activeGeneration = nil
-        return RestoreResult(didRestoreMenuBar: didRestoreMenuBar, didRestoreDock: didRestoreDock)
-    }
-}
-
 // MARK: - ScreenRecordingManager
 
 /// Lightweight, zero-idle-CPU native screen recorder powered by `ScreenCaptureKit` (`SCStreamOutput`)
@@ -1790,8 +1518,6 @@ final class ScreenRecordingManager {
     @ObservationIgnored private var autoEnabledVirtualDisplay: Bool = false
     @ObservationIgnored private var autoVirtualDisplayGeneration: UInt64?
     @ObservationIgnored private var virtualDisplayManagerRef: VirtualDisplayManager?
-    @ObservationIgnored private let desktopChromeController = RecordingDesktopChromeController()
-    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
     @ObservationIgnored private var currentRecordingURL: URL?
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
 
@@ -1807,15 +1533,6 @@ final class ScreenRecordingManager {
     }
 
     init() {
-        terminationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.restoreDesktopChromeIfNeeded()
-            }
-        }
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             refreshPermissionStatus()
             refreshMicrophones()
@@ -1823,12 +1540,8 @@ final class ScreenRecordingManager {
     }
 
     isolated deinit {
-        if let terminationObserver {
-            NotificationCenter.default.removeObserver(terminationObserver)
-        }
         elapsedTask?.cancel()
         microphoneDiscoveryTask?.cancel()
-        restoreDesktopChromeIfNeeded()
     }
 
     // MARK: - Permissions & Device Discovery
@@ -2085,7 +1798,12 @@ final class ScreenRecordingManager {
         if configuration.autoEnable720pHiDPIVirtualScreen,
            let vdManager = virtualDisplayManager,
            !vdManager.isActive {
-            vdManager.enable(preset: .hd720, autoMirror: configuration.virtualDisplayAutoMirror)
+            vdManager.enable(
+                preset: .hd720,
+                autoMirror: configuration.virtualDisplayAutoMirror,
+                autoHideMenuBar: configuration.virtualDisplayAutoHideMenuBar,
+                autoHideDock: configuration.virtualDisplayAutoHideDock
+            )
             if vdManager.isActive {
                 autoEnabledVirtualDisplay = true
                 autoVirtualDisplayGeneration = expectedGen
@@ -2262,7 +1980,6 @@ final class ScreenRecordingManager {
         }
 
         let newStream = SCStream(filter: filter, configuration: streamConfig, delegate: bridge)
-        var chromeResult = RecordingDesktopChromeController.ApplyResult(didHideMenuBar: false, didHideDock: false)
 
         do {
             try newStream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: writer.writerQueue)
@@ -2272,22 +1989,13 @@ final class ScreenRecordingManager {
             if useMicrophone {
                 try newStream.addStreamOutput(bridge, type: .microphone, sampleHandlerQueue: writer.writerQueue)
             }
-            if configuration.autoHideMenuBar || configuration.autoHideDock {
-                chromeResult = desktopChromeController.apply(
-                    autoHideMenuBar: configuration.autoHideMenuBar,
-                    autoHideDock: configuration.autoHideDock,
-                    generation: expectedGen
-                )
-            }
             try await newStream.startCapture()
         } catch {
             _ = await writer.finish()
             guard self.sessionGeneration == expectedGen, self.state == .starting else {
-                restoreDesktopChromeIfNeeded(forGeneration: expectedGen)
                 restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
                 return
             }
-            restoreDesktopChromeIfNeeded(forGeneration: expectedGen)
             restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             failStart(message: "Failed to start recording: \(error.localizedDescription)")
             return
@@ -2296,7 +2004,6 @@ final class ScreenRecordingManager {
         guard self.sessionGeneration == expectedGen, self.state == .starting else {
             try? await newStream.stopCapture()
             _ = await writer.finish()
-            restoreDesktopChromeIfNeeded(forGeneration: expectedGen)
             restoreAutoVirtualDisplayIfNeeded(forGeneration: expectedGen)
             return
         }
@@ -2311,7 +2018,7 @@ final class ScreenRecordingManager {
         DiagnosticLogger.shared.log(
             "recording",
             "start",
-            details: "display=\(targetDisplay.displayID) size=\(pixelSize.label) scale=\(scaleFactor) fps=\(configuration.frameRate.framesPerSecond) codec=\(configuration.codec.rawValue) bitDepth=\(bitLabel) color=\(configuration.colorProfile.rawValue) cq=\(encodingSpec.constantQualityFactor) gop=\(RecordingVideoEncodingSpec.maxKeyFrameIntervalDurationSeconds)s bframes=true sysAudio=\(configuration.captureSystemAudio) mic=\(useMicrophone) micVol=\(micVolumeLog) voiceIsolation=\(useMicrophone && configuration.enableMicrophoneVoiceIsolation) sysMicMode=\(AVCaptureDevice.activeMicrophoneMode.rawValue) autoHideMenuBar=\(configuration.autoHideMenuBar)(applied=\(chromeResult.didHideMenuBar)) autoHideDock=\(configuration.autoHideDock)(applied=\(chromeResult.didHideDock))"
+            details: "display=\(targetDisplay.displayID) size=\(pixelSize.label) scale=\(scaleFactor) fps=\(configuration.frameRate.framesPerSecond) codec=\(configuration.codec.rawValue) bitDepth=\(bitLabel) color=\(configuration.colorProfile.rawValue) cq=\(encodingSpec.constantQualityFactor) gop=\(RecordingVideoEncodingSpec.maxKeyFrameIntervalDurationSeconds)s bframes=true sysAudio=\(configuration.captureSystemAudio) mic=\(useMicrophone) micVol=\(micVolumeLog) voiceIsolation=\(useMicrophone && configuration.enableMicrophoneVoiceIsolation) sysMicMode=\(AVCaptureDevice.activeMicrophoneMode.rawValue)"
         )
 
         let startedAt = Date()
@@ -2459,17 +2166,6 @@ final class ScreenRecordingManager {
         state = .error(message)
     }
 
-    private func restoreDesktopChromeIfNeeded(forGeneration generation: UInt64? = nil) {
-        let result = desktopChromeController.restoreIfNeeded(forGeneration: generation)
-        if result.didRestoreMenuBar || result.didRestoreDock {
-            DiagnosticLogger.shared.log(
-                "recording",
-                "desktopChromeRestored",
-                details: "menuBar=\(result.didRestoreMenuBar) dock=\(result.didRestoreDock)"
-            )
-        }
-    }
-
     private func restoreAutoVirtualDisplayIfNeeded(forGeneration generation: UInt64? = nil) {
         if let generation, autoVirtualDisplayGeneration != generation {
             return
@@ -2491,7 +2187,6 @@ final class ScreenRecordingManager {
         activeResolutionLabel = nil
         elapsedSeconds = 0
         recordedFileSizeBytes = 0
-        restoreDesktopChromeIfNeeded()
         restoreAutoVirtualDisplayIfNeeded()
         activeConfig = nil
         if resetToIdle {

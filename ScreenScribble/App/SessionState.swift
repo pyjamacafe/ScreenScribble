@@ -770,6 +770,10 @@ final class SessionState {
         static let hasCompletedOnboarding = "hasCompletedOnboarding"
         static let virtualDisplayPreset = "virtualDisplayPreset"
         static let virtualDisplayAutoMirror = "virtualDisplayAutoMirror"
+        static let virtualDisplayAutoHideMenuBar = "virtualDisplayAutoHideMenuBar"
+        static let virtualDisplayAutoHideDock = "virtualDisplayAutoHideDock"
+        static let legacyRecordingAutoHideMenuBar = "recordingAutoHideMenuBar"
+        static let legacyRecordingAutoHideDock = "recordingAutoHideDock"
         static let isAppEnabled = "isAppEnabled"
         static let savedSubControlState = "savedSubControlState"
         static let fillOpacity = "fillOpacity"
@@ -791,8 +795,6 @@ final class SessionState {
         static let recordingMicrophoneVoiceIsolation = "recordingMicrophoneVoiceIsolation"
         static let recordingShowCursor = "recordingShowCursor"
         static let recordingHideToolbar = "recordingHideToolbar"
-        static let recordingAutoHideMenuBar = "recordingAutoHideMenuBar"
-        static let recordingAutoHideDock = "recordingAutoHideDock"
         static let recordingRevealOnFinish = "recordingRevealOnFinish"
         static let recordingAutoEnable720pHiDPI = "recordingAutoEnable720pHiDPI"
         static let hasUsedScreenRecording = "hasUsedScreenRecording"
@@ -1071,6 +1073,16 @@ final class SessionState {
 
     var virtualDisplayAutoMirror: Bool {
         didSet { defaults.set(virtualDisplayAutoMirror, forKey: DefaultsKey.virtualDisplayAutoMirror) }
+    }
+
+    /// Automatically enables macOS menu bar auto-hide while the Virtual Screen is active and restores the prior state on deactivation.
+    var virtualDisplayAutoHideMenuBar: Bool {
+        didSet { defaults.set(virtualDisplayAutoHideMenuBar, forKey: DefaultsKey.virtualDisplayAutoHideMenuBar) }
+    }
+
+    /// Automatically enables macOS Dock auto-hide while the Virtual Screen is active and restores the prior state on deactivation.
+    var virtualDisplayAutoHideDock: Bool {
+        didSet { defaults.set(virtualDisplayAutoHideDock, forKey: DefaultsKey.virtualDisplayAutoHideDock) }
     }
 
     /// When enabled, canvas drawing strictly accepts stylus/Apple Pencil (`.tabletPoint`) input
@@ -1427,20 +1439,6 @@ final class SessionState {
         }
     }
 
-    /// Automatically enables macOS menu bar auto-hide when recording starts and restores the prior state on stop.
-    var recordingAutoHideMenuBar: Bool {
-        didSet {
-            defaults.set(recordingAutoHideMenuBar, forKey: DefaultsKey.recordingAutoHideMenuBar)
-        }
-    }
-
-    /// Automatically enables macOS Dock auto-hide when recording starts and restores the prior state on stop.
-    var recordingAutoHideDock: Bool {
-        didSet {
-            defaults.set(recordingAutoHideDock, forKey: DefaultsKey.recordingAutoHideDock)
-        }
-    }
-
     var recordingRevealOnFinish: Bool {
         didSet {
             defaults.set(recordingRevealOnFinish, forKey: DefaultsKey.recordingRevealOnFinish)
@@ -1722,6 +1720,16 @@ final class SessionState {
         } else {
             self.virtualDisplayAutoMirror = true
         }
+        if defaults.object(forKey: DefaultsKey.virtualDisplayAutoHideMenuBar) != nil {
+            self.virtualDisplayAutoHideMenuBar = defaults.bool(forKey: DefaultsKey.virtualDisplayAutoHideMenuBar)
+        } else {
+            self.virtualDisplayAutoHideMenuBar = defaults.bool(forKey: DefaultsKey.legacyRecordingAutoHideMenuBar)
+        }
+        if defaults.object(forKey: DefaultsKey.virtualDisplayAutoHideDock) != nil {
+            self.virtualDisplayAutoHideDock = defaults.bool(forKey: DefaultsKey.virtualDisplayAutoHideDock)
+        } else {
+            self.virtualDisplayAutoHideDock = defaults.bool(forKey: DefaultsKey.legacyRecordingAutoHideDock)
+        }
 
         self.recordingSaveDirectoryPath = defaults.string(forKey: DefaultsKey.recordingSaveDirectoryPath) ?? ""
         self.recordingFrameRate = defaults.string(forKey: DefaultsKey.recordingFrameRate)
@@ -1770,8 +1778,6 @@ final class SessionState {
         } else {
             self.recordingHideToolbar = true
         }
-        self.recordingAutoHideMenuBar = defaults.bool(forKey: DefaultsKey.recordingAutoHideMenuBar)
-        self.recordingAutoHideDock = defaults.bool(forKey: DefaultsKey.recordingAutoHideDock)
         if defaults.object(forKey: DefaultsKey.recordingRevealOnFinish) != nil {
             self.recordingRevealOnFinish = defaults.bool(forKey: DefaultsKey.recordingRevealOnFinish)
         } else {
@@ -2365,11 +2371,11 @@ final class SessionState {
             enableMicrophoneVoiceIsolation: recordingMicrophoneVoiceIsolation,
             showCursor: recordingShowCursor,
             hideToolbar: recordingHideToolbar,
-            autoHideMenuBar: recordingAutoHideMenuBar,
-            autoHideDock: recordingAutoHideDock,
             revealOnFinish: recordingRevealOnFinish,
             autoEnable720pHiDPIVirtualScreen: recordingAutoEnable720pHiDPI,
-            virtualDisplayAutoMirror: virtualDisplayAutoMirror
+            virtualDisplayAutoMirror: virtualDisplayAutoMirror,
+            virtualDisplayAutoHideMenuBar: virtualDisplayAutoHideMenuBar,
+            virtualDisplayAutoHideDock: virtualDisplayAutoHideDock
         )
     }
 

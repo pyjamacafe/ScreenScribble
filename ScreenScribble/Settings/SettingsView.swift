@@ -81,6 +81,7 @@ struct SettingsView: View {
     @Bindable var updateManager: UpdateManager
     @Bindable var keystrokeMonitor: KeystrokeMonitor
     @Bindable var cameraCaptureManager: CameraCaptureManager
+    @Bindable var virtualDisplayManager: VirtualDisplayManager
     @Bindable var recordingManager: ScreenRecordingManager
     @Bindable var navigation: SettingsNavigationState
 
@@ -89,6 +90,7 @@ struct SettingsView: View {
         updateManager: UpdateManager,
         keystrokeMonitor: KeystrokeMonitor,
         cameraCaptureManager: CameraCaptureManager,
+        virtualDisplayManager: VirtualDisplayManager,
         recordingManager: ScreenRecordingManager,
         navigation: SettingsNavigationState? = nil
     ) {
@@ -96,6 +98,7 @@ struct SettingsView: View {
         self.updateManager = updateManager
         self.keystrokeMonitor = keystrokeMonitor
         self.cameraCaptureManager = cameraCaptureManager
+        self.virtualDisplayManager = virtualDisplayManager
         self.recordingManager = recordingManager
         self.navigation = navigation ?? SettingsNavigationState()
     }
@@ -302,7 +305,7 @@ struct SettingsView: View {
             Group {
                 switch selectedTab {
                 case .general:
-                    GeneralSettingsPane(state: state)
+                    GeneralSettingsPane(state: state, virtualDisplayManager: virtualDisplayManager)
                 case .annotations:
                     AnnotationsSettingsPane(state: state)
                 case .whiteboard:
@@ -517,6 +520,7 @@ private struct SettingsPermissionExplanation: View {
 
 private struct GeneralSettingsPane: View {
     @Bindable var state: SessionState
+    @Bindable var virtualDisplayManager: VirtualDisplayManager
     @State private var launchAtLogin: Bool = false
     @State private var logFileSizeText: String = "Empty"
     @State private var copiedLogPath: Bool = false
@@ -609,6 +613,112 @@ private struct GeneralSettingsPane: View {
                 }
 
                 Text("Unchecked displays are completely excluded. Toggle \"Pencil Only\" on a Sidecar iPad to ignore resting palms forever while keeping Mac trackpad drawing active on other screens.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Virtual Screen") {
+                Toggle(isOn: Binding(
+                    get: { virtualDisplayManager.isActive },
+                    set: { enabled in
+                        if enabled {
+                            virtualDisplayManager.enable(
+                                preset: state.virtualDisplayPreset,
+                                autoMirror: state.virtualDisplayAutoMirror,
+                                autoHideMenuBar: state.virtualDisplayAutoHideMenuBar,
+                                autoHideDock: state.virtualDisplayAutoHideDock
+                            )
+                        } else {
+                            virtualDisplayManager.disable()
+                        }
+                    }
+                )) {
+                    SettingsRowLabel(
+                        title: "Enable Virtual Screen",
+                        subtitle: virtualDisplayManager.statusSummary ?? "Creates a crisp 16:9 HiDPI virtual display for demos and recordings.",
+                        symbol: "display",
+                        color: virtualDisplayManager.isActive ? .green : .indigo
+                    )
+                }
+
+                if let error = virtualDisplayManager.lastError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Picker(selection: Binding(
+                    get: { state.virtualDisplayPreset },
+                    set: { preset in
+                        state.virtualDisplayPreset = preset
+                        if virtualDisplayManager.isActive {
+                            virtualDisplayManager.updatePreset(preset, autoMirror: state.virtualDisplayAutoMirror)
+                        }
+                    }
+                )) {
+                    ForEach(VirtualDisplayPreset.allCases) { preset in
+                        Text(preset.menuTitle).tag(preset)
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Resolution Preset",
+                        symbol: "sparkles.tv",
+                        color: .purple
+                    )
+                }
+
+                Toggle(isOn: Binding(
+                    get: { state.virtualDisplayAutoMirror },
+                    set: { newValue in
+                        state.virtualDisplayAutoMirror = newValue
+                        virtualDisplayManager.setAutoMirror(newValue)
+                    }
+                )) {
+                    SettingsRowLabel(
+                        title: "Auto-Mirror Mac Display",
+                        subtitle: "Automatically mirrors your built-in or primary display to the 16:9 Virtual Screen.",
+                        symbol: "rectangle.on.rectangle",
+                        color: .blue
+                    )
+                }
+
+                Toggle(isOn: Binding(
+                    get: { state.virtualDisplayAutoHideMenuBar },
+                    set: { newValue in
+                        state.virtualDisplayAutoHideMenuBar = newValue
+                        virtualDisplayManager.setAutoHideDesktopChrome(
+                            menuBar: newValue,
+                            dock: state.virtualDisplayAutoHideDock
+                        )
+                    }
+                )) {
+                    SettingsRowLabel(
+                        title: "Auto-Hide Menu Bar",
+                        subtitle: "Hides the macOS menu bar while the Virtual Screen is active and restores your prior setting when deactivated.",
+                        symbol: "menubar.arrow.up.rectangle",
+                        color: .indigo
+                    )
+                }
+
+                Toggle(isOn: Binding(
+                    get: { state.virtualDisplayAutoHideDock },
+                    set: { newValue in
+                        state.virtualDisplayAutoHideDock = newValue
+                        virtualDisplayManager.setAutoHideDesktopChrome(
+                            menuBar: state.virtualDisplayAutoHideMenuBar,
+                            dock: newValue
+                        )
+                    }
+                )) {
+                    SettingsRowLabel(
+                        title: "Auto-Hide Dock",
+                        subtitle: "Hides the macOS Dock while the Virtual Screen is active and restores your prior setting when deactivated.",
+                        symbol: "dock.arrow.down.rectangle",
+                        color: .indigo
+                    )
+                }
+
+                Text("Menu bar and Dock auto-hide follow Virtual Screen activation, so you can start and stop multiple recordings without them showing or hiding each time.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2892,26 +3002,6 @@ private struct RecordingSettingsPane: View {
                         subtitle: "Excludes the floating toolbar and Settings while keeping annotations, keystrokes, and cameras visible.",
                         symbol: "dock.rectangle",
                         color: .teal
-                    )
-                }
-                .disabled(isLocked)
-
-                Toggle(isOn: $state.recordingAutoHideMenuBar) {
-                    SettingsRowLabel(
-                        title: "Auto-Hide Menu Bar",
-                        subtitle: "Hides the macOS menu bar when recording starts and restores your prior setting when recording stops.",
-                        symbol: "menubar.arrow.up.rectangle",
-                        color: .indigo
-                    )
-                }
-                .disabled(isLocked)
-
-                Toggle(isOn: $state.recordingAutoHideDock) {
-                    SettingsRowLabel(
-                        title: "Auto-Hide Dock",
-                        subtitle: "Hides the macOS Dock when recording starts and restores your prior setting when recording stops.",
-                        symbol: "dock.arrow.down.rectangle",
-                        color: .indigo
                     )
                 }
                 .disabled(isLocked)

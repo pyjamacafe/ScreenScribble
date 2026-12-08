@@ -24,6 +24,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             updateManager: controller.updateManager,
             keystrokeMonitor: controller.windowManager.keystrokeMonitor,
             cameraCaptureManager: controller.windowManager.cameraCaptureManager,
+            virtualDisplayManager: controller.virtualDisplayManager,
             recordingManager: controller.recordingManager,
             navigation: navigation
         )
@@ -155,7 +156,9 @@ final class AppController {
             if saved.virtualDisplay && !virtualDisplayManager.isActive {
                 virtualDisplayManager.enable(
                     preset: state.virtualDisplayPreset,
-                    autoMirror: state.virtualDisplayAutoMirror
+                    autoMirror: state.virtualDisplayAutoMirror,
+                    autoHideMenuBar: state.virtualDisplayAutoHideMenuBar,
+                    autoHideDock: state.virtualDisplayAutoHideDock
                 )
             }
             if saved.keystrokes {
