@@ -1,8 +1,10 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 import os
+import Security
 import SwiftUI
 
 // MARK: - SemVer & Checksum Parsing (Pure, Unit-Testable)
@@ -122,9 +124,12 @@ struct SemanticVersion: Comparable, Equatable, Sendable, CustomStringConvertible
 }
 
 enum ChecksumParser {
-    /// Parses standard `shasum -a 256` output (`<hex>  <filename>`) and returns the expected lowercase SHA-256 hex digest for `filename`.
-    static func expectedSHA256(for filename: String, in checksumFileContents: String) -> String? {
-        guard !filename.isEmpty else { return nil }
+    /// Parses standard `shasum -a 256` / `sha256sum` output (`<64-hex>  <filename>`) into a
+    /// dictionary mapping normalized filename to lowercase 64-character SHA-256 hex digest.
+    /// Supports space/tab separators, optional `*` binary prefix, optional `./` path prefix,
+    /// CRLF line endings, and uppercase/lowercase hex while ignoring short or invalid digests.
+    nonisolated static func parseSHA256Sums(_ checksumFileContents: String) -> [String: String] {
+        var table: [String: String] = [:]
         for rawLine in checksumFileContents.components(separatedBy: .newlines) {
             let line = rawLine
                 .replacingOccurrences(of: "\r", with: "")
@@ -144,11 +149,100 @@ enum ChecksumParser {
             if name.hasPrefix("./") {
                 name.removeFirst(2)
             }
-            if name == filename {
-                return digest
-            }
+            guard !name.isEmpty, table[name] == nil else { continue }
+            table[name] = digest
         }
-        return nil
+        return table
+    }
+
+    /// Parses standard `shasum -a 256` output (`<hex>  <filename>`) and returns the expected lowercase SHA-256 hex digest for `filename`.
+    nonisolated static func expectedSHA256(for filename: String, in checksumFileContents: String) -> String? {
+        guard !filename.isEmpty else { return nil }
+        return parseSHA256Sums(checksumFileContents)[filename]
+    }
+}
+
+struct UpdateReleaseAsset: Equatable, Sendable {
+    let name: String
+    let browserDownloadURL: String
+}
+
+struct SelectedMacAssets: Equatable, Sendable {
+    let zipAsset: UpdateReleaseAsset?
+    let dmgAsset: UpdateReleaseAsset?
+    let checksumAsset: UpdateReleaseAsset?
+}
+
+enum UpdateReleaseHelper {
+    /// Selects the best macOS `.zip`, `.dmg`, and checksum assets from a GitHub Release.
+    /// Prefers assets whose lowercase name contains `"macos"`, ignores `.ipa` files and `"ios"` zips,
+    /// and prefers `SHA256SUMS.txt` (case-insensitive) before falling back to any `*sha256*` asset.
+    nonisolated static func selectMacAssets(from assets: [UpdateReleaseAsset]) -> SelectedMacAssets {
+        let nonIOSAssets = assets.filter { asset in
+            let lower = asset.name.lowercased()
+            guard !lower.hasSuffix(".ipa") else { return false }
+            return !isIOSAssetName(lower)
+        }
+
+        let zipCandidates = nonIOSAssets.filter { $0.name.lowercased().hasSuffix(".zip") }
+        let dmgCandidates = nonIOSAssets.filter { $0.name.lowercased().hasSuffix(".dmg") }
+
+        let zipAsset = zipCandidates.first(where: { $0.name.lowercased().contains("macos") })
+            ?? zipCandidates.first
+        let dmgAsset = dmgCandidates.first(where: { $0.name.lowercased().contains("macos") })
+            ?? dmgCandidates.first
+
+        let checksumAsset = assets.first(where: { $0.name.lowercased() == "sha256sums.txt" })
+            ?? assets.first(where: { $0.name.lowercased().contains("sha256") })
+
+        return SelectedMacAssets(
+            zipAsset: zipAsset,
+            dmgAsset: dmgAsset,
+            checksumAsset: checksumAsset
+        )
+    }
+
+    private nonisolated static func isIOSAssetName(_ lowerName: String) -> Bool {
+        let tokens = lowerName.split { ch in
+            !(ch.isASCII && (ch.isLetter || ch.isNumber))
+        }
+        return tokens.contains { token in
+            token == "ios" || (token.hasPrefix("ios") && token.dropFirst(3).allSatisfy { $0.isASCII && $0.isNumber })
+        }
+    }
+}
+
+enum UpdateShellQuoting {
+    /// Strict POSIX single-quote escaping safe for paths containing spaces, apostrophes, quotes, or metacharacters.
+    nonisolated static func shQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Escapes backslashes and double quotes for embedding inside an AppleScript double-quoted string literal.
+    nonisolated static func escapeForAppleScript(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    /// Builds the privileged atomic backup-and-swap shell command (with cross-volume `ditto` fallback,
+    /// rollback on failure, Gatekeeper quarantine removal, and executable-bit restoration).
+    /// Intentionally excludes `tccutil reset` so per-user TCC entries are reset as the logged-in console user
+    /// inside the unprivileged relaunch helper instead of as `root`.
+    nonisolated static func privilegedSwapShellCommand(
+        appPath: String,
+        newAppPath: String,
+        backupPath: String,
+        stagePath: String
+    ) -> String {
+        let appQ = shQuote(appPath)
+        let newQ = shQuote(newAppPath)
+        let backupQ = shQuote(backupPath)
+        let stageQ = shQuote(stagePath)
+        return "if [ -e \(appQ) ] || [ -L \(appQ) ]; then rm -rf \(backupQ) && mv \(appQ) \(backupQ) || exit 1; HAD_OLD=1; else HAD_OLD=0; fi && ((mv \(newQ) \(appQ) 2>/dev/null || /usr/bin/ditto \(newQ) \(appQ)) && (rm -rf \(backupQ) 2>/dev/null || true) || (rm -rf \(appQ); [ \"$HAD_OLD\" -eq 1 ] && [ -e \(backupQ) ] && mv \(backupQ) \(appQ); exit 1)) && (/usr/bin/xattr -dr com.apple.quarantine \(appQ) 2>/dev/null || true) && (/bin/chmod +x \(appQ)/Contents/MacOS/* 2>/dev/null || true) && rm -rf \(stageQ)"
+    }
+
+    nonisolated static func appleScriptSource(forShellCommand command: String) -> String {
+        "do shell script \"\(escapeForAppleScript(command))\" with administrator privileges"
     }
 }
 
@@ -160,8 +254,32 @@ struct GitHubReleaseInfo: Equatable, Sendable {
     let htmlURL: URL
     let zipDownloadURL: URL
     let zipAssetName: String
+    let dmgDownloadURL: URL?
+    let dmgAssetName: String?
     let checksumURL: URL?
     let releaseNotes: String
+
+    init(
+        tagName: String,
+        version: SemanticVersion,
+        htmlURL: URL,
+        zipDownloadURL: URL,
+        zipAssetName: String,
+        dmgDownloadURL: URL? = nil,
+        dmgAssetName: String? = nil,
+        checksumURL: URL?,
+        releaseNotes: String
+    ) {
+        self.tagName = tagName
+        self.version = version
+        self.htmlURL = htmlURL
+        self.zipDownloadURL = zipDownloadURL
+        self.zipAssetName = zipAssetName
+        self.dmgDownloadURL = dmgDownloadURL
+        self.dmgAssetName = dmgAssetName
+        self.checksumURL = checksumURL
+        self.releaseNotes = releaseNotes
+    }
 }
 
 private struct GitHubReleaseDTO: Decodable {
@@ -189,6 +307,7 @@ final class UpdateManager {
         case upToDate(currentVersion: String)
         case justUpdated(version: String)
         case updateAvailable(GitHubReleaseInfo)
+        case readyToInstallDMG(GitHubReleaseInfo, fileURL: URL, checksumVerified: Bool)
         case installing(String)
         case failed(String)
     }
@@ -196,15 +315,26 @@ final class UpdateManager {
     private enum DefaultsKey {
         static let autoCheckUpdates = "autoCheckUpdates"
         static let lastUpdateCheckDate = "lastUpdateCheckDate"
+        static let skippedVersion = "skippedUpdateVersion"
         static let pendingUpdatedVersion = "pendingUpdatedVersion"
         static let lastLaunchedVersion = "lastLaunchedVersion"
         static let lastLaunchedBuild = "lastLaunchedBuild"
+        static let lastLaunchedCDHash = "lastLaunchedCDHash"
     }
 
     static let repositoryOwner = "pyjamacafe"
     static let repositoryName = "ScreenScribble"
     static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(repositoryOwner)/\(repositoryName)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repositoryOwner)/\(repositoryName)/releases")!
+    nonisolated static let updatesStagingRootName = "ScreenScribbleUpdates"
+    nonisolated static let downloadChunkSize = 65_536
+    nonisolated static let manualQuarantineCommand = #"xattr -dr com.apple.quarantine "/Applications/ScreenScribble.app""#
+    nonisolated static let adHocResetTCCServices: [String] = [
+        "Accessibility",
+        "ScreenCapture",
+        "Camera",
+        "Microphone"
+    ]
 
     private let defaults: UserDefaults
     private let session: URLSession
@@ -212,15 +342,38 @@ final class UpdateManager {
     @ObservationIgnored private var isSilentCheckInFlight = false
     @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
 
-    /// Invoked right before launching the detached swap script so active recordings and pending
-    /// persistence finalize before the 15-second process-exit wait timer begins.
+    /// Invoked right before launching the detached swap script or privileged install so active recordings
+    /// and pending disk persistence flush cleanly before `Darwin.exit(0)`.
     @ObservationIgnored var onBeforeTerminate: (@MainActor () async -> Void)?
 
     var status: Status = .idle
     var installProgress: Double? = nil
+    var skippedVersion: String? {
+        didSet {
+            if let skippedVersion, !skippedVersion.isEmpty {
+                defaults.set(skippedVersion, forKey: DefaultsKey.skippedVersion)
+            } else {
+                defaults.removeObject(forKey: DefaultsKey.skippedVersion)
+            }
+        }
+    }
 
     var checkAutomatically: Bool {
         didSet { defaults.set(checkAutomatically, forKey: DefaultsKey.autoCheckUpdates) }
+    }
+
+    var isSandboxed: Bool {
+        ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+    }
+
+    var canSelfReplaceApp: Bool {
+        !isSandboxed && Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    var isAppParentWritable: Bool {
+        FileManager.default.isWritableFile(
+            atPath: Bundle.main.bundleURL.deletingLastPathComponent().path
+        )
     }
 
     var currentVersionString: String {
@@ -229,6 +382,10 @@ final class UpdateManager {
 
     var currentBuildString: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+    }
+
+    private var userAgentHeaderValue: String {
+        "ScreenScribble-macOS/\(currentVersionString)"
     }
 
     var availableRelease: GitHubReleaseInfo? {
@@ -260,6 +417,8 @@ final class UpdateManager {
         switch status {
         case .updateAvailable(let release):
             return "Update to \(release.tagName)"
+        case .readyToInstallDMG(let release, _, _):
+            return "Open \(release.tagName) Installer"
         case .checking:
             return "Checking for Update…"
         case .installing(let step):
@@ -269,7 +428,12 @@ final class UpdateManager {
         }
     }
 
-    init(defaults: UserDefaults = .standard, session: URLSession = .shared) {
+    init(
+        defaults: UserDefaults = .standard,
+        session: URLSession = .shared,
+        currentCDHash: String? = nil,
+        isAdHocSigned: Bool? = nil
+    ) {
         self.defaults = defaults
         self.session = session
         if defaults.object(forKey: DefaultsKey.autoCheckUpdates) != nil {
@@ -277,11 +441,15 @@ final class UpdateManager {
         } else {
             self.checkAutomatically = true
         }
+        self.skippedVersion = defaults.string(forKey: DefaultsKey.skippedVersion)
 
         let currentVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
         let currentBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+        let resolvedAdHoc = isAdHocSigned ?? Self.isBundleAdHocSigned()
+        let resolvedCDHash = currentCDHash ?? Self.currentBundleCDHashHex()
         let previousVersion = defaults.string(forKey: DefaultsKey.lastLaunchedVersion)
         let previousBuild = defaults.string(forKey: DefaultsKey.lastLaunchedBuild)
+        let previousCDHash = defaults.string(forKey: DefaultsKey.lastLaunchedCDHash)
         let hadCompletedOnboarding = defaults.bool(forKey: "hasCompletedOnboarding")
 
         var detectedUpdate = false
@@ -297,6 +465,12 @@ final class UpdateManager {
             if let previousVersion {
                 if previousVersion != currentVersion || (previousBuild != nil && previousBuild != currentBuild) {
                     detectedUpdate = true
+                } else if resolvedAdHoc,
+                          let previousCDHash,
+                          let resolvedCDHash,
+                          previousCDHash != resolvedCDHash {
+                    // Same-version ad-hoc rebuild produces a new CDHash, invalidating stale TCC grants.
+                    detectedUpdate = true
                 }
             } else if hadCompletedOnboarding {
                 // First launch after updating from a release prior to `lastLaunchedVersion` tracking (e.g. DMG / install.sh).
@@ -304,12 +478,33 @@ final class UpdateManager {
             }
         }
 
+        // Always persist current markers immediately so the app never enters a reset loop on subsequent launches.
         defaults.set(currentVersion, forKey: DefaultsKey.lastLaunchedVersion)
         defaults.set(currentBuild, forKey: DefaultsKey.lastLaunchedBuild)
+        if let resolvedCDHash {
+            defaults.set(resolvedCDHash, forKey: DefaultsKey.lastLaunchedCDHash)
+        }
 
         if detectedUpdate {
             self.status = .justUpdated(version: currentVersion)
         }
+    }
+
+    func skipVersion(_ release: GitHubReleaseInfo) {
+        skippedVersion = release.version.description
+        if case .updateAvailable(let current) = status, current.version == release.version {
+            status = .idle
+        }
+    }
+
+    func openDownloadedInstaller(_ fileURL: URL) {
+        NSWorkspace.shared.open(fileURL)
+    }
+
+    func copyManualQuarantineCommand() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(Self.manualQuarantineCommand, forType: .string)
     }
 
     /// Performs a lightweight silent check on launch if automatic checks are enabled.
@@ -330,7 +525,7 @@ final class UpdateManager {
         }
     }
 
-    static func isAllowedGitHubURL(_ url: URL) -> Bool {
+    nonisolated static func isAllowedGitHubURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
               !host.isEmpty else {
@@ -343,7 +538,7 @@ final class UpdateManager {
             || (host.count > suffix.count && host.hasSuffix(suffix))
     }
 
-    static func isSafeAssetName(_ name: String) -> Bool {
+    nonisolated static func isSafeAssetName(_ name: String) -> Bool {
         !name.isEmpty
             && !name.contains("/")
             && !name.contains("\\")
@@ -355,8 +550,8 @@ final class UpdateManager {
         var request = URLRequest(url: Self.latestReleaseAPIURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 15
+        request.setValue(userAgentHeaderValue, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 20
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -375,19 +570,39 @@ final class UpdateManager {
         guard let latestVersion = SemanticVersion(dto.tag_name) else {
             throw UpdateError.network("Could not parse release version '\(dto.tag_name)'.")
         }
-        guard let zipAsset = dto.assets.first(where: { $0.name.hasSuffix(".zip") }),
+
+        let mappedAssets = dto.assets.map {
+            UpdateReleaseAsset(name: $0.name, browserDownloadURL: $0.browser_download_url)
+        }
+        let selected = UpdateReleaseHelper.selectMacAssets(from: mappedAssets)
+
+        guard let zipAsset = selected.zipAsset,
               Self.isSafeAssetName(zipAsset.name),
-              let zipURL = URL(string: zipAsset.browser_download_url),
+              let zipURL = URL(string: zipAsset.browserDownloadURL),
               let htmlURL = URL(string: dto.html_url) else {
-            throw UpdateError.network("Release \(dto.tag_name) is still building or missing its .zip asset.")
+            throw UpdateError.network("Release \(dto.tag_name) is still building or missing its macOS .zip asset.")
         }
         guard Self.isAllowedGitHubURL(zipURL), Self.isAllowedGitHubURL(htmlURL) else {
             throw UpdateError.untrustedURL
         }
 
+        let dmgURL: URL?
+        let dmgName: String?
+        if let dmgAsset = selected.dmgAsset, Self.isSafeAssetName(dmgAsset.name) {
+            guard let parsed = URL(string: dmgAsset.browserDownloadURL),
+                  Self.isAllowedGitHubURL(parsed) else {
+                throw UpdateError.untrustedURL
+            }
+            dmgURL = parsed
+            dmgName = dmgAsset.name
+        } else {
+            dmgURL = nil
+            dmgName = nil
+        }
+
         let checksumURL: URL?
-        if let checksumAsset = dto.assets.first(where: { $0.name.localizedCaseInsensitiveContains("SHA256") }) {
-            guard let parsed = URL(string: checksumAsset.browser_download_url),
+        if let checksumAsset = selected.checksumAsset {
+            guard let parsed = URL(string: checksumAsset.browserDownloadURL),
                   Self.isAllowedGitHubURL(parsed) else {
                 throw UpdateError.untrustedURL
             }
@@ -402,6 +617,8 @@ final class UpdateManager {
             htmlURL: htmlURL,
             zipDownloadURL: zipURL,
             zipAssetName: zipAsset.name,
+            dmgDownloadURL: dmgURL,
+            dmgAssetName: dmgName,
             checksumURL: checksumURL,
             releaseNotes: dto.body ?? ""
         )
@@ -437,6 +654,14 @@ final class UpdateManager {
             }
 
             if info.version > currentVersion {
+                if !userInitiated, skippedVersion == info.version.description {
+                    if case .justUpdated = status {
+                        // Preserve the post-update banner in Settings
+                    } else {
+                        status = .idle
+                    }
+                    return
+                }
                 status = .updateAvailable(info)
             } else {
                 if userInitiated {
@@ -457,14 +682,19 @@ final class UpdateManager {
         }
     }
 
-    /// Always resolves the newest GitHub release before downloading, verifies SHA-256 checksum and code signature,
-    /// strips quarantine xattr, swaps the installed `.app` atomically, and relaunches ScreenScribble.
+    /// Always resolves the newest GitHub release before downloading, streams in 64 KiB chunks while
+    /// computing SHA-256 incrementally against `SHA256SUMS.txt` (failing closed and deleting on mismatch),
+    /// extracts via `ditto`, strips `com.apple.quarantine` and restores executable bits, swaps atomically
+    /// (with cross-volume `ditto` fallback and admin-elevation prompt when needed), resets targeted ad-hoc
+    /// TCC entries as the logged-in console user, and exits via `Darwin.exit(0)` after flushing disk state.
+    /// When sandboxed or not launched from a `.app` bundle, downloads & verifies the `.dmg` (or `.zip`),
+    /// opens it in Finder, and exposes a copyable quarantine-removal command.
     func installAndRelaunch(_ release: GitHubReleaseInfo) async {
         guard !isBusy else { return }
         activeCheckTask?.cancel()
         activeCheckTask = nil
 
-        installProgress = 0.08
+        installProgress = 0.04
         status = .installing("Checking latest release…")
 
         // If a newer release shipped since this button was shown, jump directly to it instead of updating incrementally.
@@ -475,19 +705,34 @@ final class UpdateManager {
             targetRelease = release
         }
 
-        installProgress = 0.20
+        let willSelfReplace = canSelfReplaceApp
+        let assetName: String
+        let assetURL: URL
+        if willSelfReplace {
+            assetName = targetRelease.zipAssetName
+            assetURL = targetRelease.zipDownloadURL
+        } else if let dmgName = targetRelease.dmgAssetName, let dmgURL = targetRelease.dmgDownloadURL {
+            assetName = dmgName
+            assetURL = dmgURL
+        } else {
+            assetName = targetRelease.zipAssetName
+            assetURL = targetRelease.zipDownloadURL
+        }
+
+        installProgress = 0.06
         status = .installing("Downloading \(targetRelease.tagName)…")
 
         let fm = FileManager.default
-        let stagingDir = fm.temporaryDirectory.appendingPathComponent("ScreenScribbleUpdate-\(UUID().uuidString)", isDirectory: true)
-        let zipDest = stagingDir.appendingPathComponent("release.zip", isDirectory: false)
+        let updatesRoot = fm.temporaryDirectory.appendingPathComponent(Self.updatesStagingRootName, isDirectory: true)
+        let stagingDir = updatesRoot.appendingPathComponent("ScreenScribbleUpdate-\(UUID().uuidString)", isDirectory: true)
+        let archiveDest = stagingDir.appendingPathComponent(willSelfReplace ? "release.zip" : assetName, isDirectory: false)
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
 
         do {
-            guard Self.isSafeAssetName(targetRelease.zipAssetName) else {
+            guard Self.isSafeAssetName(assetName) else {
                 throw UpdateError.invalidAssetName
             }
-            guard Self.isAllowedGitHubURL(targetRelease.zipDownloadURL) else {
+            guard Self.isAllowedGitHubURL(assetURL) else {
                 throw UpdateError.untrustedURL
             }
             guard let checksumURL = targetRelease.checksumURL else {
@@ -497,61 +742,71 @@ final class UpdateManager {
                 throw UpdateError.untrustedURL
             }
 
-            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: willSelfReplace ? extractDir : stagingDir, withIntermediateDirectories: true)
 
-            // 1. Download release ZIP
-            var zipRequest = URLRequest(url: targetRelease.zipDownloadURL)
-            zipRequest.cachePolicy = .reloadIgnoringLocalCacheData
-            zipRequest.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
-            zipRequest.timeoutInterval = 120
+            // 1. Stream download in 64 KiB buffers while hashing SHA-256 incrementally
+            var downloadRequest = URLRequest(url: assetURL)
+            downloadRequest.cachePolicy = .reloadIgnoringLocalCacheData
+            downloadRequest.setValue(userAgentHeaderValue, forHTTPHeaderField: "User-Agent")
+            downloadRequest.timeoutInterval = 120
 
-            let (downloadedTempURL, zipResponse) = try await session.download(for: zipRequest)
-            defer { try? fm.removeItem(at: downloadedTempURL) }
-
-            guard let http = zipResponse as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw UpdateError.downloadFailed
+            let releaseTag = targetRelease.tagName
+            let actualDigest = try await Self.streamDownloadWithSHA256(
+                request: downloadRequest,
+                to: archiveDest,
+                session: session
+            ) { [weak self] bytesReceived, totalBytes in
+                guard let self else { return }
+                if totalBytes > 0 {
+                    let fraction = min(max(Double(bytesReceived) / Double(totalBytes), 0), 1)
+                    self.installProgress = 0.06 + (fraction * 0.64)
+                } else {
+                    self.installProgress = nil
+                }
+                self.status = .installing(Self.formatDownloadStatus(tag: releaseTag, received: bytesReceived, total: totalBytes))
             }
-            if fm.fileExists(atPath: zipDest.path) {
-                try fm.removeItem(at: zipDest)
-            }
-            try fm.moveItem(at: downloadedTempURL, to: zipDest)
-            installProgress = 0.62
+            installProgress = 0.72
 
-            // 2. Verify SHA-256 checksum (fail closed if missing, unreadable, or mismatched)
+            // 2. Verify SHA-256 checksum (fail closed and delete immediately on mismatch)
             status = .installing("Verifying SHA-256 checksum…")
             var checksumRequest = URLRequest(url: checksumURL)
             checksumRequest.cachePolicy = .reloadIgnoringLocalCacheData
-            checksumRequest.setValue("ScreenScribble/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
+            checksumRequest.setValue(userAgentHeaderValue, forHTTPHeaderField: "User-Agent")
             checksumRequest.timeoutInterval = 20
 
             let (checksumData, checksumResp) = try await session.data(for: checksumRequest)
             guard let csHTTP = checksumResp as? HTTPURLResponse, (200...299).contains(csHTTP.statusCode) else {
+                try? fm.removeItem(at: archiveDest)
                 throw UpdateError.checksumUnavailable("Could not download the SHA-256 checksum file.")
             }
             guard let checksumText = String(data: checksumData, encoding: .utf8),
-                  let expectedDigest = ChecksumParser.expectedSHA256(for: targetRelease.zipAssetName, in: checksumText) else {
-                throw UpdateError.checksumUnavailable("No valid SHA-256 entry found for \(targetRelease.zipAssetName).")
+                  let expectedDigest = ChecksumParser.parseSHA256Sums(checksumText)[assetName] else {
+                try? fm.removeItem(at: archiveDest)
+                throw UpdateError.checksumUnavailable("No valid SHA-256 entry found for \(assetName).")
             }
 
-            let actualDigest = try await Task.detached(priority: .utility) {
-                try Self.sha256Hex(of: zipDest)
-            }.value
             guard actualDigest == expectedDigest else {
+                try? fm.removeItem(at: archiveDest)
                 throw UpdateError.checksumMismatch
             }
-            installProgress = 0.76
+            installProgress = 0.78
 
-            // 3. Extract archive using macOS ditto (preserves bundle signatures & symlinks)
-            status = .installing("Extracting \(targetRelease.tagName)…")
-            try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipDest.path, extractDir.path])
-            installProgress = 0.86
-
-            let extractedApp = extractDir.appendingPathComponent("ScreenScribble.app", isDirectory: true)
-            let resourceValues = try? extractedApp.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard resourceValues?.isDirectory == true,
-                  resourceValues?.isSymbolicLink != true else {
-                throw UpdateError.appBundleNotFound
+            // Sandboxed / non-.app fallback: open verified DMG/ZIP and show manual quarantine instructions.
+            if !willSelfReplace {
+                skippedVersion = nil
+                installProgress = nil
+                NSWorkspace.shared.open(archiveDest)
+                status = .readyToInstallDMG(targetRelease, fileURL: archiveDest, checksumVerified: true)
+                return
             }
+
+            // 3. Extract via macOS ditto, strip quarantine xattr, and restore executable permissions off the main actor
+            status = .installing("Extracting \(targetRelease.tagName)…")
+            let extractedApp = try await Self.extractAndPrepareStagedApp(
+                zipURL: archiveDest,
+                extractDir: extractDir
+            )
+            installProgress = 0.88
 
             // Fail-closed bundle identifier and executable validation
             guard let expectedID = Bundle.main.bundleIdentifier, !expectedID.isEmpty,
@@ -565,43 +820,77 @@ final class UpdateManager {
 
             // 4. Verify code signature integrity (ad-hoc signed builds also pass --verify --deep --strict)
             status = .installing("Verifying code signature…")
-            try await runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
-            installProgress = 0.92
+            try await Self.runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
+            installProgress = 0.94
 
-            // 5. Clear quarantine xattr so Gatekeeper allows relaunch seamlessly
-            _ = try? await runProcess("/usr/bin/xattr", arguments: ["-cr", extractedApp.path])
-
-            // 6. Determine install target (current app path if writable, else /Applications/ScreenScribble.app)
+            // 5. Determine install target (current `.app` bundle unless running from a read-only disk image volume)
             let currentAppURL = Bundle.main.bundleURL
-            let targetAppURL: URL
-            if currentAppURL.pathExtension == "app",
-               fm.isWritableFile(atPath: currentAppURL.deletingLastPathComponent().path) {
-                targetAppURL = currentAppURL
-            } else {
-                targetAppURL = URL(fileURLWithPath: "/Applications/ScreenScribble.app", isDirectory: true)
-            }
+            let isReadOnlyVolume = (try? currentAppURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+            let targetAppURL: URL = isReadOnlyVolume
+                ? URL(fileURLWithPath: "/Applications/ScreenScribble.app", isDirectory: true)
+                : currentAppURL
+            let parentWritable = fm.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path)
+            let pid = ProcessInfo.processInfo.processIdentifier
 
-            guard fm.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path) else {
-                throw UpdateError.destinationNotWritable(targetAppURL.deletingLastPathComponent().path)
-            }
-
-            // 7. Finalize recordings/state before launching detached swap helper (starts 15s wait timer)
+            // 6. Synchronously flush pending writes/recordings/state before swapping and calling Darwin.exit(0)
             installProgress = 1.0
-            status = .installing("Relaunching \(targetRelease.tagName)…")
+            status = .installing(parentWritable ? "Relaunching \(targetRelease.tagName)…" : "Requesting administrator approval…")
             await onBeforeTerminate?()
 
             defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
+            skippedVersion = nil
             defaults.synchronize()
 
-            try launchSwapScript(
-                pid: ProcessInfo.processInfo.processIdentifier,
-                sourceAppPath: extractedApp.path,
-                targetAppPath: targetAppURL.path,
-                stagingDirPath: stagingDir.path,
-                bundleIdentifier: expectedID
-            )
+            if parentWritable {
+                // Path A: Writable parent directory — zero-prompt detached atomic swap helper
+                try launchSwapScript(
+                    pid: pid,
+                    sourceAppPath: extractedApp.path,
+                    targetAppPath: targetAppURL.path,
+                    stagingDirPath: stagingDir.path,
+                    bundleIdentifier: expectedID
+                )
+            } else {
+                // Path B: Non-writable parent directory — privileged atomic swap via NSAppleScript,
+                // then unprivileged console-user relaunch helper (resets per-user TCC database safely).
+                let backupPath = targetAppURL
+                    .deletingLastPathComponent()
+                    .appendingPathComponent(".ScreenScribble-backup-\(pid).app")
+                    .path
+                let shellCommand = UpdateShellQuoting.privilegedSwapShellCommand(
+                    appPath: targetAppURL.path,
+                    newAppPath: extractedApp.path,
+                    backupPath: backupPath,
+                    stagePath: stagingDir.path
+                )
+                let appleScriptSource = UpdateShellQuoting.appleScriptSource(forShellCommand: shellCommand)
 
-            NSApplication.shared.terminate(nil)
+                var errorDict: NSDictionary?
+                guard let script = NSAppleScript(source: appleScriptSource) else {
+                    throw UpdateError.privilegedInstallFailed("Could not initialize administrator installer script.")
+                }
+                _ = script.executeAndReturnError(&errorDict)
+                if let errorDict {
+                    let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int) ?? 0
+                    if errorNumber == -128 {
+                        throw UpdateError.privilegedInstallCancelled
+                    }
+                    let message = (errorDict[NSAppleScript.errorBriefMessage] as? String)
+                        ?? (errorDict[NSAppleScript.errorMessage] as? String)
+                        ?? "Administrator approval failed."
+                    throw UpdateError.privilegedInstallFailed(message)
+                }
+
+                status = .installing("Relaunching \(targetRelease.tagName)…")
+                try launchUnprivilegedRelaunchScript(
+                    pid: pid,
+                    targetAppPath: targetAppURL.path,
+                    bundleIdentifier: expectedID
+                )
+            }
+
+            // Use Darwin.exit(0) instead of NSApplication.terminate(nil) so modal SwiftUI update sheets cannot block quit.
+            Darwin.exit(0)
         } catch {
             installProgress = nil
             defaults.removeObject(forKey: DefaultsKey.pendingUpdatedVersion)
@@ -611,26 +900,188 @@ final class UpdateManager {
     }
 
     func openReleasesPage() {
-        let candidate = availableRelease?.htmlURL
+        let candidate: URL?
+        switch status {
+        case .updateAvailable(let info), .readyToInstallDMG(let info, _, _):
+            candidate = info.htmlURL
+        default:
+            candidate = nil
+        }
         let url = candidate.flatMap { Self.isAllowedGitHubURL($0) ? $0 : nil } ?? Self.releasesPageURL
         NSWorkspace.shared.open(url)
     }
 
     // MARK: - Helpers
 
-    private nonisolated static func sha256Hex(of fileURL: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: fileURL)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
+    nonisolated static func formatDownloadStatus(tag: String, received: Int64, total: Int64) -> String {
+        let mb = 1_048_576.0
+        let receivedMB = Double(received) / mb
+        if total > 0 {
+            let totalMB = Double(total) / mb
+            return String(format: "Downloading %@… (%.1f / %.1f MB)", tag, receivedMB, totalMB)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return String(format: "Downloading %@… (%.1f MB)", tag, receivedMB)
     }
 
-    private func runProcess(_ executablePath: String, arguments: [String]) async throws {
+    /// Streams `request` directly to `destinationURL` in 64 KiB chunks while computing SHA-256 incrementally.
+    /// Throttles `@Observable` progress writes to `>= 0.08s` and deletes any partial file on error/cancellation.
+    nonisolated static func streamDownloadWithSHA256(
+        request: URLRequest,
+        to destinationURL: URL,
+        session: URLSession,
+        progressThrottleSeconds: TimeInterval = 0.08,
+        onProgress: (@MainActor @Sendable (_ bytesReceived: Int64, _ totalBytes: Int64) -> Void)? = nil
+    ) async throws -> String {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw UpdateError.downloadFailed
+        }
+        let totalBytes = http.expectedContentLength
+
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw UpdateError.downloadFailed
+        }
+
+        do {
+            let handle = try FileHandle(forWritingTo: destinationURL)
+            defer { try? handle.close() }
+
+            var hasher = SHA256()
+            var buffer = Data()
+            buffer.reserveCapacity(downloadChunkSize)
+            var bytesReceived: Int64 = 0
+            let throttle = Duration.seconds(progressThrottleSeconds)
+            var lastProgressAt = ContinuousClock.now - throttle
+
+            for try await byte in asyncBytes {
+                try Task.checkCancellation()
+                buffer.append(byte)
+                if buffer.count >= downloadChunkSize {
+                    hasher.update(data: buffer)
+                    try handle.write(contentsOf: buffer)
+                    bytesReceived += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+
+                    if let onProgress {
+                        let now = ContinuousClock.now
+                        if now - lastProgressAt >= throttle {
+                            lastProgressAt = now
+                            let snapshot = bytesReceived
+                            await onProgress(snapshot, totalBytes)
+                        }
+                    }
+                }
+            }
+
+            if !buffer.isEmpty {
+                hasher.update(data: buffer)
+                try handle.write(contentsOf: buffer)
+                bytesReceived += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: false)
+            }
+
+            try handle.synchronize()
+
+            if let onProgress {
+                let snapshot = bytesReceived
+                await onProgress(snapshot, totalBytes)
+            }
+
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
+    }
+
+    /// Runs `ditto -xk`, pre-clears `com.apple.quarantine`, and restores `0o755` POSIX permissions on every
+    /// regular file in `Contents/MacOS/` off the main actor.
+    private nonisolated static func extractAndPrepareStagedApp(zipURL: URL, extractDir: URL) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
+
+            let fm = FileManager.default
+            let preferredApp = extractDir.appendingPathComponent("ScreenScribble.app", isDirectory: true)
+            let extractedApp: URL
+            if isNonSymlinkDirectory(preferredApp) {
+                extractedApp = preferredApp
+            } else if let contents = try? fm.contentsOfDirectory(
+                at: extractDir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ), let firstApp = contents.first(where: { $0.pathExtension == "app" && isNonSymlinkDirectory($0) }) {
+                extractedApp = firstApp
+            } else {
+                throw UpdateError.appBundleNotFound
+            }
+
+            // Pre-clear Gatekeeper quarantine on staged bundle
+            _ = try? await runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
+
+            // Restore POSIX executable permissions (0o755) on every regular file inside Contents/MacOS/
+            try restoreExecutablePermissions(inAppBundle: extractedApp)
+            return extractedApp
+        }.value
+    }
+
+    nonisolated static func restoreExecutablePermissions(inAppBundle appURL: URL) throws {
+        let fm = FileManager.default
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        guard isNonSymlinkDirectory(macOSDir) else { return }
+        let entries = try fm.contentsOfDirectory(
+            at: macOSDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: []
+        )
+        for entry in entries {
+            let values = try? entry.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
+            try fm.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: entry.path)
+        }
+    }
+
+    private nonisolated static func isNonSymlinkDirectory(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return values?.isDirectory == true && values?.isSymbolicLink != true
+    }
+
+    nonisolated static func currentBundleCDHashHex(bundleURL: URL = Bundle.main.bundleURL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode else {
+            return nil
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let unique = info[kSecCodeInfoUnique as String] as? Data,
+              !unique.isEmpty else {
+            return nil
+        }
+        return unique.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func isBundleAdHocSigned(bundleURL: URL = Bundle.main.bundleURL) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode else {
+            return false
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let flagsRaw = info[kSecCodeInfoFlags as String] as? UInt32 else {
+            return false
+        }
+        return (flagsRaw & SecCodeSignatureFlags.adhoc.rawValue) != 0
+    }
+
+    private nonisolated static func runProcess(_ executablePath: String, arguments: [String]) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -685,11 +1136,11 @@ final class UpdateManager {
         }
     }
 
-    /// Shell script executed in a detached `nohup` subshell after the current app terminates.
-    /// Swaps the `.app` bundle using a same-volume backup, clears quarantine xattrs, resets stale ad-hoc
-    /// Accessibility and ScreenCapture TCC entries (only when the installed bundle is ad-hoc signed, so
-    /// properly signed releases keep permissions across updates), then relaunches.
-    static let swapScriptContents: String = """
+    /// Shell script executed in a detached `nohup` subshell after the current app terminates (Path A).
+    /// Performs an atomic backup-and-swap (with cross-volume `ditto` fallback), strips `com.apple.quarantine`,
+    /// restores executable bits on `Contents/MacOS/*`, resets stale ad-hoc TCC entries strictly for
+    /// `Accessibility`, `ScreenCapture`, `Camera`, and `Microphone`, and relaunches.
+    nonisolated static let swapScriptContents: String = """
     #!/bin/sh
     PID="$1"
     SRC="$2"
@@ -700,8 +1151,8 @@ final class UpdateManager {
 
     # Wait up to 15s for the current process to exit cleanly
     i=0
-    while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
-      sleep 0.1
+    while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+      sleep 0.15
       i=$((i + 1))
     done
 
@@ -721,14 +1172,16 @@ final class UpdateManager {
       fi
     fi
 
-    if [ "$BACKUP_OK" -eq 1 ] && mv "$SRC" "$DST"; then
-      /usr/bin/xattr -cr "$DST" 2>/dev/null || true
+    if [ "$BACKUP_OK" -eq 1 ] && (mv "$SRC" "$DST" 2>/dev/null || /usr/bin/ditto "$SRC" "$DST"); then
+      /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
+      /bin/chmod +x "$DST/Contents/MacOS/"* 2>/dev/null || true
       if [ -n "$BUNDLE_ID" ] && /usr/bin/codesign -dv "$DST" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
         /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
         /usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID" 2>/dev/null || true
         /usr/bin/tccutil reset Camera "$BUNDLE_ID" 2>/dev/null || true
         /usr/bin/tccutil reset Microphone "$BUNDLE_ID" 2>/dev/null || true
       fi
+      sleep 0.2
       if /usr/bin/open -n "$DST"; then
         rm -rf "$BACKUP" "$STAGE"
         exit 0
@@ -753,6 +1206,29 @@ final class UpdateManager {
     fi
     """
 
+    /// Detached unprivileged helper executed after a privileged `NSAppleScript` swap (Path B).
+    /// Runs as the logged-in console user so `tccutil reset` clears the user's TCC database (not `root`'s).
+    nonisolated static let relaunchScriptContents: String = """
+    PID="$1"
+    DST="$2"
+    BUNDLE_ID="$3"
+
+    i=0
+    while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+      sleep 0.15
+      i=$((i + 1))
+    done
+
+    if [ -n "$BUNDLE_ID" ] && /usr/bin/codesign -dv "$DST" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
+      /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
+      /usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID" 2>/dev/null || true
+      /usr/bin/tccutil reset Camera "$BUNDLE_ID" 2>/dev/null || true
+      /usr/bin/tccutil reset Microphone "$BUNDLE_ID" 2>/dev/null || true
+    fi
+    sleep 0.2
+    /usr/bin/open -n "$DST"
+    """
+
     private func launchSwapScript(
         pid: Int32,
         sourceAppPath: String,
@@ -763,7 +1239,7 @@ final class UpdateManager {
         let scriptURL = URL(fileURLWithPath: stagingDirPath).appendingPathComponent("apply-update.sh")
         try Self.swapScriptContents.write(to: scriptURL, atomically: true, encoding: .utf8)
 
-        // Detach via nohup so NSApplication.terminate cannot SIGHUP the swap script.
+        // Detach via nohup so process exit cannot SIGHUP the swap script.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
         process.arguments = ["/bin/sh", scriptURL.path, "\(pid)", sourceAppPath, targetAppPath, stagingDirPath, bundleIdentifier]
@@ -773,7 +1249,29 @@ final class UpdateManager {
         try process.run()
     }
 
-    private enum UpdateError: LocalizedError {
+    private func launchUnprivilegedRelaunchScript(
+        pid: Int32,
+        targetAppPath: String,
+        bundleIdentifier: String
+    ) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+        process.arguments = [
+            "/bin/sh",
+            "-c",
+            Self.relaunchScriptContents,
+            "relaunch-helper",
+            "\(pid)",
+            targetAppPath,
+            bundleIdentifier
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
+    enum UpdateError: LocalizedError {
         case network(String)
         case untrustedURL
         case invalidAssetName
@@ -782,7 +1280,8 @@ final class UpdateManager {
         case checksumMismatch
         case appBundleNotFound
         case bundleIdentifierMismatch
-        case destinationNotWritable(String)
+        case privilegedInstallCancelled
+        case privilegedInstallFailed(String)
         case processFailed(String, Int32)
 
         var errorDescription: String? {
@@ -798,13 +1297,15 @@ final class UpdateManager {
             case .checksumUnavailable(let message):
                 return "\(message) Refusing unverified update."
             case .checksumMismatch:
-                return "SHA-256 verification failed. The download may be corrupted."
+                return "SHA-256 verification failed. The downloaded file was deleted."
             case .appBundleNotFound:
                 return "ScreenScribble.app was not found inside the downloaded archive."
             case .bundleIdentifierMismatch:
                 return "Downloaded app bundle identifier does not match ScreenScribble."
-            case .destinationNotWritable(let dir):
-                return "Cannot write to \(dir). Download the update manually from GitHub Releases."
+            case .privilegedInstallCancelled:
+                return "Administrator approval was cancelled. ScreenScribble was not modified."
+            case .privilegedInstallFailed(let message):
+                return "Administrator install failed: \(message)"
             case .processFailed(let tool, let code):
                 return "\(tool) exited with status \(code)."
             }
@@ -835,7 +1336,7 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
         win.isReleasedWhenClosed = false
         win.titlebarAppearsTransparent = true
         win.delegate = self
-        win.setContentSize(NSSize(width: 390, height: 184))
+        win.setContentSize(NSSize(width: 430, height: 212))
         win.center()
         win.level = .floating
 
@@ -860,6 +1361,7 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
 struct UpdaterProgressView: View {
     @Bindable var updateManager: UpdateManager
     var onClose: () -> Void
+    @State private var copiedQuarantineCommand = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -882,7 +1384,19 @@ struct UpdaterProgressView: View {
             Spacer(minLength: 0)
 
             HStack {
-                if case .failed = updateManager.status {
+                if case .updateAvailable(let release) = updateManager.status {
+                    Button("Skip Version") {
+                        updateManager.skipVersion(release)
+                        onClose()
+                    }
+                    .buttonStyle(.bordered)
+                } else if case .readyToInstallDMG = updateManager.status {
+                    Button(copiedQuarantineCommand ? "Copied Command" : "Copy Quarantine Fix") {
+                        updateManager.copyManualQuarantineCommand()
+                        copiedQuarantineCommand = true
+                    }
+                    .buttonStyle(.bordered)
+                } else if case .failed = updateManager.status {
                     Button("Open Releases…") {
                         updateManager.openReleasesPage()
                     }
@@ -892,10 +1406,15 @@ struct UpdaterProgressView: View {
                 Spacer()
 
                 if case .updateAvailable(let release) = updateManager.status {
-                    Button("Install & Relaunch") {
+                    Button(updateManager.canSelfReplaceApp ? "Install & Relaunch" : "Download Installer") {
                         Task {
                             await updateManager.installAndRelaunch(release)
                         }
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if case .readyToInstallDMG(_, let fileURL, _) = updateManager.status {
+                    Button("Open Installer") {
+                        updateManager.openDownloadedInstaller(fileURL)
                     }
                     .buttonStyle(.borderedProminent)
                 } else if case .failed = updateManager.status {
@@ -915,7 +1434,7 @@ struct UpdaterProgressView: View {
             }
         }
         .padding(18)
-        .frame(width: 390, height: 184)
+        .frame(width: 430, height: 212)
     }
 
     private var headerTitle: String {
@@ -926,6 +1445,8 @@ struct UpdaterProgressView: View {
             return "Updating ScreenScribble"
         case .updateAvailable(let release):
             return "ScreenScribble \(release.tagName) Available"
+        case .readyToInstallDMG(let release, _, _):
+            return "Install ScreenScribble \(release.tagName)"
         case .upToDate, .justUpdated:
             return "ScreenScribble Is Up to Date"
         case .failed:
@@ -959,15 +1480,34 @@ struct UpdaterProgressView: View {
                 Text(step)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
 
         case .updateAvailable(let release):
             VStack(alignment: .leading, spacing: 6) {
                 ProgressView(value: 0, total: 1.0)
                     .progressViewStyle(.linear)
-                Text("Version \(release.tagName) is ready to download and install.")
+                Text(updateManager.canSelfReplaceApp
+                     ? "Version \(release.tagName) is ready to download, verify, and install."
+                     : "Version \(release.tagName) is ready to download and open.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+        case .readyToInstallDMG(_, _, let checksumVerified):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(checksumVerified
+                     ? "SHA-256 verified. Drag ScreenScribble.app to Applications, then run in Terminal:"
+                     : "Drag ScreenScribble.app to Applications, then run in Terminal:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(UpdateManager.manualQuarantineCommand)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
             }
 
         case .upToDate(let current), .justUpdated(let current):

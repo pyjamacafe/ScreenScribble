@@ -218,6 +218,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                     Task { [weak controller] in
                         await controller?.updateManager.installAndRelaunch(release)
                     }
+                } else if case .readyToInstallDMG(_, let fileURL, _) = controller.updateManager.status {
+                    controller.updateManager.openDownloadedInstaller(fileURL)
                 } else {
                     Task { [weak controller] in
                         await controller?.updateManager.checkForUpdates(userInitiated: true)

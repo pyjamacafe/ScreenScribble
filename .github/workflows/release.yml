@@ -164,6 +164,9 @@ jobs:
           # Create drag-to-Applications DMG
           cp -R "$APP_PATH" "$DMG_STAGE/"
           ln -s /Applications "$DMG_STAGE/Applications"
+          if [[ -f LICENSE ]]; then
+            cp LICENSE "$DMG_STAGE/"
+          fi
           hdiutil create \
             -volname "ScreenScribble ${TAG}" \
             -srcfolder "$DMG_STAGE" \
@@ -171,11 +174,12 @@ jobs:
             -format UDZO \
             "$DIST_DIR/$DMG_NAME"
 
-          # Generate SHA-256 checksums
+          # Generate unified SHA256SUMS.txt (plus legacy per-tag file for older installed versions)
           (
             cd "$DIST_DIR"
-            shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > "$CHECKSUM_NAME"
-            cat "$CHECKSUM_NAME"
+            shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > "SHA256SUMS.txt"
+            cp "SHA256SUMS.txt" "$CHECKSUM_NAME"
+            cat "SHA256SUMS.txt"
           )
 
       - name: Create Git tag if needed
@@ -207,17 +211,21 @@ jobs:
              Because releases are currently ad-hoc signed and not Apple-notarized, macOS Gatekeeper may block the app on first launch. Run this command in **Terminal** after copying it to \`/Applications\`:
 
              \`\`\`bash
-             xattr -cr /Applications/ScreenScribble.app
+             xattr -dr com.apple.quarantine "/Applications/ScreenScribble.app"
              \`\`\`
 
              *(Alternatively, try opening the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.)*
-          4. **Enable Show Keystrokes across all apps (optional):**
-             Open **System Settings → Privacy & Security → Accessibility**, click **\`+\`** at the bottom-left, select \`/Applications/ScreenScribble.app\`, toggle it **ON**, and click **Restart ScreenScribble** in the menu bar. *(Ad-hoc signed apps may not auto-appear in the list. If updating from an older build and the toggle won't stick, run \`tccutil reset Accessibility com.screenscribble.app\` in Terminal first.)*
+          4. **Privacy permissions (optional features):**
+             Core drawing requires zero permissions. Optional features (**Show Keystrokes**, **Screen Recording**, **Camera**, **Microphone**) can be reviewed and reset in **Settings → Permissions**. Because releases are ad-hoc signed, updating changes the code signature hash; if a toggle looks enabled in System Settings but stops working after an update, reset the stale entries and re-grant them:
+
+             \`\`\`bash
+             for svc in Accessibility ScreenCapture Camera Microphone; do tccutil reset "\$svc" com.screenscribble.app || true; done
+             \`\`\`
 
           ### Verify Checksums
 
           \`\`\`bash
-          shasum -a 256 -c ScreenScribble-${TAG}-SHA256.txt
+          shasum -a 256 -c SHA256SUMS.txt
           \`\`\`
 
           ---
@@ -226,6 +234,7 @@ jobs:
           gh release create "$TAG" \
             "$DIST_DIR/ScreenScribble-${TAG}-macos27-arm64.dmg" \
             "$DIST_DIR/ScreenScribble-${TAG}-macos27-arm64.zip" \
+            "$DIST_DIR/SHA256SUMS.txt" \
             "$DIST_DIR/ScreenScribble-${TAG}-SHA256.txt" \
             --title "ScreenScribble ${TAG}" \
             --notes-file "$NOTES_FILE" \

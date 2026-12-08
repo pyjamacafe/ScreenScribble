@@ -53,7 +53,7 @@ CHECKSUM_URL=""
 if command -v python3 >/dev/null 2>&1; then
   PARSED_URLS="$(
     printf '%s' "$RELEASE_JSON" | REPO="$REPO" python3 -c '
-import json, os, sys
+import json, os, re, sys
 try:
     data = json.load(sys.stdin)
 except Exception as exc:
@@ -61,19 +61,33 @@ except Exception as exc:
     sys.exit(1)
 repo = os.environ["REPO"]
 allowed_prefix = f"https://github.com/{repo}/releases/download/"
-zip_url = ""
-checksum_url = ""
+
+def is_ios_asset(lower_name: str) -> bool:
+    if lower_name.endswith(".ipa"):
+        return True
+    tokens = [t for t in re.split(r"[^a-z0-9]+", lower_name) if t]
+    return any(t == "ios" or (t.startswith("ios") and t[3:].isdigit()) for t in tokens)
+
+zip_candidates = []
+checksum_exact = ""
+checksum_fallback = ""
 for asset in data.get("assets") or []:
     if not isinstance(asset, dict):
         continue
     name = asset.get("name") or ""
+    lower = name.lower()
     url = asset.get("browser_download_url") or ""
     if not url.startswith(allowed_prefix):
         continue
-    if not zip_url and name.endswith(".zip"):
-        zip_url = url
-    if not checksum_url and "sha256" in name.lower():
-        checksum_url = url
+    if lower.endswith(".zip") and not is_ios_asset(lower):
+        zip_candidates.append((lower, url))
+    if not checksum_exact and lower == "sha256sums.txt":
+        checksum_exact = url
+    elif not checksum_fallback and "sha256" in lower:
+        checksum_fallback = url
+
+zip_url = next((u for n, u in zip_candidates if "macos" in n), "") or (zip_candidates[0][1] if zip_candidates else "")
+checksum_url = checksum_exact or checksum_fallback
 print(zip_url)
 print(checksum_url)
 '
@@ -83,16 +97,33 @@ print(checksum_url)
 else
   ZIP_URL="$(
     { printf '%s\n' "$RELEASE_JSON" \
-      | grep -Eo "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]+\.zip\"" \
-      | grep -Eo "https://github\.com/${REPO}/releases/download/[^\"]+\.zip" \
+      | grep -Eio "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]*macos[^\"]*\.zip\"" \
+      | grep -Eio "https://github\.com/${REPO}/releases/download/[^\"]+\.zip" \
       | sed -n '1p'; } || true
   )"
+  if [[ -z "$ZIP_URL" ]]; then
+    ZIP_URL="$(
+      { printf '%s\n' "$RELEASE_JSON" \
+        | grep -Eo "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]+\.zip\"" \
+        | grep -Eo "https://github\.com/${REPO}/releases/download/[^\"]+\.zip" \
+        | grep -Eiv '(^|[^a-z0-9])ios[0-9]*([^a-z0-9]|$)' \
+        | sed -n '1p'; } || true
+    )"
+  fi
   CHECKSUM_URL="$(
     { printf '%s\n' "$RELEASE_JSON" \
-      | grep -Eio "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]*sha256[^\"]*\"" \
+      | grep -Eio "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]*/SHA256SUMS\.txt\"" \
       | grep -Eio "https://github\.com/${REPO}/releases/download/[^\"]+" \
       | sed -n '1p'; } || true
   )"
+  if [[ -z "$CHECKSUM_URL" ]]; then
+    CHECKSUM_URL="$(
+      { printf '%s\n' "$RELEASE_JSON" \
+        | grep -Eio "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\.com/${REPO}/releases/download/[^\"]*sha256[^\"]*\"" \
+        | grep -Eio "https://github\.com/${REPO}/releases/download/[^\"]+" \
+        | sed -n '1p'; } || true
+    )"
+  fi
 fi
 
 if [[ -z "$ZIP_URL" ]]; then
@@ -202,7 +233,7 @@ if [[ -e "$TARGET_APP" || -L "$TARGET_APP" ]]; then
   run_priv mv "$TARGET_APP" "$BACKUP_APP"
 fi
 
-if ! run_priv mv "$EXTRACTED_APP" "$TARGET_APP"; then
+if ! (run_priv mv "$EXTRACTED_APP" "$TARGET_APP" 2>/dev/null || run_priv /usr/bin/ditto "$EXTRACTED_APP" "$TARGET_APP"); then
   echo "Error: Failed to install ${TARGET_APP}; restoring previous version..." >&2
   run_priv rm -rf "$TARGET_APP" || true
   if [[ "$HAD_EXISTING" -eq 1 && ( -e "$BACKUP_APP" || -L "$BACKUP_APP" ) ]]; then
@@ -211,18 +242,19 @@ if ! run_priv mv "$EXTRACTED_APP" "$TARGET_APP"; then
   exit 1
 fi
 
-if ! run_priv xattr -cr "$TARGET_APP"; then
+if ! run_priv /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP"; then
   echo "Warning: Could not clear quarantine attributes on ${TARGET_APP}." >&2
 fi
+run_priv /bin/chmod -R a+rX "$TARGET_APP" || true
+run_priv /bin/chmod +x "${TARGET_APP}/Contents/MacOS/"* 2>/dev/null || true
 
 if [[ "$HAD_EXISTING" -eq 1 ]] && /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
   BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${TARGET_APP}/Contents/Info.plist" 2>/dev/null || echo "com.screenscribble.app")"
   if [[ -n "$BUNDLE_ID" ]]; then
     echo "==> Resetting stale ad-hoc macOS permissions (Accessibility, Screen Recording, Camera, Microphone)..."
-    /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
-    /usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID" 2>/dev/null || true
-    /usr/bin/tccutil reset Camera "$BUNDLE_ID" 2>/dev/null || true
-    /usr/bin/tccutil reset Microphone "$BUNDLE_ID" 2>/dev/null || true
+    for svc in Accessibility ScreenCapture Camera Microphone; do
+      /usr/bin/tccutil reset "$svc" "$BUNDLE_ID" 2>/dev/null || true
+    done
   fi
 fi
 

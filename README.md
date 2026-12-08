@@ -2,7 +2,7 @@
 
 A minimal, ultra-snappy, low-CPU native screen annotation app for **macOS 27**.
 
-Built with **Swift 6**, **AppKit + Core Animation (`CALayer`)** for locked 120Hz ProMotion responsiveness with 0% idle CPU, and **SwiftUI Liquid Glass** for the opt-in floating toolbar and top-tabbed Settings window. Zero third-party dependencies, zero Screen Recording or Accessibility permissions required.
+Built with **Swift 6**, **AppKit + Core Animation (`CALayer`)** for locked 120Hz ProMotion responsiveness with 0% idle CPU, and **SwiftUI Liquid Glass** for the opt-in floating toolbar and top-tabbed Settings window. Zero third-party dependencies; core screen drawing requires zero privacy permissions (optional Keystrokes, Camera, Microphone, and Screen Recording features request only the exact macOS permissions they need).
 
 ## Features
 
@@ -16,7 +16,7 @@ Built with **Swift 6**, **AppKit + Core Animation (`CALayer`)** for locked 120Hz
 - **Per-Display Scribble Selection** — All displays are enabled by default; uncheck any display in the Menu Bar (`Displays`) or **Settings → General** to completely exclude it so excluded monitors behave 100% normally with no overlay.
 - **Show Keystrokes (KeyCastr-Style HUD)** — Independently toggleable (`⌘⇧K` or Menu Bar) Liquid Glass keystroke overlay displaying all keystrokes while automatically suppressing password/Secure Input fields (`IsSecureEventInputEnabled()`). Configurable in **Settings → Keystrokes** (Single Pill vs. Stack, Vertical vs. Horizontal, 1–10 retained keystrokes, 0.5–5.0s duration, screen position).
 - **Retained Drawings by Default** — Hiding the overlay (`Esc` or global hotkey `⌘⇧A`) preserves your strokes until cleared, with an optional **Auto-Clear on Hide** switch.
-- **Built-In GitHub Releases Updater** — Checks GitHub Releases once per day on launch (or manually from the menu bar / Settings), verifies the SHA-256 checksum via `CryptoKit`, clears quarantine attributes, swaps the app bundle atomically, and relaunches.
+- **Built-In GitHub Releases Updater** — Checks GitHub Releases automatically on launch (or manually from the menu bar / Settings), streams downloads with incremental 64 KiB SHA-256 verification via `CryptoKit` against `SHA256SUMS.txt`, extracts with `ditto`, clears `com.apple.quarantine` and restores executable permissions, swaps the app bundle atomically (with cross-volume `ditto` fallback and admin-privilege elevation when needed), resets stale ad-hoc TCC entries as the logged-in user, and relaunches.
 
 ## Keyboard Shortcuts
 
@@ -64,6 +64,27 @@ Or using `wget`:
 wget -qO- https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scripts/install.sh | bash
 ```
 
+Or install directly inline with `curl` + `ditto` (clears Gatekeeper quarantine, fixes executable permissions, and resets stale ad-hoc TCC entries):
+
+```bash
+(
+  set -euo pipefail
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  URL="$(curl -fsSL https://api.github.com/repos/pyjamacafe/ScreenScribble/releases/latest \
+    | grep -Eio 'https://github\.com/pyjamacafe/ScreenScribble/releases/download/[^"]*-macos[^"]*\.zip' | head -n 1)"
+  test -n "$URL"
+  curl -fL "$URL" -o "$TMP/app.zip"
+  ditto -xk "$TMP/app.zip" "$TMP"
+  rm -rf "/Applications/ScreenScribble.app"
+  mv "$TMP/ScreenScribble.app" "/Applications/ScreenScribble.app" 2>/dev/null || ditto "$TMP/ScreenScribble.app" "/Applications/ScreenScribble.app"
+  xattr -dr com.apple.quarantine "/Applications/ScreenScribble.app"
+  chmod -R a+rX "/Applications/ScreenScribble.app"
+  for svc in Accessibility ScreenCapture Camera Microphone; do tccutil reset "$svc" com.screenscribble.app || true; done
+  echo "Installed ScreenScribble to /Applications/ScreenScribble.app"
+)
+```
+
 > Future updates can be installed directly from the menu bar via the built-in updater.
 
 ### Manual Install
@@ -73,19 +94,25 @@ wget -qO- https://raw.githubusercontent.com/pyjamacafe/ScreenScribble/main/scrip
 3. Because prebuilt releases are ad-hoc signed (not Apple-notarized), clear the macOS quarantine attribute so Gatekeeper doesn't block first launch:
 
 ```bash
-xattr -cr /Applications/ScreenScribble.app
+xattr -dr com.apple.quarantine "/Applications/ScreenScribble.app"
 ```
 
 4. Launch **ScreenScribble** from `/Applications` (or run `open /Applications/ScreenScribble.app`).
 
-### Enable Global Keystrokes (Optional)
+### Privacy Permissions (Optional)
 
-Required only if you want **Show Keystrokes** (`⌘⇧K`) to display keystrokes across all apps:
+Core screen annotations require **zero** privacy permissions. Optional features use four targeted macOS permissions, all tracked and resettable in **Settings → Permissions**:
 
-- Open **System Settings → Privacy & Security → Input Monitoring** (or **Accessibility** — either works).
-- Because ad-hoc signed apps aren't always auto-listed by macOS, click **`+`** at the bottom-left and choose **`/Applications/ScreenScribble.app`** (or click **Reveal App** inside ScreenScribble Settings and drag it into the list).
-- Toggle **ScreenScribble** **ON**, then click **Restart ScreenScribble** in the menu bar.
-- *(If macOS has a stale permission entry after updating from an older build, run `tccutil reset ListenEvent com.screenscribble.app` in Terminal and re-add the app.)*
+- **Accessibility** — Required only for **Show Keystrokes** (`⌘⇧K`) across all apps.
+- **Screen Recording (`ScreenCapture`)** — Required only for built-in **Screen Recording**.
+- **Camera** — Required only for picture-in-picture camera overlays.
+- **Microphone** — Required only when recording microphone audio.
+
+Because prebuilt releases are ad-hoc signed (`CODE_SIGN_IDENTITY = "-"`), each build produces a new code-directory hash (CDHash). After an update, ScreenScribble automatically resets only those four services (never `tccutil reset All`) and guides you through re-granting them one by one. If you need to reset them manually in **Terminal**:
+
+```bash
+for svc in Accessibility ScreenCapture Camera Microphone; do tccutil reset "$svc" com.screenscribble.app || true; done
+```
 
 ## Building & Running
 

@@ -1,7 +1,40 @@
 import AppKit
+import CryptoKit
 import os
 import XCTest
 @testable import ScreenScribble
+
+private final class MockUpdateURLProtocol: URLProtocol {
+    static let handler = OSAllocatedUnfairLock<(@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?>(initialState: nil)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let currentHandler = Self.handler.withLock { $0 }
+        guard let currentHandler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try currentHandler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            // Deliver data in multiple slices to exercise incremental streaming.
+            let sliceSize = 32_768
+            var offset = 0
+            while offset < data.count {
+                let end = min(offset + sliceSize, data.count)
+                client?.urlProtocol(self, didLoad: data.subdata(in: offset..<end))
+                offset = end
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
 
 final class UpdateManagerTests: XCTestCase {
     func testSemanticVersionParsingAndComparison() {
@@ -77,6 +110,13 @@ final class UpdateManagerTests: XCTestCase {
 
         manager.status = .installing("Downloading v1.4.0…")
         XCTAssertEqual(manager.menuItemTitle, "Downloading v1.4.0…")
+
+        manager.status = .readyToInstallDMG(
+            release,
+            fileURL: URL(fileURLWithPath: "/tmp/ScreenScribble-v1.4.0.dmg"),
+            checksumVerified: true
+        )
+        XCTAssertEqual(manager.menuItemTitle, "Open v1.4.0 Installer")
     }
 
     @MainActor
@@ -374,5 +414,302 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertNil(ChecksumParser.expectedSHA256(for: "ScreenScribble-v1.2.0-macos27-arm64.zip", in: doubleStar))
         let nonHex = String(repeating: "z", count: 64) + "  ScreenScribble-v1.2.0-macos27-arm64.zip\n"
         XCTAssertNil(ChecksumParser.expectedSHA256(for: "ScreenScribble-v1.2.0-macos27-arm64.zip", in: nonHex))
+    }
+
+    func testParseSHA256SumsTableCoversSeparatorsCaseAndInvalidLines() {
+        let digestA = "22770F3317AD4456D0607DC7EB9B8701AEEB318AD30B30E423F884DEA655F581"
+        let digestB = "e4156d12ab978ccfe89ef2a16ccfe814fa3e9d85dd8d21bbe051613c691d8535"
+        let digestC = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let sample = """
+        \(digestA)  ScreenScribble-v2.0.0-macos27-arm64.dmg
+        \(digestB)\t*ScreenScribble-v2.0.0-macos27-arm64.zip
+        \(digestC)  *./ScreenScribble-v2.0.0-universal.zip\r
+        deadbeef  too-short.zip
+        \(String(repeating: "g", count: 64))  non-hex.zip
+        malformed-line-without-separator
+        """
+
+        let table = ChecksumParser.parseSHA256Sums(sample)
+        XCTAssertEqual(table.count, 3)
+        XCTAssertEqual(table["ScreenScribble-v2.0.0-macos27-arm64.dmg"], digestA.lowercased())
+        XCTAssertEqual(table["ScreenScribble-v2.0.0-macos27-arm64.zip"], digestB)
+        XCTAssertEqual(table["ScreenScribble-v2.0.0-universal.zip"], digestC)
+        XCTAssertNil(table["too-short.zip"])
+        XCTAssertNil(table["non-hex.zip"])
+    }
+
+    func testSemanticVersionUppercaseVAndSinglePartVersions() {
+        XCTAssertEqual(SemanticVersion("V2"), SemanticVersion("2.0.0"))
+        XCTAssertEqual(SemanticVersion("v3.4+meta.9"), SemanticVersion("3.4.0"))
+        XCTAssertLessThan(SemanticVersion("1.2.0-rc.1+build.1")!, SemanticVersion("1.2.0")!)
+        XCTAssertNil(SemanticVersion("1.2.3+"))
+        XCTAssertNil(SemanticVersion("1.2.3-"))
+    }
+
+    func testSelectMacAssetsPrefersMacOSIgnoresIOSAndPrefersSHA256Sums() {
+        let assets = [
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-iOS-arm64.ipa", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-iOS-arm64.ipa"),
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-ios18.zip", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-ios18.zip"),
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-generic.zip", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-generic.zip"),
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-macos27-arm64.zip", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-macos27-arm64.zip"),
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-generic.dmg", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-generic.dmg"),
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-macOS-arm64.dmg", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-macOS-arm64.dmg"),
+            UpdateReleaseAsset(name: "ScreenScribble-v2.0.0-SHA256.txt", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/ScreenScribble-v2.0.0-SHA256.txt"),
+            UpdateReleaseAsset(name: "SHA256SUMS.txt", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v2.0.0/SHA256SUMS.txt")
+        ]
+
+        let selected = UpdateReleaseHelper.selectMacAssets(from: assets)
+        XCTAssertEqual(selected.zipAsset?.name, "ScreenScribble-v2.0.0-macos27-arm64.zip")
+        XCTAssertEqual(selected.dmgAsset?.name, "ScreenScribble-v2.0.0-macOS-arm64.dmg")
+        XCTAssertEqual(selected.checksumAsset?.name, "SHA256SUMS.txt")
+
+        // Falls back to legacy per-tag SHA256 file when SHA256SUMS.txt is absent, and ignores iOS-only zips.
+        let legacyAssets = [
+            UpdateReleaseAsset(name: "App-ios-arm64.zip", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v1.0.0/App-ios-arm64.zip"),
+            UpdateReleaseAsset(name: "App-v1.0.0-SHA256.txt", browserDownloadURL: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v1.0.0/App-v1.0.0-SHA256.txt")
+        ]
+        let legacySelected = UpdateReleaseHelper.selectMacAssets(from: legacyAssets)
+        XCTAssertNil(legacySelected.zipAsset)
+        XCTAssertEqual(legacySelected.checksumAsset?.name, "App-v1.0.0-SHA256.txt")
+    }
+
+    func testShellQuotingAndPrivilegedSwapCommandHandleSpacesApostrophesAndQuotes() throws {
+        let trickyApp = "/Applications/Piyush's Apps/Screen \"Scribble\" $1.app"
+        let trickyNew = "/tmp/stage dir/it's\\new/ScreenScribble.app"
+        let trickyBackup = "/Applications/Piyush's Apps/.backup-'123'.app"
+        let trickyStage = "/tmp/stage dir/it's\\new"
+
+        XCTAssertEqual(UpdateShellQuoting.shQuote("plain"), "'plain'")
+        XCTAssertEqual(UpdateShellQuoting.shQuote("Bob's App"), "'Bob'\\''s App'")
+        XCTAssertEqual(UpdateShellQuoting.escapeForAppleScript(#"a\b "c""#), #"a\\b \"c\""#)
+
+        let shellCmd = UpdateShellQuoting.privilegedSwapShellCommand(
+            appPath: trickyApp,
+            newAppPath: trickyNew,
+            backupPath: trickyBackup,
+            stagePath: trickyStage
+        )
+        XCTAssertTrue(shellCmd.contains("/usr/bin/ditto"))
+        XCTAssertTrue(shellCmd.contains("/usr/bin/xattr -dr com.apple.quarantine"))
+        XCTAssertTrue(shellCmd.contains("/bin/chmod +x"))
+        XCTAssertTrue(shellCmd.contains("'Piyush'\\''s Apps'") || shellCmd.contains("Piyush'\\''s Apps"))
+        // Critical: never run tccutil as root inside do shell script ... with administrator privileges.
+        XCTAssertFalse(shellCmd.contains("tccutil"))
+
+        let appleScript = UpdateShellQuoting.appleScriptSource(forShellCommand: shellCmd)
+        XCTAssertTrue(appleScript.hasPrefix("do shell script \""))
+        XCTAssertTrue(appleScript.hasSuffix("\" with administrator privileges"))
+        XCTAssertTrue(appleScript.contains(#"\\"#))
+        XCTAssertTrue(appleScript.contains(#"\""#))
+
+        // Verify POSIX /bin/sh parses swap script, relaunch script, and privileged one-liner with zero syntax errors.
+        for script in [UpdateManager.swapScriptContents, UpdateManager.relaunchScriptContents, shellCmd] {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-n", "-c", script]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "Shell syntax check failed for script:\n\(script)")
+        }
+
+        // Verify swapScriptContents includes cross-volume ditto fallback, quarantine removal, chmod +x, and no tccutil All.
+        XCTAssertTrue(UpdateManager.swapScriptContents.contains("/usr/bin/ditto \"$SRC\" \"$DST\""))
+        XCTAssertTrue(UpdateManager.swapScriptContents.contains("/usr/bin/xattr -dr com.apple.quarantine \"$DST\""))
+        XCTAssertTrue(UpdateManager.swapScriptContents.contains("/bin/chmod +x \"$DST/Contents/MacOS/\"*"))
+        XCTAssertFalse(UpdateManager.swapScriptContents.contains("tccutil reset All"))
+
+        // Verify unprivileged relaunch helper resets only the exact 4 TCC services behind the ad-hoc guard.
+        let relaunch = UpdateManager.relaunchScriptContents
+        XCTAssertTrue(relaunch.contains("Signature=adhoc"))
+        for svc in ["Accessibility", "ScreenCapture", "Camera", "Microphone"] {
+            XCTAssertTrue(relaunch.contains("/usr/bin/tccutil reset \(svc) \"$BUNDLE_ID\""))
+        }
+        XCTAssertFalse(relaunch.contains("ListenEvent"))
+        XCTAssertFalse(relaunch.contains("tccutil reset All"))
+    }
+
+    @MainActor
+    func testAdHocCDHashUpdateGuardPreventsResetLoops() {
+        let suiteName = "com.screenscribble.tests.cdhash.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Initial launch stores CDHash without triggering update.
+        let first = UpdateManager(defaults: defaults, currentCDHash: "aaaa1111", isAdHocSigned: true)
+        XCTAssertFalse(first.didJustUpdate)
+
+        // Same version/build/CDHash does not trigger update.
+        let same = UpdateManager(defaults: defaults, currentCDHash: "aaaa1111", isAdHocSigned: true)
+        XCTAssertFalse(same.didJustUpdate)
+
+        // New CDHash on same version/build triggers once for ad-hoc builds, then clears.
+        let rebuilt = UpdateManager(defaults: defaults, currentCDHash: "bbbb2222", isAdHocSigned: true)
+        XCTAssertTrue(rebuilt.didJustUpdate)
+        let afterRebuild = UpdateManager(defaults: defaults, currentCDHash: "bbbb2222", isAdHocSigned: true)
+        XCTAssertFalse(afterRebuild.didJustUpdate)
+
+        // Non-ad-hoc (Developer ID) builds ignore same-version CDHash mismatch.
+        let signed = UpdateManager(defaults: defaults, currentCDHash: "cccc3333", isAdHocSigned: false)
+        XCTAssertFalse(signed.didJustUpdate)
+    }
+
+    @MainActor
+    func testSkippedVersionSuppressesSilentCheckOnly() async {
+        let suiteName = "com.screenscribble.tests.skip.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockUpdateURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+        defer {
+            mockSession.invalidateAndCancel()
+            MockUpdateURLProtocol.handler.withLock { $0 = nil }
+        }
+
+        let payload = """
+        {
+          "tag_name": "v99.1.0",
+          "html_url": "https://github.com/pyjamacafe/ScreenScribble/releases/tag/v99.1.0",
+          "body": "Notes",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "ScreenScribble-v99.1.0-macos27-arm64.zip",
+              "browser_download_url": "https://github.com/pyjamacafe/ScreenScribble/releases/download/v99.1.0/ScreenScribble-v99.1.0-macos27-arm64.zip"
+            },
+            {
+              "name": "ScreenScribble-v99.1.0-macos27-arm64.dmg",
+              "browser_download_url": "https://github.com/pyjamacafe/ScreenScribble/releases/download/v99.1.0/ScreenScribble-v99.1.0-macos27-arm64.dmg"
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/pyjamacafe/ScreenScribble/releases/download/v99.1.0/SHA256SUMS.txt"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        MockUpdateURLProtocol.handler.withLock { handler in
+            handler = { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, payload)
+            }
+        }
+
+        let manager = UpdateManager(defaults: defaults, session: mockSession)
+        await manager.checkForUpdates(userInitiated: false)
+        guard let release = manager.availableRelease else {
+            return XCTFail("Expected v99.1.0 update to be detected")
+        }
+        XCTAssertEqual(release.dmgAssetName, "ScreenScribble-v99.1.0-macos27-arm64.dmg")
+
+        manager.skipVersion(release)
+        XCTAssertEqual(manager.status, .idle)
+
+        // Silent background check stays suppressed for the skipped version.
+        await manager.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(manager.status, .idle)
+
+        // Explicit user-initiated check still surfaces the update.
+        await manager.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(manager.availableRelease?.tagName, "v99.1.0")
+    }
+
+    @MainActor
+    func testStreamingDownloadIncrementalSHA256AndMismatchCleanup() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockUpdateURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+        defer {
+            mockSession.invalidateAndCancel()
+            MockUpdateURLProtocol.handler.withLock { $0 = nil }
+        }
+
+        // 150 KiB spans 3 incremental 64 KiB hash buffers (65,536 + 65,536 + 22,528).
+        let payload = Data((0..<153_600).map { UInt8($0 & 0xFF) })
+        let expectedDigest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let zipURL = URL(string: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v99.2.0/ScreenScribble-v99.2.0-macos27-arm64.zip")!
+        let sumsURL = URL(string: "https://github.com/pyjamacafe/ScreenScribble/releases/download/v99.2.0/SHA256SUMS.txt")!
+        let wrongDigest = String(repeating: "0", count: 64)
+        let badSumsData = "\(wrongDigest)  ScreenScribble-v99.2.0-macos27-arm64.zip\n".data(using: .utf8)!
+
+        MockUpdateURLProtocol.handler.withLock { handler in
+            handler = { request in
+                if request.url == sumsURL {
+                    let resp = HTTPURLResponse(url: sumsURL, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (resp, badSumsData)
+                }
+                if request.url == zipURL {
+                    let resp = HTTPURLResponse(
+                        url: zipURL,
+                        statusCode: 200,
+                        httpVersion: nil,
+                        headerFields: ["Content-Length": "\(payload.count)"]
+                    )!
+                    return (resp, payload)
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ScreenScribbleStreamTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dest = tempDir.appendingPathComponent("archive.zip")
+        let progressSamples = OSAllocatedUnfairLock<[(Int64, Int64)]>(initialState: [])
+        let actualDigest = try await UpdateManager.streamDownloadWithSHA256(
+            request: URLRequest(url: zipURL),
+            to: dest,
+            session: mockSession,
+            progressThrottleSeconds: 0
+        ) { received, total in
+            progressSamples.withLock { $0.append((received, total)) }
+        }
+
+        XCTAssertEqual(actualDigest, expectedDigest)
+        XCTAssertEqual(try Data(contentsOf: dest), payload)
+        XCTAssertEqual(progressSamples.withLock { $0.last?.0 }, Int64(payload.count))
+        XCTAssertEqual(progressSamples.withLock { $0.last?.1 }, Int64(payload.count))
+
+        // Verify installAndRelaunch deletes the downloaded file & staging dir immediately on SHA-256 mismatch.
+        let updatesRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UpdateManager.updatesStagingRootName, isDirectory: true)
+        let beforeEntries = Set((try? FileManager.default.contentsOfDirectory(atPath: updatesRoot.path)) ?? [])
+
+        let suiteName = "com.screenscribble.tests.mismatch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = UpdateManager(defaults: defaults, session: mockSession)
+        let release = GitHubReleaseInfo(
+            tagName: "v99.2.0",
+            version: SemanticVersion("99.2.0")!,
+            htmlURL: URL(string: "https://github.com/pyjamacafe/ScreenScribble/releases/tag/v99.2.0")!,
+            zipDownloadURL: zipURL,
+            zipAssetName: "ScreenScribble-v99.2.0-macos27-arm64.zip",
+            checksumURL: sumsURL,
+            releaseNotes: ""
+        )
+        await manager.installAndRelaunch(release)
+
+        XCTAssertEqual(manager.status, .failed("SHA-256 verification failed. The downloaded file was deleted."))
+        let afterEntries = Set((try? FileManager.default.contentsOfDirectory(atPath: updatesRoot.path)) ?? [])
+        XCTAssertEqual(afterEntries, beforeEntries)
+
+        // Verify restoreExecutablePermissions restores 0o755 on Contents/MacOS regular files.
+        let fakeApp = tempDir.appendingPathComponent("Fake.app", isDirectory: true)
+        let macOSDir = fakeApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        let binURL = macOSDir.appendingPathComponent("ScreenScribble")
+        try Data("#!/bin/sh\n".utf8).write(to: binURL)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o644)], ofItemAtPath: binURL.path)
+
+        try UpdateManager.restoreExecutablePermissions(inAppBundle: fakeApp)
+        let attrs = try FileManager.default.attributesOfItem(atPath: binURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o755)
     }
 }

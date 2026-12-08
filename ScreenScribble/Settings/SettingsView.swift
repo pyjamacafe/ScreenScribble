@@ -215,6 +215,17 @@ struct SettingsView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
             .disabled(updateManager.isBusy)
+        } else if case .readyToInstallDMG(let release, let fileURL, _) = updateManager.status {
+            Button {
+                updateManager.openDownloadedInstaller(fileURL)
+            } label: {
+                Label("Open \(release.tagName)", systemImage: "externaldrive.badge.checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
         } else if case .installing(let step) = updateManager.status {
             Button {} label: {
                 HStack(spacing: 6) {
@@ -3706,18 +3717,34 @@ private struct AboutSettingsPane: View {
                     }
 
                     if let release = updateManager.availableRelease {
+                        Button("Skip") {
+                            updateManager.skipVersion(release)
+                        }
+                        .buttonStyle(.bordered)
+
                         Button("View") {
                             updateManager.openReleasesPage()
                         }
                         .buttonStyle(.bordered)
 
-                        Button("Install \(release.tagName)") {
+                        Button(updateManager.canSelfReplaceApp ? "Install \(release.tagName)" : "Download \(release.tagName)") {
                             Task {
                                 await updateManager.installAndRelaunch(release)
                             }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(updateManager.isBusy)
+                    } else if case .readyToInstallDMG(_, let fileURL, _) = updateManager.status {
+                        Button("Copy Fix") {
+                            updateManager.copyManualQuarantineCommand()
+                        }
+                        .buttonStyle(.bordered)
+                        .help(UpdateManager.manualQuarantineCommand)
+
+                        Button("Open Installer") {
+                            updateManager.openDownloadedInstaller(fileURL)
+                        }
+                        .buttonStyle(.borderedProminent)
                     } else {
                         Button(updateManager.isInstalling ? "Installing…" : (updateManager.isChecking ? "Checking…" : "Check Now")) {
                             Task {
@@ -3725,6 +3752,20 @@ private struct AboutSettingsPane: View {
                             }
                         }
                         .disabled(updateManager.isBusy)
+                    }
+                }
+
+                if case .readyToInstallDMG = updateManager.status {
+                    HStack(spacing: 8) {
+                        Text(UpdateManager.manualQuarantineCommand)
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Copy") {
+                            updateManager.copyManualQuarantineCommand()
+                        }
+                        .controlSize(.small)
                     }
                 }
             }
@@ -3767,7 +3808,7 @@ private struct AboutSettingsPane: View {
     private var updateStatusLabel: some View {
         switch updateManager.status {
         case .idle:
-            Text("Checks GitHub Releases on launch (at most once every 24 hours).")
+            Text("Automatically checks GitHub Releases on launch and in the background.")
         case .checking:
             Text("Checking GitHub Releases…")
         case .upToDate(let version):
@@ -3778,8 +3819,14 @@ private struct AboutSettingsPane: View {
         case .updateAvailable(let release):
             Text("New release \(release.tagName) is ready to install.")
                 .foregroundStyle(.green)
+        case .readyToInstallDMG(let release, _, let verified):
+            Text(verified
+                 ? "\(release.tagName) verified and opened. Drag to Applications and run the command below."
+                 : "\(release.tagName) downloaded. Drag to Applications and run the command below.")
+                .foregroundStyle(.green)
         case .installing(let step):
             Text(step)
+                .monospacedDigit()
         case .failed(let message):
             Text(message)
                 .foregroundStyle(.orange)
