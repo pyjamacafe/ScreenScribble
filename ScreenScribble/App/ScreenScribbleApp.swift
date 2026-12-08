@@ -6,13 +6,33 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let navigation = SettingsNavigationState()
 
+    /// Ensures the Settings window behaves as a standard Mission Control-managed window so it
+    /// appears in the four-finger window spread / App Exposé and never covers system permission alerts.
+    static func configureWindowForMissionControl(_ window: NSWindow) {
+        if window.level != .normal {
+            window.level = .normal
+        }
+        let desiredBehavior: NSWindow.CollectionBehavior = [.managed, .participatesInCycle, .moveToActiveSpace]
+        if window.collectionBehavior != desiredBehavior {
+            window.collectionBehavior = desiredBehavior
+        }
+        if window.isExcludedFromWindowsMenu {
+            window.isExcludedFromWindowsMenu = false
+        }
+        if window.hidesOnDeactivate {
+            window.hidesOnDeactivate = false
+        }
+    }
+
     func present(controller: AppController, tab: SettingsView.SettingsTab? = nil) {
         if let tab {
             navigation.selectedTab = tab
         }
         if let existing = window {
+            Self.configureWindowForMissionControl(existing)
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 NSApplication.shared.setActivationPolicy(.regular)
+                NSRunningApplication.current.activate(options: [.activateAllWindows])
             }
             NSApplication.shared.activate()
             existing.makeKeyAndOrderFront(nil)
@@ -26,7 +46,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             cameraCaptureManager: controller.windowManager.cameraCaptureManager,
             virtualDisplayManager: controller.virtualDisplayManager,
             recordingManager: controller.recordingManager,
-            navigation: navigation
+            permissionsManager: controller.permissionsManager,
+            navigation: navigation,
+            onPresentPermissionWizard: { [weak controller] mode in
+                controller?.presentPermissionWizard(mode: mode)
+            },
+            onResetAllSettings: { [weak controller] in
+                controller?.resetAllSettings()
+            }
         )
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(contentViewController: hosting)
@@ -36,11 +63,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.titlebarAppearsTransparent = true
         win.isReleasedWhenClosed = false
         win.delegate = self
+        Self.configureWindowForMissionControl(win)
         win.center()
         self.window = win
 
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             NSApplication.shared.setActivationPolicy(.regular)
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
         }
         NSApplication.shared.activate()
         win.makeKeyAndOrderFront(nil)
@@ -67,6 +96,7 @@ final class AppController {
     let virtualDisplayManager = VirtualDisplayManager()
     let recordingManager = ScreenRecordingManager()
     let updateManager: UpdateManager
+    let permissionsManager: PermissionsManager
     let onboardingController = PermissionOnboardingWindowController()
     let updaterWindowController = UpdaterWindowController()
     let settingsWindowController = SettingsWindowController()
@@ -77,9 +107,20 @@ final class AppController {
     init() {
         let session = SessionState()
         self.state = session
-        self.windowManager = OverlayWindowManager(state: session)
+        let winManager = OverlayWindowManager(state: session)
+        self.windowManager = winManager
         let updater = UpdateManager()
         self.updateManager = updater
+        let perms = PermissionsManager(
+            keystrokeMonitor: winManager.keystrokeMonitor,
+            cameraCaptureManager: winManager.cameraCaptureManager,
+            recordingManager: recordingManager
+        )
+        self.permissionsManager = perms
+
+        perms.onPrepareForPrompt = { [weak self] in
+            self?.windowManager.hideOverlay(suppressAutoClear: true)
+        }
 
         session.onToggleRecording = { [weak self] in
             self?.toggleRecording()
@@ -110,6 +151,29 @@ final class AppController {
     func openSettingsWindow(tab: SettingsView.SettingsTab? = nil) {
         windowManager.hideOverlay(suppressAutoClear: true)
         settingsWindowController.present(controller: self, tab: tab)
+    }
+
+    func presentPermissionWizard(mode: PermissionWizardMode) {
+        windowManager.hideOverlay(suppressAutoClear: true)
+        onboardingController.present(
+            state: state,
+            permissionsManager: permissionsManager,
+            mode: mode,
+            onOpenPermissionsTab: { [weak self] in
+                self?.openSettingsWindow(tab: .permissions)
+            }
+        )
+    }
+
+    func resetAllSettings() {
+        windowManager.hideOverlay(suppressAutoClear: true)
+        if virtualDisplayManager.isActive {
+            virtualDisplayManager.disable()
+        }
+        windowManager.cameraCaptureManager.stopAll()
+        state.resetAllSettingsToDefaults()
+        permissionsManager.recordSettingsReset()
+        DiagnosticLogger.shared.log("settings", "resetAllDefaults")
     }
 
     /// Master power switch for ScreenScribble.
@@ -294,46 +358,28 @@ final class AppController {
     }
 
     private func presentOnboardingOnFirstLaunchIfNeeded() {
-        // Never pop up onboarding windows during automated XCTest host runs.
+        // Never pop up onboarding windows or reset host TCC entries during automated XCTest host runs.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
 
-        let monitor = windowManager.keystrokeMonitor
-        monitor.refreshPermissionStatus()
-        recordingManager.refreshPermissionStatus()
+        permissionsManager.refreshAllStatuses()
         if recordingManager.hasScreenRecordingPermission && !state.hasUsedScreenRecording {
             state.hasUsedScreenRecording = true
         }
 
-        // After an in-app update on ad-hoc builds, clear stale TCC entries from the previous cdhash
-        // and re-register the new binary so users can simply toggle ON without deleting old rows.
-        // Screen Recording is cleared silently unless the user has previously used recording.
+        // On any app update, remove all existing app TCC entries and cycle through every permission
+        // one by one in an always-on-top guided popup so fresh entries are cleanly registered.
         if updateManager.didJustUpdate {
-            let needsAccessibility = !monitor.hasPermission
-            let needsScreenRecording = !recordingManager.hasScreenRecordingPermission
-                && ScreenRecordingManager.isBundleAdHocSigned()
-            let shouldPromptScreenRecording = state.hasUsedScreenRecording
-            if needsAccessibility || needsScreenRecording {
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard let self else { return }
-                    if needsAccessibility {
-                        self.windowManager.keystrokeMonitor.requestAccessibilityAccess()
-                        if self.state.showKeystrokes && !self.windowManager.keystrokeMonitor.hasPermission {
-                            self.onboardingController.present(state: self.state, keystrokeMonitor: self.windowManager.keystrokeMonitor)
-                        }
-                    }
-                    if needsScreenRecording {
-                        await self.recordingManager.resetStaleScreenCapturePermission(
-                            rePrompt: shouldPromptScreenRecording
-                        )
-                    }
-                }
+            let version = updateManager.currentVersionString
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard let self else { return }
+                self.presentPermissionWizard(mode: .postUpdate(version: version))
             }
             return
         }
 
         guard !state.hasCompletedOnboarding else { return }
-        if monitor.hasAccessibility {
+        if permissionsManager.allGranted {
             state.hasCompletedOnboarding = true
             return
         }
@@ -341,7 +387,7 @@ final class AppController {
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard let self, !self.state.hasCompletedOnboarding else { return }
-            self.onboardingController.present(state: self.state, keystrokeMonitor: self.windowManager.keystrokeMonitor)
+            self.presentPermissionWizard(mode: .firstInstall)
         }
     }
 }

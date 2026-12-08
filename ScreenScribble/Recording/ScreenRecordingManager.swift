@@ -1553,6 +1553,7 @@ final class ScreenRecordingManager {
 
     @discardableResult
     func requestScreenRecordingPermission() -> Bool {
+        PermissionsManager.activateAppForPermissionPrompt()
         let granted = CGRequestScreenCaptureAccess()
         refreshPermissionStatus()
         return granted
@@ -1783,6 +1784,7 @@ final class ScreenRecordingManager {
         if useMicrophone {
             let status = AVCaptureDevice.authorizationStatus(for: .audio)
             if status == .notDetermined {
+                PermissionsManager.activateAppForPermissionPrompt()
                 let allowed = await AVCaptureDevice.requestAccess(for: .audio)
                 microphoneAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
                 guard self.sessionGeneration == expectedGen, self.state == .starting else { return }

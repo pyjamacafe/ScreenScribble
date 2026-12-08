@@ -1,71 +1,933 @@
 import AppKit
+import AVFoundation
+import CoreGraphics
+import Foundation
+import Observation
+import os
 import SwiftUI
 
-/// First-install Liquid Glass onboarding sheet/window that checks and requests macOS Accessibility
-/// permission once up front with one-click Restart support.
+// MARK: - Permission Metadata & Status
+
+enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Modal-awaited AVFoundation prompts run before non-blocking System Settings toggles
+    /// so macOS never stacks overlapping permission dialogs on top of one another.
+    case camera
+    case microphone
+    case accessibility
+    case screenRecording
+
+    var id: String { rawValue }
+
+    /// Ordered sequence used when cycling through permissions one by one.
+    static let cycleOrder: [AppPermissionKind] = [.camera, .microphone, .accessibility, .screenRecording]
+
+    /// Ordered `tccutil reset` service names (matches updater swap script order).
+    static let resetOrder: [AppPermissionKind] = [.accessibility, .screenRecording, .camera, .microphone]
+
+    var tccServiceName: String {
+        switch self {
+        case .accessibility: return "Accessibility"
+        case .screenRecording: return "ScreenCapture"
+        case .camera: return "Camera"
+        case .microphone: return "Microphone"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .camera: return "Camera"
+        case .microphone: return "Microphone"
+        case .accessibility: return "Accessibility (Device Control & Data Access)"
+        case .screenRecording: return "Screen & System Audio Recording"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .camera: return "Camera"
+        case .microphone: return "Microphone"
+        case .accessibility: return "Accessibility"
+        case .screenRecording: return "Screen Recording"
+        }
+    }
+
+    var featureSummary: String {
+        switch self {
+        case .camera: return "Floating Camera Overlays (PiP)"
+        case .microphone: return "Voice narration during Screen Recording"
+        case .accessibility: return "Global Keystrokes HUD across all apps"
+        case .screenRecording: return "Built-in Screen & Desktop Audio Recording"
+        }
+    }
+
+    var whyNeeded: String {
+        switch self {
+        case .camera:
+            return "Reads live video only from cameras you explicitly select while Camera Overlays are turned on."
+        case .microphone:
+            return "Captures your voice narration alongside screen video when Capture Microphone is enabled."
+        case .accessibility:
+            return "Reads keys and shortcuts pressed in other apps to render the floating Keystrokes HUD. Password fields are always hidden automatically."
+        case .screenRecording:
+            return "Captures your display (including annotations, keystrokes, and camera overlays) and desktop audio to video."
+        }
+    }
+
+    var ifNotGranted: String {
+        switch self {
+        case .camera:
+            return "Camera Overlays stay blank; drawing, whiteboard, keystrokes, and recording still work."
+        case .microphone:
+            return "Screen video and system audio still record normally without microphone narration."
+        case .accessibility:
+            return "Keystrokes won't appear when typing in other apps; all other tools work normally."
+        case .screenRecording:
+            return "Built-in Screen Recording cannot start; all overlay tools and OBS recording still work."
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .camera: return CameraDeviceInfo.featureSymbolName
+        case .microphone: return "mic"
+        case .accessibility: return "accessibility"
+        case .screenRecording: return "record.circle"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .camera: return .teal
+        case .microphone: return .pink
+        case .accessibility: return .blue
+        case .screenRecording: return .red
+        }
+    }
+
+    var settingsURL: URL? {
+        let string: String
+        switch self {
+        case .camera:
+            string = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        case .microphone:
+            string = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        case .accessibility:
+            string = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case .screenRecording:
+            string = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        return URL(string: string)
+    }
+
+    /// `true` when macOS expects the user to toggle a switch inside System Settings (non-blocking API).
+    var requiresSystemSettingsToggle: Bool {
+        switch self {
+        case .accessibility, .screenRecording:
+            return true
+        case .camera, .microphone:
+            return false
+        }
+    }
+
+    var requiresRestartAfterGrant: Bool {
+        self == .screenRecording
+    }
+}
+
+enum AppPermissionStatus: String, Equatable, Sendable {
+    case granted
+    case notDetermined
+    case denied
+
+    var isGranted: Bool { self == .granted }
+
+    var label: String {
+        switch self {
+        case .granted: return "Granted"
+        case .notDetermined: return "Not Requested"
+        case .denied: return "Needs Access"
+        }
+    }
+}
+
+struct TCCResetResult: Equatable, Sendable {
+    let kind: AppPermissionKind
+    let exitCode: Int32
+    let stderr: String
+
+    var succeeded: Bool { exitCode == 0 }
+}
+
+enum PermissionCycleStepStatus: Equatable, Sendable {
+    case pending
+    case resetting
+    case prompting
+    case awaitingToggle
+    case granted
+    case skipped
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .pending: return "Waiting"
+        case .resetting: return "Removing old entry…"
+        case .prompting: return "Waiting for response…"
+        case .awaitingToggle: return "Enable in System Settings"
+        case .granted: return "Granted"
+        case .skipped: return "Skipped"
+        case .failed(let msg): return msg
+        }
+    }
+}
+
+enum PermissionWizardMode: Equatable, Sendable {
+    case firstInstall
+    case postUpdate(version: String)
+    case manualResetAndCycle
+    case manualReview
+
+    var title: String {
+        switch self {
+        case .firstInstall:
+            return "Welcome to ScreenScribble"
+        case .postUpdate(let version):
+            return "Updated to v\(version)"
+        case .manualResetAndCycle:
+            return "Reset & Re-Add Permissions"
+        case .manualReview:
+            return "ScreenScribble Permissions"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .firstInstall:
+            return "Grant optional macOS permissions one by one for Camera, Microphone, Keystrokes, and Screen Recording."
+        case .postUpdate:
+            return "All old privacy entries are removed after an update so macOS can cleanly register the new build one permission at a time."
+        case .manualResetAndCycle:
+            return "Clearing all existing entries and cycling through each permission one by one."
+        case .manualReview:
+            return "Review or re-request macOS privacy permissions from one always-on-top window."
+        }
+    }
+
+    var shouldAutoResetAndCycle: Bool {
+        switch self {
+        case .postUpdate, .manualResetAndCycle:
+            return true
+        case .firstInstall, .manualReview:
+            return false
+        }
+    }
+}
+
+// MARK: - Centralized Permissions Manager
+
+/// Tracks all macOS TCC privacy permissions, executes safe `tccutil reset` sweeps, coordinates
+/// one-by-one post-update / manual permission cycles, and records permission & settings reset history.
+@MainActor
+@Observable
+final class PermissionsManager {
+    private enum DefaultsKey {
+        static let lastPermissionResetDate = "permissions.lastPermissionResetDate"
+        static let lastPermissionResetVersion = "permissions.lastPermissionResetVersion"
+        static let lastPermissionResetReason = "permissions.lastPermissionResetReason"
+        static let lastSettingsResetDate = "permissions.lastSettingsResetDate"
+    }
+
+    typealias TCCResetRunner = @Sendable (_ service: String, _ bundleID: String) async -> (exitCode: Int32, stderr: String)
+    typealias StatusReader = @MainActor (_ kind: AppPermissionKind) -> AppPermissionStatus
+    typealias PromptRequester = @MainActor (_ kind: AppPermissionKind) async -> AppPermissionStatus
+
+    nonisolated static let allTCCServices: [String] = AppPermissionKind.resetOrder.map(\.tccServiceName)
+
+    private static let isRunningTests: Bool = {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }()
+
+    private let defaults: UserDefaults
+    private let keystrokeMonitor: KeystrokeMonitor?
+    private let cameraCaptureManager: CameraCaptureManager?
+    private let recordingManager: ScreenRecordingManager?
+    private let tccResetRunner: TCCResetRunner
+    private let customStatusReader: StatusReader?
+    private let customPromptRequester: PromptRequester?
+    private let settleDelay: Duration
+
+    private(set) var statuses: [AppPermissionKind: AppPermissionStatus] = [
+        .camera: .notDetermined,
+        .microphone: .notDetermined,
+        .accessibility: .denied,
+        .screenRecording: .denied
+    ]
+    private(set) var stepStates: [AppPermissionKind: PermissionCycleStepStatus] = [:]
+    private(set) var activeCycleKind: AppPermissionKind?
+    private(set) var activeCycleIndex: Int = 0
+    private(set) var isResetting: Bool = false
+    private(set) var isCycling: Bool = false
+    private(set) var lastResetSummary: String?
+    private(set) var lastResetSucceeded: Bool = true
+    private(set) var lastResetResults: [TCCResetResult] = []
+    private(set) var needsRestartAfterGrant: Bool = false
+
+    private(set) var lastPermissionResetDate: Date?
+    private(set) var lastPermissionResetVersion: String?
+    private(set) var lastPermissionResetReason: String?
+    private(set) var lastSettingsResetDate: Date?
+
+    @ObservationIgnored var onPrepareForPrompt: (@MainActor () -> Void)?
+    @ObservationIgnored var onSystemPromptActiveChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored private var stepAdvanceContinuation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var cycleCancelled: Bool = false
+
+    var grantedCount: Int {
+        AppPermissionKind.cycleOrder.filter { status(for: $0).isGranted }.count
+    }
+
+    var totalCount: Int {
+        AppPermissionKind.cycleOrder.count
+    }
+
+    var allGranted: Bool {
+        grantedCount == totalCount
+    }
+
+    var missingCount: Int {
+        totalCount - grantedCount
+    }
+
+    var isBusy: Bool {
+        isResetting || isCycling
+    }
+
+    var isAdHocSigned: Bool {
+        ScreenRecordingManager.isBundleAdHocSigned()
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        keystrokeMonitor: KeystrokeMonitor? = nil,
+        cameraCaptureManager: CameraCaptureManager? = nil,
+        recordingManager: ScreenRecordingManager? = nil,
+        tccResetRunner: TCCResetRunner? = nil,
+        statusReader: StatusReader? = nil,
+        promptRequester: PromptRequester? = nil,
+        settleDelay: Duration = .milliseconds(200)
+    ) {
+        self.defaults = defaults
+        self.keystrokeMonitor = keystrokeMonitor
+        self.cameraCaptureManager = cameraCaptureManager
+        self.recordingManager = recordingManager
+        self.tccResetRunner = tccResetRunner ?? Self.liveTCCResetRunner
+        self.customStatusReader = statusReader
+        self.customPromptRequester = promptRequester
+        self.settleDelay = settleDelay
+
+        self.lastPermissionResetDate = defaults.object(forKey: DefaultsKey.lastPermissionResetDate) as? Date
+        self.lastPermissionResetVersion = defaults.string(forKey: DefaultsKey.lastPermissionResetVersion)
+        self.lastPermissionResetReason = defaults.string(forKey: DefaultsKey.lastPermissionResetReason)
+        self.lastSettingsResetDate = defaults.object(forKey: DefaultsKey.lastSettingsResetDate) as? Date
+
+        if !Self.isRunningTests || statusReader != nil {
+            refreshAllStatuses()
+        }
+    }
+
+    func status(for kind: AppPermissionKind) -> AppPermissionStatus {
+        statuses[kind] ?? .notDetermined
+    }
+
+    func refreshAllStatuses() {
+        keystrokeMonitor?.refreshPermissionStatus()
+        cameraCaptureManager?.refreshAuthorizationStatus()
+        recordingManager?.refreshPermissionStatus()
+
+        var updated: [AppPermissionKind: AppPermissionStatus] = [:]
+        for kind in AppPermissionKind.cycleOrder {
+            updated[kind] = readStatus(for: kind)
+        }
+        statuses = updated
+
+        // Auto-advance the active manual System Settings step the instant the user grants it.
+        if isCycling, let active = activeCycleKind,
+           updated[active]?.isGranted == true,
+           stepStates[active] == .awaitingToggle {
+            stepStates[active] = .granted
+            resumeStepContinuation(skipped: false)
+        }
+    }
+
+    private func readStatus(for kind: AppPermissionKind) -> AppPermissionStatus {
+        if let customStatusReader {
+            return customStatusReader(kind)
+        }
+        switch kind {
+        case .accessibility:
+            let granted = keystrokeMonitor?.hasAccessibility ?? AXIsProcessTrusted()
+            return granted ? .granted : .denied
+        case .screenRecording:
+            let granted = recordingManager?.hasScreenRecordingPermission ?? CGPreflightScreenCaptureAccess()
+            return granted ? .granted : .denied
+        case .camera:
+            let auth = cameraCaptureManager?.authorizationStatus ?? AVCaptureDevice.authorizationStatus(for: .video)
+            return Self.mapAVAuthorizationStatus(auth)
+        case .microphone:
+            let auth = recordingManager?.microphoneAuthorizationStatus ?? AVCaptureDevice.authorizationStatus(for: .audio)
+            return Self.mapAVAuthorizationStatus(auth)
+        }
+    }
+
+    private static func mapAVAuthorizationStatus(_ status: AVAuthorizationStatus) -> AppPermissionStatus {
+        switch status {
+        case .authorized: return .granted
+        case .notDetermined: return .notDetermined
+        case .denied, .restricted: return .denied
+        @unknown default: return .denied
+        }
+    }
+
+    /// Promotes ScreenScribble so native macOS TCC permission dialogs surface on top of other apps' windows.
+    static func activateAppForPermissionPrompt() {
+        guard !isRunningTests else { return }
+        if NSApplication.shared.activationPolicy() != .regular {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApplication.shared.activate()
+    }
+
+    private func prepareForSystemPrompt() {
+        onPrepareForPrompt?()
+        Self.activateAppForPermissionPrompt()
+    }
+
+    /// Opens the corresponding System Settings → Privacy & Security pane after bringing the prompt flow forward.
+    func openSystemSettings(for kind: AppPermissionKind, triggerRegistration: Bool = true) {
+        if triggerRegistration {
+            prepareForSystemPrompt()
+            onSystemPromptActiveChanged?(true)
+            switch kind {
+            case .accessibility:
+                keystrokeMonitor?.requestAccessibilityAccess()
+            case .screenRecording:
+                _ = recordingManager?.requestScreenRecordingPermission()
+            case .camera, .microphone:
+                break
+            }
+            onSystemPromptActiveChanged?(false)
+        }
+        if let url = kind.settingsURL {
+            NSWorkspace.shared.open(url)
+        }
+        refreshAllStatuses()
+    }
+
+    func revealAppInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    func recordSettingsReset(date: Date = Date()) {
+        lastSettingsResetDate = date
+        defaults.set(date, forKey: DefaultsKey.lastSettingsResetDate)
+    }
+
+    /// Requests/registers a single macOS privacy permission while ensuring the prompt renders on top.
+    @discardableResult
+    func requestPermission(_ kind: AppPermissionKind) async -> AppPermissionStatus {
+        if let customPromptRequester {
+            let result = await customPromptRequester(kind)
+            statuses[kind] = result
+            return result
+        }
+
+        prepareForSystemPrompt()
+        onSystemPromptActiveChanged?(true)
+        defer {
+            onSystemPromptActiveChanged?(false)
+        }
+
+        switch kind {
+        case .camera:
+            let auth = AVCaptureDevice.authorizationStatus(for: .video)
+            if auth == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .video)
+            } else if auth == .denied || auth == .restricted, let url = kind.settingsURL {
+                NSWorkspace.shared.open(url)
+            }
+        case .microphone:
+            let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+            if auth == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .audio)
+            } else if auth == .denied || auth == .restricted, let url = kind.settingsURL {
+                NSWorkspace.shared.open(url)
+            }
+        case .accessibility:
+            if let monitor = keystrokeMonitor {
+                monitor.requestAccessibilityAccess()
+            } else {
+                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
+        case .screenRecording:
+            if let recorder = recordingManager {
+                _ = recorder.requestScreenRecordingPermission()
+            } else {
+                _ = CGRequestScreenCaptureAccess()
+            }
+        }
+
+        refreshAllStatuses()
+        return status(for: kind)
+    }
+
+    /// Resets a single TCC permission entry via `tccutil reset`, waits for `tccd` to commit,
+    /// and optionally re-prompts/registers the current binary.
+    @discardableResult
+    func resetPermission(
+        _ kind: AppPermissionKind,
+        rePrompt: Bool,
+        reason: String? = nil
+    ) async -> TCCResetResult {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
+        isResetting = true
+        stepStates[kind] = .resetting
+
+        let outcome = await tccResetRunner(kind.tccServiceName, bundleID)
+        let result = TCCResetResult(kind: kind, exitCode: outcome.exitCode, stderr: outcome.stderr)
+
+        DiagnosticLogger.shared.log(
+            "permissions",
+            "tccResetSingle",
+            details: "service=\(kind.tccServiceName) exit=\(result.exitCode) stderr=\(result.stderr)"
+        )
+
+        if settleDelay > .zero {
+            try? await Task.sleep(for: settleDelay)
+        }
+
+        isResetting = false
+        recordPermissionResetMetadata(reason: reason ?? "Reset \(kind.shortTitle)")
+        lastResetResults = [result]
+        lastResetSucceeded = result.succeeded
+        if kind.requiresRestartAfterGrant {
+            needsRestartAfterGrant = true
+        }
+        refreshAllStatuses()
+
+        if result.succeeded {
+            lastResetSummary = "Removed old \(kind.shortTitle) entry and refreshed status."
+        } else {
+            let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
+            lastResetSummary = "Could not reset \(kind.shortTitle) automatically (\(detail)). Use Copy Terminal Reset Command below."
+        }
+
+        if rePrompt {
+            stepStates[kind] = .prompting
+            let updated = await requestPermission(kind)
+            if updated.isGranted {
+                stepStates[kind] = .granted
+            } else if kind.requiresSystemSettingsToggle {
+                stepStates[kind] = .awaitingToggle
+            } else {
+                stepStates[kind] = .pending
+            }
+        } else {
+            stepStates[kind] = status(for: kind).isGranted ? .granted : .pending
+        }
+
+        return result
+    }
+
+    /// Removes ScreenScribble's entry from ALL tracked macOS TCC services (`Accessibility`,
+    /// `ScreenCapture`, `Camera`, `Microphone`).
+    @discardableResult
+    func resetAllPermissions(reason: String) async -> [TCCResetResult] {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
+        isResetting = true
+        for kind in AppPermissionKind.cycleOrder {
+            stepStates[kind] = .resetting
+        }
+
+        var results: [TCCResetResult] = []
+        results.reserveCapacity(AppPermissionKind.resetOrder.count)
+
+        for kind in AppPermissionKind.resetOrder {
+            let outcome = await tccResetRunner(kind.tccServiceName, bundleID)
+            let result = TCCResetResult(kind: kind, exitCode: outcome.exitCode, stderr: outcome.stderr)
+            results.append(result)
+            DiagnosticLogger.shared.log(
+                "permissions",
+                "tccReset",
+                details: "service=\(kind.tccServiceName) exit=\(result.exitCode) stderr=\(result.stderr)"
+            )
+        }
+
+        if settleDelay > .zero {
+            try? await Task.sleep(for: settleDelay)
+        }
+
+        isResetting = false
+        lastResetResults = results
+        let failed = results.filter { !$0.succeeded }
+        lastResetSucceeded = failed.isEmpty
+        needsRestartAfterGrant = true
+        recordPermissionResetMetadata(reason: reason)
+        refreshAllStatuses()
+
+        if failed.isEmpty {
+            lastResetSummary = "Cleared all \(results.count) permission entries. Follow each step below to add ScreenScribble back."
+        } else {
+            let names = failed.map { $0.kind.shortTitle }.joined(separator: ", ")
+            lastResetSummary = "Cleared \(results.count - failed.count)/\(results.count) entries (manual reset may be needed for: \(names))."
+        }
+
+        for kind in AppPermissionKind.cycleOrder {
+            stepStates[kind] = status(for: kind).isGranted ? .granted : .pending
+        }
+
+        return results
+    }
+
+    /// Resets all TCC entries so stale app entries are removed, then cycles through every permission
+    /// one by one (awaiting modal Camera/Microphone responses, and registering then waiting for toggle
+    /// or user Next/Skip on Accessibility and Screen Recording).
+    func resetAllAndCyclePermissions(
+        reason: String,
+        waitForManualToggles: Bool = true
+    ) async {
+        guard !isResetting && !isCycling else { return }
+        cycleCancelled = false
+        _ = await resetAllPermissions(reason: reason)
+        guard !cycleCancelled, !Task.isCancelled else { return }
+        await cyclePermissions(
+            kinds: AppPermissionKind.cycleOrder,
+            waitForManualToggles: waitForManualToggles
+        )
+    }
+
+    /// Walks through the specified permissions one by one without resetting existing entries first.
+    func cyclePermissions(
+        kinds: [AppPermissionKind] = AppPermissionKind.cycleOrder,
+        waitForManualToggles: Bool = true
+    ) async {
+        guard !isCycling else { return }
+        cycleCancelled = false
+        isCycling = true
+        defer {
+            isCycling = false
+            activeCycleKind = nil
+            resumeStepContinuation(skipped: true)
+        }
+
+        for kind in AppPermissionKind.cycleOrder {
+            if stepStates[kind] == nil || stepStates[kind] == .resetting {
+                stepStates[kind] = status(for: kind).isGranted ? .granted : .pending
+            }
+        }
+
+        for (index, kind) in kinds.enumerated() {
+            guard !cycleCancelled, !Task.isCancelled else { break }
+            activeCycleIndex = index + 1
+            activeCycleKind = kind
+
+            refreshAllStatuses()
+            if status(for: kind).isGranted {
+                stepStates[kind] = .granted
+                continue
+            }
+
+            stepStates[kind] = .prompting
+            let updatedStatus = await requestPermission(kind)
+            guard !cycleCancelled, !Task.isCancelled else { break }
+
+            if updatedStatus.isGranted {
+                stepStates[kind] = .granted
+                continue
+            }
+
+            if kind.requiresSystemSettingsToggle {
+                stepStates[kind] = .awaitingToggle
+                if kind.requiresRestartAfterGrant {
+                    needsRestartAfterGrant = true
+                }
+                if waitForManualToggles {
+                    let wasSkipped = await waitForManualStepCompletion()
+                    guard !cycleCancelled, !Task.isCancelled else { break }
+                    refreshAllStatuses()
+                    if status(for: kind).isGranted {
+                        stepStates[kind] = .granted
+                    } else if wasSkipped {
+                        stepStates[kind] = .skipped
+                    }
+                }
+            } else {
+                stepStates[kind] = .skipped
+            }
+
+            if settleDelay > .zero && index + 1 < kinds.count {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+    }
+
+    /// Advances the active manual permission step (Accessibility / Screen Recording) to the next one.
+    func advanceCycleStep(markSkipped: Bool = true) {
+        if let active = activeCycleKind, !status(for: active).isGranted, markSkipped {
+            stepStates[active] = .skipped
+        }
+        resumeStepContinuation(skipped: markSkipped)
+    }
+
+    /// Cancels any active permission cycle without leaking pending continuations.
+    func cancelCycle() {
+        cycleCancelled = true
+        resumeStepContinuation(skipped: true)
+    }
+
+    private func waitForManualStepCompletion() async -> Bool {
+        await withCheckedContinuation { continuation in
+            resumeStepContinuation(skipped: true)
+            stepAdvanceContinuation = continuation
+        }
+    }
+
+    private func resumeStepContinuation(skipped: Bool) {
+        guard let continuation = stepAdvanceContinuation else { return }
+        stepAdvanceContinuation = nil
+        continuation.resume(returning: skipped)
+    }
+
+    private func recordPermissionResetMetadata(reason: String, date: Date = Date()) {
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+        lastPermissionResetDate = date
+        lastPermissionResetVersion = version
+        lastPermissionResetReason = reason
+        defaults.set(date, forKey: DefaultsKey.lastPermissionResetDate)
+        defaults.set(version, forKey: DefaultsKey.lastPermissionResetVersion)
+        defaults.set(reason, forKey: DefaultsKey.lastPermissionResetReason)
+    }
+
+    // MARK: - POSIX-Safe Terminal Command & Live tccutil Runner
+
+    private nonisolated static func shellQuoteBundleID(_ bundleID: String) -> String {
+        if !bundleID.isEmpty,
+           bundleID.unicodeScalars.allSatisfy({
+               ($0.value >= 0x30 && $0.value <= 0x39)
+               || ($0.value >= 0x41 && $0.value <= 0x5A)
+               || ($0.value >= 0x61 && $0.value <= 0x7A)
+               || $0 == "." || $0 == "_" || $0 == "-"
+           }) {
+            return bundleID
+        }
+        return "'\(bundleID.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+
+    nonisolated static func tccResetTerminalCommand(
+        for services: [String] = allTCCServices,
+        bundleID: String = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
+    ) -> String {
+        let safeArg = shellQuoteBundleID(bundleID)
+        return services
+            .map { "tccutil reset \($0) \(safeArg)" }
+            .joined(separator: " && ")
+    }
+
+    nonisolated static let liveTCCResetRunner: TCCResetRunner = { service, bundleID in
+        await withCheckedContinuation { continuation in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            proc.arguments = ["reset", service, bundleID]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+
+            let stateLock = OSAllocatedUnfairLock<(resumed: Bool, stderr: Data)>(
+                initialState: (false, Data())
+            )
+            errPipe.fileHandleForReading.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                stateLock.withLock { st in
+                    if st.stderr.count < 4096 {
+                        st.stderr.append(chunk.prefix(4096 - st.stderr.count))
+                    }
+                }
+            }
+
+            let finishOnce: @Sendable (Int32) -> Void = { code in
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                let remaining = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                let payload: (shouldResume: Bool, text: String) = stateLock.withLock { st in
+                    guard !st.resumed else { return (false, "") }
+                    st.resumed = true
+                    if !remaining.isEmpty && st.stderr.count < 4096 {
+                        st.stderr.append(remaining.prefix(4096 - st.stderr.count))
+                    }
+                    let trimmed = String(data: st.stderr, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return (true, trimmed)
+                }
+                try? errPipe.fileHandleForReading.close()
+                if payload.shouldResume {
+                    continuation.resume(returning: (code, payload.text))
+                }
+            }
+
+            proc.terminationHandler = { finished in
+                finishOnce(finished.terminationStatus)
+            }
+            do {
+                try proc.run()
+            } catch {
+                proc.terminationHandler = nil
+                finishOnce(-1)
+            }
+        }
+    }
+}
+
+// MARK: - Always-On-Top Permission Setup & Cycle View
+
+/// Guided, always-on-top Liquid Glass window that tracks all four macOS privacy permissions,
+/// removes stale entries on update/manual reset, and cycles through adding each permission one by one.
 struct PermissionOnboardingView: View {
     @Bindable var state: SessionState
-    @Bindable var keystrokeMonitor: KeystrokeMonitor
+    @Bindable var permissionsManager: PermissionsManager
+    let mode: PermissionWizardMode
+    var onOpenPermissionsTab: (() -> Void)?
     var onDismiss: () -> Void
-    @State private var isResetting = false
+
+    @State private var didCopyAllCommand = false
+    @State private var didStartInitialFlow = false
+
+    private var progressValue: Double {
+        if permissionsManager.isResetting {
+            return 0.1
+        }
+        if permissionsManager.isCycling {
+            let idx = Double(max(1, permissionsManager.activeCycleIndex))
+            return min(1.0, idx / Double(permissionsManager.totalCount))
+        }
+        return Double(permissionsManager.grantedCount) / Double(max(1, permissionsManager.totalCount))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
-                Image(systemName: "scribble.variable")
-                    .font(.system(size: 32, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 54, height: 54)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Image(systemName: mode.shouldAutoResetAndCycle ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.shield.fill")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(permissionsManager.allGranted ? Color.green : Color.accentColor)
+                    .frame(width: 50, height: 50)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Welcome to ScreenScribble")
-                        .font(.title2.weight(.semibold))
-                    Text("Optional setup: grant Accessibility access if you want live keystrokes shown across all apps.")
-                        .font(.subheadline)
+                    HStack(spacing: 8) {
+                        Text(mode.title)
+                            .font(.title3.weight(.semibold))
+                        Text("\(permissionsManager.grantedCount)/\(permissionsManager.totalCount) Granted")
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(permissionsManager.allGranted ? .green : .orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                (permissionsManager.allGranted ? Color.green : Color.orange).opacity(0.14),
+                                in: Capsule()
+                            )
+                    }
+                    Text(mode.subtitle)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            VStack(spacing: 10) {
-                permissionRow(
-                    title: "Device Control & Data Access (Accessibility)",
-                    subtitle: "Why it's needed: lets ScreenScribble display the keys and shortcuts you press while typing in other apps (passwords are always hidden automatically).\nWithout this permission: Show Keystrokes won't appear in other apps. Drawing, Whiteboard, Camera, Virtual Screen, and Recording still work normally.",
-                    granted: keystrokeMonitor.hasAccessibility,
-                    buttonTitle: "Open…"
-                ) {
-                    keystrokeMonitor.openAccessibilitySettings()
+            // Progress banner when resetting or stepping through permissions one by one
+            if permissionsManager.isResetting || permissionsManager.isCycling {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        ProgressView()
+                            .controlSize(.small)
+                        if permissionsManager.isResetting {
+                            Text("Removing stale app entries from macOS Privacy & Security…")
+                                .font(.caption.weight(.medium))
+                        } else if let active = permissionsManager.activeCycleKind {
+                            Text("Step \(permissionsManager.activeCycleIndex) of \(permissionsManager.totalCount): \(active.shortTitle)")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Spacer()
+                        if permissionsManager.isCycling, let active = permissionsManager.activeCycleKind,
+                           permissionsManager.stepStates[active] == .awaitingToggle {
+                            Button(permissionsManager.activeCycleIndex < permissionsManager.totalCount ? "Next →" : "Finish Cycle") {
+                                permissionsManager.advanceCycleStep(markSkipped: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    ProgressView(value: progressValue, total: 1.0)
+                        .progressViewStyle(.linear)
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            VStack(spacing: 8) {
+                ForEach(Array(AppPermissionKind.cycleOrder.enumerated()), id: \.element.id) { index, kind in
+                    permissionRow(stepNumber: index + 1, kind: kind)
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .foregroundStyle(.secondary)
-                    Text("Not seeing ScreenScribble or toggle not working?")
-                        .font(.caption.weight(.semibold))
+            if let summary = permissionsManager.lastResetSummary {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: permissionsManager.lastResetSucceeded ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(permissionsManager.lastResetSucceeded ? Color.secondary : Color.orange)
+                        .font(.caption)
+                        .padding(.top, 1)
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(permissionsManager.lastResetSucceeded ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Ad-hoc signed updates invalidate old macOS privacy entries. Click **Reset Stale Entries** below (or remove old entries with **-** and add **/Applications/ScreenScribble.app** via **+**), toggle it ON, then click **Restart App**.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            }
 
-                HStack(spacing: 10) {
-                    Button(isResetting ? "Resetting…" : "Reset Stale Entries") {
-                        isResetting = true
-                        Task {
-                            await keystrokeMonitor.resetStalePermissionsAndRePrompt()
-                            isResetting = false
-                        }
+            HStack(spacing: 10) {
+                Button(permissionsManager.isBusy ? "Running…" : "Reset & Cycle All") {
+                    Task {
+                        await permissionsManager.resetAllAndCyclePermissions(
+                            reason: "Manual reset from popup"
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isResetting)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(permissionsManager.isBusy)
 
-                    Button("Copy TCC Reset Command") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(KeystrokeMonitor.tccResetTerminalCommand(), forType: .string)
+                Button(didCopyAllCommand ? "Copied Reset Command" : "Copy Terminal Reset Command") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(PermissionsManager.tccResetTerminalCommand(), forType: .string)
+                    didCopyAllCommand = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.8))
+                        didCopyAllCommand = false
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption2)
+
+                Spacer()
+
+                if let onOpenPermissionsTab {
+                    Button("Open Permissions Tab…") {
+                        state.hasCompletedOnboarding = true
+                        permissionsManager.cancelCycle()
+                        onDismiss()
+                        onOpenPermissionsTab()
                     }
                     .buttonStyle(.link)
                     .font(.caption2)
@@ -76,121 +938,263 @@ struct PermissionOnboardingView: View {
 
             HStack(spacing: 10) {
                 Button("Reveal App") {
-                    keystrokeMonitor.revealAppInFinder()
+                    permissionsManager.revealAppInFinder()
                 }
                 .buttonStyle(.bordered)
 
                 Button("Restart App") {
                     state.hasCompletedOnboarding = true
                     state.flushPendingPersistence()
+                    permissionsManager.cancelCycle()
                     AppRelauncher.relaunch()
                 }
                 .buttonStyle(.bordered)
+                .tint(permissionsManager.needsRestartAfterGrant ? .accentColor : nil)
+                .help("macOS requires restarting ScreenScribble after granting Screen Recording.")
 
                 Spacer()
 
-                Button(keystrokeMonitor.hasPermission ? "Done" : "Skip for Now") {
+                Button(permissionsManager.allGranted ? "Done" : (permissionsManager.isCycling ? "Skip Remaining" : "Done for Now")) {
                     state.hasCompletedOnboarding = true
+                    permissionsManager.cancelCycle()
                     onDismiss()
                 }
                 .buttonStyle(.borderedProminent)
             }
         }
-        .padding(22)
-        .frame(width: 490)
+        .padding(20)
+        .frame(width: 540)
         .onAppear {
-            // Trigger native macOS TCC registration/prompts for all permissions at once on first install.
-            keystrokeMonitor.requestPermissions()
+            permissionsManager.refreshAllStatuses()
+            guard !didStartInitialFlow else { return }
+            didStartInitialFlow = true
+            Task { @MainActor in
+                switch mode {
+                case .postUpdate(let version):
+                    await permissionsManager.resetAllAndCyclePermissions(
+                        reason: "App update to v\(version)"
+                    )
+                case .manualResetAndCycle:
+                    await permissionsManager.resetAllAndCyclePermissions(
+                        reason: "Manual reset from Settings"
+                    )
+                case .firstInstall:
+                    await permissionsManager.cyclePermissions(
+                        kinds: AppPermissionKind.cycleOrder
+                    )
+                case .manualReview:
+                    break
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permissionsManager.refreshAllStatuses()
         }
         .task {
-            while !Task.isCancelled && !keystrokeMonitor.hasAccessibility {
-                try? await Task.sleep(for: .seconds(1.2))
-                keystrokeMonitor.refreshPermissionStatus()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(900))
+                permissionsManager.refreshAllStatuses()
             }
         }
     }
 
-    private func permissionRow(
-        title: String,
-        subtitle: String,
-        granted: Bool,
-        buttonTitle: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .font(.system(size: 18))
-                .foregroundStyle(granted ? .green : .orange)
+    private func permissionRow(stepNumber: Int, kind: AppPermissionKind) -> some View {
+        let status = permissionsManager.status(for: kind)
+        let stepState = permissionsManager.stepStates[kind]
+        let isActiveStep = (permissionsManager.activeCycleKind == kind)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.headline)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        return HStack(spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill(status.isGranted ? Color.green.opacity(0.16) : (isActiveStep ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08)))
+                    .frame(width: 28, height: 28)
+                if status.isGranted {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.green)
+                } else if stepState == .resetting || stepState == .prompting {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Text("\(stepNumber)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(isActiveStep ? Color.accentColor : Color.secondary)
+                }
             }
 
-            Spacer()
+            Image(systemName: kind.symbolName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(status.isGranted ? .green : kind.accentColor)
+                .frame(width: 20)
 
-            if granted {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(kind.shortTitle)
+                        .font(.subheadline.weight(.semibold))
+                    if kind.requiresRestartAfterGrant && !status.isGranted {
+                        Text("Restart after")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                }
+                Text(kind.featureSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if isActiveStep, let stepState {
+                    Text(stepState.label)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(stepState == .awaitingToggle ? Color.orange : Color.accentColor)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if status.isGranted {
                 Text("Granted")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.green)
+            } else if kind.requiresSystemSettingsToggle {
+                Button("Open Settings…") {
+                    permissionsManager.openSystemSettings(for: kind, triggerRegistration: true)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(isActiveStep ? .accentColor : nil)
+            } else if status == .notDetermined {
+                Button("Allow…") {
+                    Task {
+                        _ = await permissionsManager.requestPermission(kind)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(permissionsManager.isResetting)
             } else {
-                Button(buttonTitle, action: action)
-                    .buttonStyle(.bordered)
+                Button("Open Settings…") {
+                    permissionsManager.openSystemSettings(for: kind, triggerRegistration: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
-        .padding(12)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(isActiveStep ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    isActiveStep ? Color.accentColor.opacity(0.45) : (status.isGranted ? Color.green.opacity(0.28) : Color.primary.opacity(0.08)),
+                    lineWidth: isActiveStep ? 1.5 : 1
+                )
+        )
     }
 }
 
-/// Manages presenting the one-time first-install permissions window cleanly for an LSUIElement menu bar app.
+// MARK: - Always-On-Top Permissions Window Controller
+
+/// Presents the guided Permissions setup/update window strictly above other apps' windows,
+/// dropping temporarily from `.modalPanel` to `.floating` whenever macOS shows a native system TCC alert
+/// so the OS prompt is never trapped behind ScreenScribble's window.
 @MainActor
 final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
+    private weak var activePermissionsManager: PermissionsManager?
 
-    func present(state: SessionState, keystrokeMonitor: KeystrokeMonitor) {
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    static func configurePopupWindow(_ window: NSWindow, systemPromptActive: Bool = false) {
+        window.level = systemPromptActive ? .floating : .modalPanel
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.hidesOnDeactivate = false
+    }
+
+    func setSystemPromptActive(_ active: Bool) {
+        guard let window else { return }
+        Self.configurePopupWindow(window, systemPromptActive: active)
+        if !active {
+            window.orderFrontRegardless()
+        }
+    }
+
+    func present(
+        state: SessionState,
+        permissionsManager: PermissionsManager,
+        mode: PermissionWizardMode,
+        onOpenPermissionsTab: (() -> Void)? = nil
+    ) {
+        activePermissionsManager = permissionsManager
+        permissionsManager.onSystemPromptActiveChanged = { [weak self] active in
+            self?.setSystemPromptActive(active)
+        }
+
+        // Recreate if already open in a different mode (e.g. upgrading review -> manual reset cycle).
         if let existing = window {
-            NSApplication.shared.activate()
-            existing.makeKeyAndOrderFront(nil)
-            return
+            permissionsManager.cancelCycle()
+            existing.delegate = nil
+            existing.close()
+            window = nil
         }
 
         let contentView = PermissionOnboardingView(
             state: state,
-            keystrokeMonitor: keystrokeMonitor
+            permissionsManager: permissionsManager,
+            mode: mode,
+            onOpenPermissionsTab: onOpenPermissionsTab
         ) { [weak self] in
             self?.close()
         }
 
         let hosting = NSHostingController(rootView: contentView)
         let win = NSWindow(contentViewController: hosting)
-        win.title = "ScreenScribble Setup"
+        win.title = mode.title
         win.styleMask = [.titled, .closable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
         win.delegate = self
+        Self.configurePopupWindow(win, systemPromptActive: false)
         win.center()
-        win.level = .floating
         self.window = win
 
-        NSApplication.shared.activate()
+        if !Self.isRunningTests {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            NSApplication.shared.activate()
+        }
+        win.orderFrontRegardless()
         win.makeKeyAndOrderFront(nil)
     }
 
     func close() {
+        activePermissionsManager?.cancelCycle()
         let current = window
         window = nil
         current?.close()
     }
 
     func windowWillClose(_ notification: Notification) {
-        if let closing = notification.object as? NSWindow, closing === window {
+        let closing = notification.object as? NSWindow
+        activePermissionsManager?.cancelCycle()
+        if closing == nil || closing === window {
             window = nil
+        }
+        if !Self.isRunningTests {
+            let hasOtherVisibleStandardWindow = NSApplication.shared.windows.contains {
+                $0 !== closing && $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel)
+            }
+            if !hasOtherVisibleStandardWindow {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
         }
     }
 }

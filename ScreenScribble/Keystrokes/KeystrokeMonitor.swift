@@ -165,6 +165,7 @@ final class KeystrokeMonitor {
 
     /// Triggers macOS native TCC registration/prompt for Device Control & Data Access (Accessibility).
     func requestAccessibilityAccess() {
+        PermissionsManager.activateAppForPermissionPrompt()
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         refreshPermissionStatus()

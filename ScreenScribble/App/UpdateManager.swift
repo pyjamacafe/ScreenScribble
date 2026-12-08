@@ -197,6 +197,8 @@ final class UpdateManager {
         static let autoCheckUpdates = "autoCheckUpdates"
         static let lastUpdateCheckDate = "lastUpdateCheckDate"
         static let pendingUpdatedVersion = "pendingUpdatedVersion"
+        static let lastLaunchedVersion = "lastLaunchedVersion"
+        static let lastLaunchedBuild = "lastLaunchedBuild"
     }
 
     static let repositoryOwner = "pyjamacafe"
@@ -276,13 +278,37 @@ final class UpdateManager {
             self.checkAutomatically = true
         }
 
+        let currentVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
+        let currentBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+        let previousVersion = defaults.string(forKey: DefaultsKey.lastLaunchedVersion)
+        let previousBuild = defaults.string(forKey: DefaultsKey.lastLaunchedBuild)
+        let hadCompletedOnboarding = defaults.bool(forKey: "hasCompletedOnboarding")
+
+        var detectedUpdate = false
         if let expectedVersion = defaults.string(forKey: DefaultsKey.pendingUpdatedVersion) {
             defaults.removeObject(forKey: DefaultsKey.pendingUpdatedVersion)
             if let expected = SemanticVersion(expectedVersion),
-               let current = SemanticVersion(currentVersionString),
+               let current = SemanticVersion(currentVersion),
                current >= expected {
-                self.status = .justUpdated(version: currentVersionString)
+                detectedUpdate = true
             }
+        }
+        if !detectedUpdate {
+            if let previousVersion {
+                if previousVersion != currentVersion || (previousBuild != nil && previousBuild != currentBuild) {
+                    detectedUpdate = true
+                }
+            } else if hadCompletedOnboarding {
+                // First launch after updating from a release prior to `lastLaunchedVersion` tracking (e.g. DMG / install.sh).
+                detectedUpdate = true
+            }
+        }
+
+        defaults.set(currentVersion, forKey: DefaultsKey.lastLaunchedVersion)
+        defaults.set(currentBuild, forKey: DefaultsKey.lastLaunchedBuild)
+
+        if detectedUpdate {
+            self.status = .justUpdated(version: currentVersion)
         }
     }
 
@@ -700,6 +726,8 @@ final class UpdateManager {
       if [ -n "$BUNDLE_ID" ] && /usr/bin/codesign -dv "$DST" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
         /usr/bin/tccutil reset Accessibility "$BUNDLE_ID" 2>/dev/null || true
         /usr/bin/tccutil reset ScreenCapture "$BUNDLE_ID" 2>/dev/null || true
+        /usr/bin/tccutil reset Camera "$BUNDLE_ID" 2>/dev/null || true
+        /usr/bin/tccutil reset Microphone "$BUNDLE_ID" 2>/dev/null || true
       fi
       if /usr/bin/open -n "$DST"; then
         rm -rf "$BACKUP" "$STAGE"

@@ -1841,6 +1841,164 @@ final class SessionState {
         }
     }
 
+    /// Resets all persisted user preferences in `SessionState` back to factory defaults while
+    /// preserving saved `.wb` files, recordings, and onboarding completion.
+    func resetAllSettingsToDefaults() {
+        // Cancel pending debounced writes first so stale values cannot overwrite cleared defaults.
+        pendingPersistenceTask?.cancel()
+        pendingPersistenceTask = nil
+        pendingWrites.removeAll()
+
+        let keysToRemove: [String] = [
+            DefaultsKey.penColor,
+            DefaultsKey.lightBoardPalette,
+            DefaultsKey.darkBoardPalette,
+            DefaultsKey.selectedBoardPaletteIndex,
+            DefaultsKey.penWidth,
+            DefaultsKey.sharpieColor,
+            DefaultsKey.sharpiePersistent,
+            DefaultsKey.sharpieFadeDuration,
+            DefaultsKey.focusRadius,
+            DefaultsKey.focusDimOpacity,
+            DefaultsKey.autoClearOnHide,
+            DefaultsKey.pencilOnlyMode,
+            DefaultsKey.pencilOnlyDisplayIDs,
+            DefaultsKey.diagnosticLoggingEnabled,
+            DefaultsKey.defaultBoardStyle,
+            DefaultsKey.boardPattern,
+            DefaultsKey.whiteboardAutoSaveEnabled,
+            DefaultsKey.whiteboardSaveDirectoryPath,
+            DefaultsKey.globalHotkey,
+            DefaultsKey.customShortcuts,
+            DefaultsKey.excludedDisplayIDs,
+            DefaultsKey.showKeystrokes,
+            DefaultsKey.keystrokeMaxCount,
+            DefaultsKey.keystrokeDuration,
+            DefaultsKey.keystrokePosition,
+            DefaultsKey.keystrokeIgnoredApps,
+            DefaultsKey.keystrokeIgnoredShortcuts,
+            DefaultsKey.showCameraOverlay,
+            DefaultsKey.selectedCameraIDs,
+            DefaultsKey.enabledCameraIDs,
+            DefaultsKey.selectedCameraID,
+            DefaultsKey.knownCameraNames,
+            DefaultsKey.cameraProfiles,
+            DefaultsKey.virtualDisplayPreset,
+            DefaultsKey.virtualDisplayAutoMirror,
+            DefaultsKey.virtualDisplayAutoHideMenuBar,
+            DefaultsKey.virtualDisplayAutoHideDock,
+            DefaultsKey.legacyRecordingAutoHideMenuBar,
+            DefaultsKey.legacyRecordingAutoHideDock,
+            DefaultsKey.isAppEnabled,
+            DefaultsKey.savedSubControlState,
+            DefaultsKey.fillOpacity,
+            DefaultsKey.fillGapTolerance,
+            DefaultsKey.fillOverlapMode,
+            DefaultsKey.recordingSaveDirectoryPath,
+            DefaultsKey.recordingFrameRate,
+            DefaultsKey.recordingCodec,
+            DefaultsKey.recordingFileFormat,
+            DefaultsKey.recordingResolutionScale,
+            DefaultsKey.recordingColorProfile,
+            DefaultsKey.recordingQuality,
+            DefaultsKey.recording10BitHEVC,
+            DefaultsKey.recordingTargetDisplayID,
+            DefaultsKey.recordSystemAudio,
+            DefaultsKey.recordMicrophone,
+            DefaultsKey.selectedMicrophoneID,
+            DefaultsKey.recordingAutoBoostMicVolume,
+            DefaultsKey.recordingMicrophoneVoiceIsolation,
+            DefaultsKey.recordingShowCursor,
+            DefaultsKey.recordingHideToolbar,
+            DefaultsKey.recordingRevealOnFinish,
+            DefaultsKey.recordingAutoEnable720pHiDPI,
+            DefaultsKey.hasUsedScreenRecording
+        ]
+        for key in keysToRemove {
+            defaults.removeObject(forKey: key)
+        }
+
+        isBatchUpdatingCamera = true
+        penColor = .red
+        lightBoardPalette = BoardPaletteColor.defaultLightPalette
+        darkBoardPalette = BoardPaletteColor.defaultDarkPalette
+        selectedBoardPaletteIndex = 0
+        penWidth = .medium
+        fillOpacity = 0.25
+        fillGapTolerance = 2.5
+        fillOverlapMode = .replace
+        sharpieColor = .red
+        sharpiePersistent = true
+        sharpieFadeDuration = 1.0
+        focusRadius = 135
+        focusDimOpacity = 0.62
+        autoClearOnHide = false
+        pencilOnlyMode = false
+        pencilOnlyDisplayIDs = []
+        diagnosticLoggingEnabled = false
+        preferredBoardStyle = .whiteboard
+        boardPattern = .dots
+        whiteboardAutoSaveEnabled = true
+        whiteboardSaveDirectoryPath = ""
+        excludedDisplayIDs = []
+
+        showKeystrokes = false
+        keystrokeMaxCount = 5
+        keystrokeDuration = 1.8
+        keystrokePosition = .bottomCenter
+        keystrokeIgnoredApps = []
+        keystrokeIgnoredShortcuts = []
+
+        showCameraOverlay = false
+        selectedCameraIDs = []
+        enabledCameraIDs = []
+        knownCameraNames = [:]
+        editingCameraID = ""
+        cameraProfiles = [:]
+
+        isAppEnabled = true
+        savedSubControlState = SavedSubControlState()
+        virtualDisplayPreset = .fhd1080
+        virtualDisplayAutoMirror = true
+        virtualDisplayAutoHideMenuBar = false
+        virtualDisplayAutoHideDock = false
+
+        recordingSaveDirectoryPath = ""
+        recordingFrameRate = .fps60
+        recordingCodec = .hevc
+        recordingFileFormat = .mp4
+        recordingResolutionScale = .nativeHiDPI
+        recordingColorProfile = .displayP3
+        recordingQuality = .high
+        recording10BitHEVC = true
+        recordingTargetDisplayID = ""
+        recordSystemAudio = true
+        recordMicrophone = false
+        selectedMicrophoneID = ""
+        recordingAutoBoostMicVolume = true
+        recordingMicrophoneVoiceIsolation = true
+        recordingShowCursor = true
+        recordingHideToolbar = true
+        recordingRevealOnFinish = true
+        recordingAutoEnable720pHiDPI = false
+        hasUsedScreenRecording = false
+        isBatchUpdatingCamera = false
+
+        resetAllShortcuts()
+        flushPendingPersistence()
+        // Remove keys re-populated by property `didSet`s so defaults stays minimal and clean.
+        for key in keysToRemove {
+            defaults.removeObject(forKey: key)
+        }
+        hasCompletedOnboarding = true
+        refreshConnectedDisplays()
+        onCameraConfigChanged?()
+        onKeystrokesConfigChanged?()
+        onDisplaySelectionChanged?()
+        onVisualConfigChanged?()
+        onFocusConfigChanged?()
+    }
+
     // MARK: - Shortcut Helpers
 
     func shortcut(for action: ShortcutAction) -> KeyShortcut {

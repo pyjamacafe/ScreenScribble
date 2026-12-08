@@ -24,6 +24,7 @@ struct SettingsView: View {
         case keystrokes
         case camera
         case recording
+        case permissions
         case shortcuts
         case about
 
@@ -37,6 +38,7 @@ struct SettingsView: View {
             case .keystrokes: return "Keystrokes"
             case .camera: return "Camera"
             case .recording: return "Recording"
+            case .permissions: return "Permissions"
             case .shortcuts: return "Shortcuts"
             case .about: return "About"
             }
@@ -50,6 +52,7 @@ struct SettingsView: View {
             case .keystrokes: return "command.square"
             case .camera: return CameraDeviceInfo.featureSymbolName
             case .recording: return "record.circle"
+            case .permissions: return "checkmark.shield"
             case .shortcuts: return "keyboard"
             case .about: return "info.circle"
             }
@@ -69,6 +72,8 @@ struct SettingsView: View {
                 return "Float one or more explicitly selected webcam or iPhone (Continuity Camera) feeds with tabbed per-camera setup, optional captions, shapes, corners, hover-fade, and edge tucking."
             case .recording:
                 return "Record your screen, annotations, keystrokes, camera overlays, and audio natively at crisp 2K Retina quality using Apple hardware encoding (0% CPU when idle)."
+            case .permissions:
+                return "Track all macOS privacy permissions, remove stale entries and cycle through re-adding them one by one, or reset app settings to factory defaults."
             case .shortcuts:
                 return "Customize global hotkeys that work from any app and quick single-key tool shortcuts while the annotation canvas is active."
             case .about:
@@ -83,7 +88,10 @@ struct SettingsView: View {
     @Bindable var cameraCaptureManager: CameraCaptureManager
     @Bindable var virtualDisplayManager: VirtualDisplayManager
     @Bindable var recordingManager: ScreenRecordingManager
+    @Bindable var permissionsManager: PermissionsManager
     @Bindable var navigation: SettingsNavigationState
+    var onPresentPermissionWizard: ((PermissionWizardMode) -> Void)?
+    var onResetAllSettings: (() -> Void)?
 
     init(
         state: SessionState,
@@ -92,7 +100,10 @@ struct SettingsView: View {
         cameraCaptureManager: CameraCaptureManager,
         virtualDisplayManager: VirtualDisplayManager,
         recordingManager: ScreenRecordingManager,
-        navigation: SettingsNavigationState? = nil
+        permissionsManager: PermissionsManager,
+        navigation: SettingsNavigationState? = nil,
+        onPresentPermissionWizard: ((PermissionWizardMode) -> Void)? = nil,
+        onResetAllSettings: (() -> Void)? = nil
     ) {
         self.state = state
         self.updateManager = updateManager
@@ -100,7 +111,10 @@ struct SettingsView: View {
         self.cameraCaptureManager = cameraCaptureManager
         self.virtualDisplayManager = virtualDisplayManager
         self.recordingManager = recordingManager
+        self.permissionsManager = permissionsManager
         self.navigation = navigation ?? SettingsNavigationState()
+        self.onPresentPermissionWizard = onPresentPermissionWizard
+        self.onResetAllSettings = onResetAllSettings
     }
 
     private var selectedTab: SettingsTab {
@@ -143,7 +157,7 @@ struct SettingsView: View {
                         title: tab.title,
                         symbolName: tab.symbolName,
                         isSelected: selectedTab == tab,
-                        showBadge: tab == .about && updateManager.availableRelease != nil
+                        badgeColor: sidebarBadgeColor(for: tab)
                     ) {
                         navigation.selectedTab = tab
                     }
@@ -159,6 +173,17 @@ struct SettingsView: View {
         .frame(width: 204)
         .frame(maxHeight: .infinity)
         .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+    }
+
+    private func sidebarBadgeColor(for tab: SettingsTab) -> Color? {
+        switch tab {
+        case .about:
+            return updateManager.availableRelease != nil ? .accentColor : nil
+        case .permissions:
+            return permissionsManager.allGranted ? nil : .orange
+        default:
+            return nil
+        }
     }
 
     private var sidebarFooter: some View {
@@ -311,11 +336,30 @@ struct SettingsView: View {
                 case .whiteboard:
                     WhiteboardSettingsPane(state: state)
                 case .keystrokes:
-                    KeystrokesSettingsPane(state: state, keystrokeMonitor: keystrokeMonitor)
+                    KeystrokesSettingsPane(
+                        state: state,
+                        keystrokeMonitor: keystrokeMonitor,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
                 case .camera:
-                    CameraSettingsPane(state: state, cameraCaptureManager: cameraCaptureManager)
+                    CameraSettingsPane(
+                        state: state,
+                        cameraCaptureManager: cameraCaptureManager,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
                 case .recording:
-                    RecordingSettingsPane(state: state, recordingManager: recordingManager)
+                    RecordingSettingsPane(
+                        state: state,
+                        recordingManager: recordingManager,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
+                case .permissions:
+                    PermissionsSettingsPane(
+                        state: state,
+                        permissionsManager: permissionsManager,
+                        onPresentPermissionWizard: onPresentPermissionWizard,
+                        onResetAllSettings: onResetAllSettings
+                    )
                 case .shortcuts:
                     ShortcutsSettingsPane(state: state)
                 case .about:
@@ -333,7 +377,7 @@ private struct SettingsSidebarTabButton: View {
     let title: String
     let symbolName: String
     let isSelected: Bool
-    let showBadge: Bool
+    let badgeColor: Color?
     let action: () -> Void
 
     @State private var isHovered: Bool = false
@@ -347,9 +391,9 @@ private struct SettingsSidebarTabButton: View {
                 Text(title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                 Spacer(minLength: 0)
-                if showBadge {
+                if let badgeColor {
                     Circle()
-                        .fill(Color.accentColor)
+                        .fill(badgeColor)
                         .frame(width: 6, height: 6)
                 }
             }
@@ -422,12 +466,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         guard coordinator.configuredWindowID != id else { return }
         coordinator.configuredWindowID = id
 
-        if window.level != .floating {
-            window.level = .floating
-        }
-        if !window.collectionBehavior.contains(.moveToActiveSpace) {
-            window.collectionBehavior.insert(.moveToActiveSpace)
-        }
+        SettingsWindowController.configureWindowForMissionControl(window)
         if window.titleVisibility != .hidden {
             window.titleVisibility = .hidden
         }
@@ -1293,8 +1332,7 @@ private struct WhiteboardSettingsPane: View {
 private struct KeystrokesSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var keystrokeMonitor: KeystrokeMonitor
-    @State private var isResettingPermissions = false
-    @State private var didCopyResetCommand = false
+    var onOpenPermissionsTab: () -> Void = {}
     @State private var isRecordingIgnoredKey = false
     @State private var ignoredKeyCaptureToken: UUID?
     @State private var iconCache: [String: NSImage] = [:]
@@ -1316,7 +1354,7 @@ private struct KeystrokesSettingsPane: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
+                    HStack(spacing: 8) {
                         HStack(alignment: .top, spacing: 10) {
                             SettingsIconBadge(
                                 symbol: "lock.shield",
@@ -1328,7 +1366,7 @@ private struct KeystrokesSettingsPane: View {
                                 Text(
                                     keystrokeMonitor.hasPermission
                                         ? "Granted — displaying keystrokes across all apps even when annotations are off. Password fields are automatically excluded."
-                                        : "Enable ScreenScribble in Device Control & Data Access (Accessibility) to display keystrokes while using other apps."
+                                        : "Requires Accessibility access. Track, grant, or reset permissions in the Permissions tab."
                                 )
                                 .font(.caption)
                                 .foregroundStyle(keystrokeMonitor.hasPermission ? Color.green : Color.orange)
@@ -1338,65 +1376,18 @@ private struct KeystrokesSettingsPane: View {
                         if keystrokeMonitor.hasPermission {
                             Image(systemName: "checkmark.seal.fill")
                                 .foregroundStyle(.green)
-                        }
-                    }
-
-                    SettingsPermissionExplanation(
-                        whyNeeded: "macOS requires Accessibility access so ScreenScribble can see which keys you press while typing in other apps (like VS Code, Terminal, or your browser) and display them in the floating HUD. Password fields are always hidden automatically.",
-                        ifNotGranted: "Show Keystrokes will not appear when you type in other apps. Annotations, Whiteboard, Camera Overlays, Virtual Screen, and Screen Recording still work normally."
-                    )
-
-                    if !keystrokeMonitor.hasPermission {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("1. Open **Device Control & Data Access…**.\n2. After an update, stale entries are cleared automatically — if toggling still does nothing, click **Reset Stale Permissions** below so macOS registers the new version.\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            HStack(spacing: 8) {
-                                Button("Device Control & Data Access…") {
-                                    keystrokeMonitor.openAccessibilitySettings()
-                                }
-                                .buttonStyle(.borderedProminent)
-
-                                Button("Reveal App") {
-                                    keystrokeMonitor.revealAppInFinder()
-                                }
-                                .buttonStyle(.bordered)
-
-                                Button("Restart App") {
-                                    state.flushPendingPersistence()
-                                    AppRelauncher.relaunch()
-                                }
-                                .buttonStyle(.bordered)
+                        } else {
+                            Button("Open Settings…") {
+                                keystrokeMonitor.openAccessibilitySettings()
                             }
-
-                            HStack(spacing: 10) {
-                                Button(isResettingPermissions ? "Resetting…" : "Reset Stale Permissions") {
-                                    isResettingPermissions = true
-                                    Task {
-                                        await keystrokeMonitor.resetStalePermissionsAndRePrompt()
-                                        isResettingPermissions = false
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(isResettingPermissions)
-                                .help("Removes stale macOS TCC entries from previous versions and registers the current build.")
-
-                                Button(didCopyResetCommand ? "Copied Command" : "Copy Terminal Reset Command") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(KeystrokeMonitor.tccResetTerminalCommand(), forType: .string)
-                                    didCopyResetCommand = true
-                                    Task { @MainActor in
-                                        try? await Task.sleep(for: .seconds(1.8))
-                                        didCopyResetCommand = false
-                                    }
-                                }
-                                .buttonStyle(.link)
-                                .font(.caption2)
-                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
+                        Button("Manage…") {
+                            onOpenPermissionsTab()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -1860,6 +1851,7 @@ private struct CameraSettingsPane: View {
 
     @Bindable var state: SessionState
     @Bindable var cameraCaptureManager: CameraCaptureManager
+    var onOpenPermissionsTab: () -> Void = {}
 
     @State private var activeSubTab: CameraPaneTab = .overview
     @State private var selectedOrientation: CameraOrientation = .landscape
@@ -2058,10 +2050,11 @@ private struct CameraSettingsPane: View {
                         Image(systemName: "checkmark.seal.fill")
                             .foregroundStyle(.green)
                     } else if cameraCaptureManager.isPermissionDenied {
-                        Button("Open Camera Settings…") {
+                        Button("Open Settings…") {
                             cameraCaptureManager.openCameraPrivacySettings()
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     } else {
                         Button("Grant Access") {
                             Task {
@@ -2069,13 +2062,14 @@ private struct CameraSettingsPane: View {
                             }
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
+                    Button("Manage…") {
+                        onOpenPermissionsTab()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-
-                SettingsPermissionExplanation(
-                    whyNeeded: "Lets ScreenScribble read live video strictly from cameras you explicitly select while Camera Overlays are turned on.",
-                    ifNotGranted: "Floating Camera Overlays will stay blank and cannot show your video feed. Annotations, Whiteboard, Keystrokes, Virtual Screen, and Screen Recording (without webcam PiP) still work normally."
-                )
             }
 
             if let error = cameraCaptureManager.lastErrorMessage, state.showCameraOverlay {
@@ -2755,8 +2749,7 @@ private struct CameraSettingsPane: View {
 private struct RecordingSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var recordingManager: ScreenRecordingManager
-    @State private var isResettingTCC = false
-    @State private var didCopyResetCommand = false
+    var onOpenPermissionsTab: () -> Void = {}
 
     private var isLocked: Bool {
         recordingManager.isRecording || recordingManager.isBusy
@@ -3048,162 +3041,57 @@ private struct RecordingSettingsPane: View {
             }
 
             Section("Permissions") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        HStack(alignment: .top, spacing: 10) {
-                            SettingsIconBadge(
-                                symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
-                                color: recordingManager.hasScreenRecordingPermission ? .green : .orange
-                            )
-                            .padding(.top, 1)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Screen & System Audio Recording")
-                                Text(
-                                    recordingManager.hasScreenRecordingPermission
-                                        ? "Granted — ready to capture your display and desktop audio."
-                                        : "Enable ScreenScribble in Screen & System Audio Recording to use built-in recording."
-                                )
-                                .font(.caption)
-                                .foregroundStyle(recordingManager.hasScreenRecordingPermission ? Color.green : Color.orange)
-                            }
-                        }
-                        Spacer()
-                        if recordingManager.hasScreenRecordingPermission {
-                            Image(systemName: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                        }
-                    }
-
-                    SettingsPermissionExplanation(
-                        whyNeeded: "macOS requires this permission so ScreenScribble's built-in recorder can capture pixels from your screen (including annotations, keystrokes, and camera overlays) and save desktop/app audio to video.",
-                        ifNotGranted: "Built-in Screen Recording cannot start. Annotations, Whiteboard, Keystrokes, Camera Overlays, and Virtual Screen (including recording with OBS) still work normally."
+                HStack(spacing: 8) {
+                    SettingsRowLabel(
+                        title: "Screen & System Audio Recording",
+                        subtitle: recordingManager.hasScreenRecordingPermission
+                            ? "Granted — ready to capture your display and desktop audio."
+                            : "Required for built-in recording. Grant or reset entries in the Permissions tab.",
+                        symbol: recordingManager.hasScreenRecordingPermission ? "checkmark.shield.fill" : "shield.lefthalf.filled",
+                        color: recordingManager.hasScreenRecordingPermission ? .green : .orange
                     )
-
-                    if !recordingManager.hasScreenRecordingPermission {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("1. Open **Screen & System Audio Recording…**.\n2. After an update, stale ad-hoc entries are cleared automatically — if toggling still does nothing, click **Reset Stale Permissions** below (or remove old entries with **-** and add via **+**).\n3. Toggle **ScreenScribble** ON, then click **Restart App**.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            HStack(spacing: 8) {
-                                Button("Screen & System Audio Recording…") {
-                                    state.hasUsedScreenRecording = true
-                                    recordingManager.openScreenRecordingSettings()
-                                }
-                                .buttonStyle(.borderedProminent)
-
-                                Button("Reveal App") {
-                                    recordingManager.revealAppInFinder()
-                                }
-                                .buttonStyle(.bordered)
-
-                                Button("Restart App") {
-                                    state.flushPendingPersistence()
-                                    AppRelauncher.relaunch()
-                                }
-                                .buttonStyle(.bordered)
-                            }
-
-                            HStack(spacing: 10) {
-                                Button(isResettingTCC ? "Resetting…" : "Reset Stale Permissions") {
-                                    state.hasUsedScreenRecording = true
-                                    isResettingTCC = true
-                                    Task {
-                                        await recordingManager.resetStaleScreenCapturePermissionAndRePrompt()
-                                        isResettingTCC = false
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(isResettingTCC)
-                                .help("Removes stale macOS ScreenCapture TCC entries from previous ad-hoc builds and registers the current version.")
-
-                                Button(didCopyResetCommand ? "Copied Command" : "Copy Terminal Reset Command") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(ScreenRecordingManager.tccResetTerminalCommand(), forType: .string)
-                                    didCopyResetCommand = true
-                                    Task { @MainActor in
-                                        try? await Task.sleep(for: .seconds(1.8))
-                                        didCopyResetCommand = false
-                                    }
-                                }
-                                .buttonStyle(.link)
-                                .font(.caption2)
-                            }
-
-                            if let resetMessage = recordingManager.lastTCCResetMessage {
-                                Text(resetMessage)
-                                    .font(.caption2)
-                                    .foregroundStyle(recordingManager.lastTCCResetSucceeded ? Color.secondary : Color.orange)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                    Spacer()
+                    if recordingManager.hasScreenRecordingPermission {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Open Settings…") {
+                            state.hasUsedScreenRecording = true
+                            recordingManager.openScreenRecordingSettings()
                         }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    let micGranted = recordingManager.microphoneAuthorizationStatus == .authorized
-                    let micDenied = recordingManager.microphoneAuthorizationStatus == .denied || recordingManager.microphoneAuthorizationStatus == .restricted
-                    HStack {
-                        SettingsRowLabel(
-                            title: "Microphone Access (Optional)",
-                            subtitle: micGranted
-                                ? "Granted — your voice will be recorded when Capture Microphone is enabled."
-                                : (micDenied
-                                   ? "Denied — enable ScreenScribble in System Settings → Privacy & Security → Microphone."
-                                   : "Prompted only if you turn on Capture Microphone and start recording."),
-                            symbol: micGranted ? "mic.fill" : "mic",
-                            color: micGranted ? .green : (micDenied ? .orange : .secondary)
-                        )
-                        Spacer()
-                        if micGranted {
-                            Image(systemName: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                        } else {
-                            Button("Open Settings…") {
-                                recordingManager.openMicrophoneSettings()
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-
-                    SettingsPermissionExplanation(
-                        whyNeeded: "Lets ScreenScribble record your voice narration alongside your screen video when Capture Microphone is turned on.",
-                        ifNotGranted: "Screen video and system audio still record normally, but your microphone / voice narration will not be captured."
-                    )
-                }
-
-                if recordingManager.hasScreenRecordingPermission {
-                    HStack {
-                        SettingsRowLabel(
-                            title: "Ad-Hoc Update Permission Reset",
-                            subtitle: "If recording still prompts or fails after updating, reset and re-grant Screen Recording.",
-                            symbol: "arrow.counterclockwise",
-                            color: .secondary
-                        )
-                        Spacer()
-                        Button(didCopyResetCommand ? "Copied" : "Copy Command") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(ScreenRecordingManager.tccResetTerminalCommand(), forType: .string)
-                            didCopyResetCommand = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(1.8))
-                                didCopyResetCommand = false
-                            }
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption2)
-
-                        Button(isResettingTCC ? "Resetting…" : "Reset Stale Entry") {
-                            isResettingTCC = true
-                            Task {
-                                await recordingManager.resetStaleScreenCapturePermissionAndRePrompt()
-                                isResettingTCC = false
-                            }
-                        }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(isResettingTCC)
+                    }
+                    Button("Manage…") {
+                        onOpenPermissionsTab()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                let micGranted = recordingManager.microphoneAuthorizationStatus == .authorized
+                let micDenied = recordingManager.microphoneAuthorizationStatus == .denied || recordingManager.microphoneAuthorizationStatus == .restricted
+                HStack(spacing: 8) {
+                    SettingsRowLabel(
+                        title: "Microphone Access (Optional)",
+                        subtitle: micGranted
+                            ? "Granted — your voice will be recorded when Capture Microphone is enabled."
+                            : (micDenied
+                               ? "Denied — manage or reset in the Permissions tab."
+                               : "Prompted when Capture Microphone is enabled or from the Permissions tab."),
+                        symbol: micGranted ? "mic.fill" : "mic",
+                        color: micGranted ? .green : (micDenied ? .orange : .secondary)
+                    )
+                    Spacer()
+                    if micGranted {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Manage…") {
+                            onOpenPermissionsTab()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -3288,6 +3176,327 @@ private struct RecordingControlsHeaderView: View {
             return "\(display) · \(res) · \(recordingManager.formattedFileSize)"
         }
         return "Toggle globally with \(state.shortcut(for: .toggleRecording).displayString). Zero CPU when idle."
+    }
+}
+
+// MARK: - Permissions & Reset Pane
+
+private struct PermissionsSettingsPane: View {
+    @Bindable var state: SessionState
+    @Bindable var permissionsManager: PermissionsManager
+    var onPresentPermissionWizard: ((PermissionWizardMode) -> Void)?
+    var onResetAllSettings: (() -> Void)?
+
+    @State private var resettingKind: AppPermissionKind?
+    @State private var didCopyAllCommand = false
+    @State private var showResetSettingsAlert = false
+    @State private var showResetPermissionsAlert = false
+    @State private var didResetSettingsBanner = false
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private func formattedDate(_ date: Date?) -> String {
+        guard let date else { return "Never" }
+        return Self.dateFormatter.string(from: date)
+    }
+
+    var body: some View {
+        Form {
+            Section("Status Overview") {
+                HStack(alignment: .center, spacing: 12) {
+                    SettingsRowLabel(
+                        title: "\(permissionsManager.grantedCount) of \(permissionsManager.totalCount) Permissions Granted",
+                        subtitle: permissionsManager.allGranted
+                            ? "All macOS privacy permissions are granted and ready."
+                            : "Grant missing permissions below or run the one-by-one guided setup wizard.",
+                        symbol: permissionsManager.allGranted ? "checkmark.shield.fill" : "shield.lefthalf.filled",
+                        color: permissionsManager.allGranted ? .green : .orange
+                    )
+                    Spacer()
+                    Button {
+                        permissionsManager.refreshAllStatuses()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                LabeledContent {
+                    Text(permissionsManager.isAdHocSigned ? "Ad-hoc (resets on update)" : "Developer signed")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    SettingsRowLabel(
+                        title: "App Signature",
+                        symbol: "signature",
+                        color: .secondary
+                    )
+                }
+
+                LabeledContent {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(formattedDate(permissionsManager.lastPermissionResetDate))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let reason = permissionsManager.lastPermissionResetReason {
+                            Text(reason)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                } label: {
+                    SettingsRowLabel(
+                        title: "Last Permission Reset",
+                        symbol: "clock.arrow.circlepath",
+                        color: .indigo
+                    )
+                }
+
+                LabeledContent {
+                    Text(formattedDate(permissionsManager.lastSettingsResetDate))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    SettingsRowLabel(
+                        title: "Last Settings Reset",
+                        symbol: "arrow.counterclockwise.circle",
+                        color: .secondary
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        showResetPermissionsAlert = true
+                    } label: {
+                        Label("Reset & Re-Add All…", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(permissionsManager.isBusy)
+
+                    Button {
+                        if let onPresentPermissionWizard {
+                            onPresentPermissionWizard(.manualReview)
+                        }
+                    } label: {
+                        Label("Open Setup Popup…", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(onPresentPermissionWizard == nil)
+
+                    Spacer()
+
+                    Button("Reveal App") {
+                        permissionsManager.revealAppInFinder()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Restart App") {
+                        state.flushPendingPersistence()
+                        AppRelauncher.relaunch()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Section("Tracked Permissions") {
+                ForEach(Array(AppPermissionKind.cycleOrder.enumerated()), id: \.element.id) { index, kind in
+                    trackedPermissionRow(step: index + 1, kind: kind)
+                }
+
+                if let summary = permissionsManager.lastResetSummary {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: permissionsManager.lastResetSucceeded ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(permissionsManager.lastResetSucceeded ? Color.secondary : Color.orange)
+                            .padding(.top, 1)
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(permissionsManager.lastResetSucceeded ? Color.secondary : Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack {
+                    Text("On every update, all four entries are automatically removed and re-added one by one in an always-on-top window.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 10)
+                    Button(didCopyAllCommand ? "Copied Command" : "Copy Terminal Reset All") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(PermissionsManager.tccResetTerminalCommand(), forType: .string)
+                        didCopyAllCommand = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.8))
+                            didCopyAllCommand = false
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+            }
+
+            Section("Reset App Settings") {
+                HStack(alignment: .center, spacing: 12) {
+                    SettingsRowLabel(
+                        title: "Reset All Settings to Defaults",
+                        subtitle: "Restores drawing tools, whiteboard palettes, keystroke HUD, camera selections & captions, virtual screen, recording, display, and shortcut preferences. Saved .wb files and recordings are untouched.",
+                        symbol: "trash",
+                        color: .red
+                    )
+                    Spacer()
+                    Button("Reset Settings…", role: .destructive) {
+                        showResetSettingsAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                }
+
+                if didResetSettingsBanner {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text("All app settings have been restored to factory defaults.")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .alert("Reset & Re-Add All Permissions?", isPresented: $showResetPermissionsAlert) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset & Cycle All", role: .destructive) {
+                if let onPresentPermissionWizard {
+                    onPresentPermissionWizard(.manualResetAndCycle)
+                } else {
+                    Task {
+                        await permissionsManager.resetAllAndCyclePermissions(reason: "Manual reset from Settings")
+                    }
+                }
+            }
+        } message: {
+            Text("This removes ScreenScribble's existing entries for Accessibility, Screen Recording, Camera, and Microphone, then cycles through adding each one back in an always-on-top window. You will need to restart ScreenScribble after re-granting Screen Recording.")
+        }
+        .alert("Reset All Settings to Defaults?", isPresented: $showResetSettingsAlert) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset Settings", role: .destructive) {
+                if let onResetAllSettings {
+                    onResetAllSettings()
+                } else {
+                    state.resetAllSettingsToDefaults()
+                    permissionsManager.recordSettingsReset()
+                }
+                didResetSettingsBanner = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(3.0))
+                    didResetSettingsBanner = false
+                }
+            }
+        } message: {
+            Text("All ScreenScribble preferences, camera selections/captions, palettes, and custom shortcuts will revert to defaults. Your saved whiteboards and recorded videos will not be deleted.")
+        }
+        .onAppear {
+            permissionsManager.refreshAllStatuses()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permissionsManager.refreshAllStatuses()
+        }
+        .task(id: permissionsManager.allGranted) {
+            guard !permissionsManager.allGranted else { return }
+            while !Task.isCancelled && !permissionsManager.allGranted {
+                try? await Task.sleep(for: .seconds(1.0))
+                permissionsManager.refreshAllStatuses()
+            }
+        }
+    }
+
+    private func trackedPermissionRow(step: Int, kind: AppPermissionKind) -> some View {
+        let status = permissionsManager.status(for: kind)
+        let isResettingThis = (resettingKind == kind)
+        let statusColor: Color = status.isGranted ? .green : (status == .notDetermined ? .secondary : .orange)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                SettingsIconBadge(
+                    symbol: kind.symbolName,
+                    color: status.isGranted ? .green : kind.accentColor
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("\(step). \(kind.title)")
+                            .fontWeight(.medium)
+                        Text(status.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(statusColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(statusColor.opacity(0.14), in: Capsule())
+                        if kind.requiresRestartAfterGrant && !status.isGranted {
+                            Text("Restart required")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                    }
+                    Text(kind.featureSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                if !status.isGranted {
+                    if !kind.requiresSystemSettingsToggle && status == .notDetermined {
+                        Button("Allow…") {
+                            Task {
+                                _ = await permissionsManager.requestPermission(kind)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(permissionsManager.isBusy || isResettingThis)
+                    } else {
+                        Button("Open Settings…") {
+                            if kind == .screenRecording {
+                                state.hasUsedScreenRecording = true
+                            }
+                            permissionsManager.openSystemSettings(for: kind, triggerRegistration: kind.requiresSystemSettingsToggle)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                } else {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                }
+
+                Button(isResettingThis ? "Resetting…" : "Reset") {
+                    resettingKind = kind
+                    Task {
+                        _ = await permissionsManager.resetPermission(kind, rePrompt: true)
+                        resettingKind = nil
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(permissionsManager.isBusy || isResettingThis)
+                .help("Removes ScreenScribble's \(kind.shortTitle) entry and re-registers the current build.")
+            }
+
+            SettingsPermissionExplanation(
+                whyNeeded: kind.whyNeeded,
+                ifNotGranted: kind.ifNotGranted
+            )
+        }
+        .padding(.vertical, 2)
     }
 }
 

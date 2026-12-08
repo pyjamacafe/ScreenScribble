@@ -345,6 +345,7 @@ final class CameraCaptureManager {
         case .authorized:
             return true
         case .notDetermined:
+            PermissionsManager.activateAppForPermissionPrompt()
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             refreshAuthorizationStatus()
             if granted {
