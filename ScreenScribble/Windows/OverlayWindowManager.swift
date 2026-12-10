@@ -616,7 +616,7 @@ final class OverlayWindowManager {
             if window is CanvasPanel || window is BoardBackdropPanel || window is KeystrokeHUDPanel || window is CameraOverlayPanel || window is ToolbarPanel {
                 continue
             }
-            if window.styleMask.contains(.titled), window.windowNumber > 0 {
+            if (window is RecordingStatusHUDPanel || window.styleMask.contains(.titled)), window.windowNumber > 0 {
                 excluded.insert(CGWindowID(window.windowNumber))
             }
         }

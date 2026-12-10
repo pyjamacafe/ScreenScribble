@@ -256,7 +256,7 @@ final class AppController {
         if recordingManager.isRecording || recordingManager.isBusy {
             let task = Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.recordingManager.stopRecording()
+                await self.recordingManager.stopRecording(showFeedbackPill: false)
                 self.virtualDisplayManager.disable()
                 self.hasCompletedTerminationPreparation = true
                 self.terminationPreparationTask = nil
@@ -288,7 +288,7 @@ final class AppController {
                     sender.reply(toApplicationShouldTerminate: true)
                     return
                 }
-                await self.recordingManager.stopRecording()
+                await self.recordingManager.stopRecording(showFeedbackPill: false)
                 self.virtualDisplayManager.disable()
                 self.hasCompletedTerminationPreparation = true
                 self.terminationPreparationTask = nil

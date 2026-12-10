@@ -10,6 +10,7 @@ import Observation
 import os
 @preconcurrency import ScreenCaptureKit
 import Security
+import SwiftUI
 import VideoToolbox
 
 // MARK: - Microphone Input Volume Preparation (CoreAudio)
@@ -1488,6 +1489,271 @@ private final class RecordingStreamBridge: NSObject, SCStreamDelegate, SCStreamO
     }
 }
 
+// MARK: - Recording Start/Stop Status Pill HUD (Excluded from Capture)
+
+enum RecordingStatusPillEvent: Equatable, Sendable {
+    case started
+    case stopped
+
+    var message: String {
+        switch self {
+        case .started: return "Recording Started"
+        case .stopped: return "Recording Stopped"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .started: return "record.circle.fill"
+        case .stopped: return "stop.circle.fill"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .started: return .red
+        case .stopped: return .secondary
+        }
+    }
+}
+
+@MainActor
+@Observable
+private final class RecordingStatusPillModel {
+    var event: RecordingStatusPillEvent = .started
+}
+
+/// Click-through, non-activating, transparent Liquid Glass pill panel shown briefly when recording
+/// starts or stops. Explicitly excluded from screen capture via both `sharingType = .none` and
+/// `SCContentFilter(display:excludingWindows:)`.
+final class RecordingStatusHUDPanel: NSPanel {
+    nonisolated static let panelLevel = NSWindow.Level(rawValue: CanvasPanel.floatingOverlayLevel.rawValue + 1)
+
+    fileprivate init(model: RecordingStatusPillModel) {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 68),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        level = Self.panelLevel
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        sharingType = .none
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        isMovable = false
+        ignoresMouseEvents = true
+        alphaValue = 0
+
+        contentView = NSHostingView(rootView: RecordingStatusHUDView(model: model))
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private struct RecordingStatusHUDView: View {
+    @Bindable var model: RecordingStatusPillModel
+
+    var body: some View {
+        ZStack(alignment: .center) {
+            Color.clear
+
+            HStack(spacing: 9) {
+                Image(systemName: model.event.symbolName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(model.event.accentColor)
+                Text(model.event.message)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .glassEffect(.regular, in: Capsule())
+            .padding(10)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+}
+
+/// Manages the fading transparent start/stop status pill with zero blocking delay and 0% idle CPU/GPU.
+@MainActor
+final class RecordingStatusHUDController {
+    static let peakAlpha: CGFloat = 0.86
+    static let defaultFadeInDuration: TimeInterval = 0.16
+    static let defaultHoldDuration: TimeInterval = 1.15
+    static let defaultFadeOutDuration: TimeInterval = 0.55
+
+    private let model = RecordingStatusPillModel()
+    private(set) var panel: RecordingStatusHUDPanel?
+    private(set) var currentEvent: RecordingStatusPillEvent?
+    private(set) var isShowing: Bool = false
+
+    private let fadeInDuration: TimeInterval
+    private let holdDuration: TimeInterval
+    private let fadeOutDuration: TimeInterval
+
+    private var presentationGeneration: UInt64 = 0
+    private var lifecycleTask: Task<Void, Never>?
+
+    init(
+        fadeInDuration: TimeInterval = RecordingStatusHUDController.defaultFadeInDuration,
+        holdDuration: TimeInterval = RecordingStatusHUDController.defaultHoldDuration,
+        fadeOutDuration: TimeInterval = RecordingStatusHUDController.defaultFadeOutDuration
+    ) {
+        self.fadeInDuration = fadeInDuration
+        self.holdDuration = holdDuration
+        self.fadeOutDuration = fadeOutDuration
+    }
+
+    isolated deinit {
+        lifecycleTask?.cancel()
+        panel?.orderOut(nil)
+    }
+
+    /// Pre-creates the `defer: false` panel (while remaining hidden) so its persistent `CGWindowID`
+    /// is available for `SCContentFilter` exclusion before capture starts.
+    @discardableResult
+    func prepareWindowForCaptureExclusion() -> RecordingStatusHUDPanel {
+        if let panel {
+            return panel
+        }
+        let created = RecordingStatusHUDPanel(model: model)
+        panel = created
+        return created
+    }
+
+    func excludedWindowNumbers() -> Set<CGWindowID> {
+        guard let num = panel?.windowNumber, num > 0 else { return [] }
+        return [CGWindowID(num)]
+    }
+
+    /// Non-blocking fire-and-forget presentation of the fading transparent pill.
+    func show(_ event: RecordingStatusPillEvent, targetDisplayID: CGDirectDisplayID?) {
+        presentationGeneration &+= 1
+        let expectedGen = presentationGeneration
+        lifecycleTask?.cancel()
+        lifecycleTask = nil
+
+        model.event = event
+        currentEvent = event
+        isShowing = true
+
+        let hudPanel = prepareWindowForCaptureExclusion()
+        hudPanel.sharingType = .none
+
+        if let screen = Self.resolveScreen(for: targetDisplayID) {
+            let targetFrame = Self.pillPanelFrame(for: screen.visibleFrame)
+            if hudPanel.frame != targetFrame {
+                hudPanel.setFrame(targetFrame, display: true)
+            }
+        }
+
+        let wasVisible = hudPanel.isVisible
+        if !wasVisible {
+            hudPanel.alphaValue = 0
+            hudPanel.orderFrontRegardless()
+        }
+
+        let inDuration = max(0, fadeInDuration)
+        if inDuration > 0 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = inDuration
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.allowsImplicitAnimation = true
+                hudPanel.animator().alphaValue = Self.peakAlpha
+            }
+        } else {
+            hudPanel.alphaValue = Self.peakAlpha
+        }
+
+        let hold = max(0, holdDuration)
+        let outDuration = max(0, fadeOutDuration)
+        lifecycleTask = Task { @MainActor [weak self] in
+            if hold > 0 {
+                try? await Task.sleep(for: .seconds(hold))
+            }
+            guard !Task.isCancelled, let self, self.presentationGeneration == expectedGen else { return }
+            self.beginFadeOut(generation: expectedGen, duration: outDuration)
+        }
+    }
+
+    func dismissImmediately() {
+        presentationGeneration &+= 1
+        lifecycleTask?.cancel()
+        lifecycleTask = nil
+        isShowing = false
+        panel?.alphaValue = 0
+        panel?.orderOut(nil)
+    }
+
+    private func beginFadeOut(generation expectedGen: UInt64, duration: TimeInterval) {
+        guard presentationGeneration == expectedGen, let hudPanel = panel else { return }
+        if duration > 0 {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = duration
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ctx.allowsImplicitAnimation = true
+                hudPanel.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.presentationGeneration == expectedGen else { return }
+                    self.isShowing = false
+                    self.panel?.orderOut(nil)
+                }
+            })
+        } else {
+            hudPanel.alphaValue = 0
+            isShowing = false
+            hudPanel.orderOut(nil)
+        }
+    }
+
+    static func resolveScreen(
+        for targetDisplayID: CGDirectDisplayID?,
+        screens: [NSScreen] = NSScreen.screens,
+        cursorPoint: NSPoint = NSEvent.mouseLocation,
+        mainScreen: NSScreen? = NSScreen.main
+    ) -> NSScreen? {
+        if let targetDisplayID {
+            if let exact = screens.first(where: { DisplayInfo.displayID(for: $0) == targetDisplayID }) {
+                return exact
+            }
+            let primary = CGDisplayPrimaryDisplay(targetDisplayID)
+            if let mirrored = screens.first(where: { screen in
+                let id = DisplayInfo.displayID(for: screen)
+                return id == primary
+                    || CGDisplayPrimaryDisplay(id) == targetDisplayID
+                    || CGDisplayMirrorsDisplay(id) == targetDisplayID
+            }) {
+                return mirrored
+            }
+        }
+        if let cursorScreen = screens.first(where: { NSMouseInRect(cursorPoint, $0.frame, false) }) {
+            return cursorScreen
+        }
+        return mainScreen ?? screens.first
+    }
+
+    nonisolated static func pillPanelFrame(
+        for visibleFrame: NSRect,
+        panelSize: NSSize = NSSize(width: 340, height: 68),
+        topMargin: CGFloat = 22
+    ) -> NSRect {
+        let width = min(panelSize.width, max(220, visibleFrame.width - 32))
+        let height = min(panelSize.height, max(52, visibleFrame.height - 32))
+        let x = round(visibleFrame.midX - width * 0.5)
+        let y = round(max(visibleFrame.minY + 12, visibleFrame.maxY - height - topMargin))
+        return NSRect(x: x, y: y, width: round(width), height: round(height))
+    }
+}
+
 // MARK: - ScreenRecordingManager
 
 /// Lightweight, zero-idle-CPU native screen recorder powered by `ScreenCaptureKit` (`SCStreamOutput`)
@@ -1519,7 +1785,9 @@ final class ScreenRecordingManager {
     @ObservationIgnored private var autoVirtualDisplayGeneration: UInt64?
     @ObservationIgnored private var virtualDisplayManagerRef: VirtualDisplayManager?
     @ObservationIgnored private var currentRecordingURL: URL?
+    @ObservationIgnored private var activeTargetDisplayID: CGDirectDisplayID?
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored let statusHUDController = RecordingStatusHUDController()
 
     var isRecording: Bool { state.isRecording }
     var isBusy: Bool { state.isBusy }
@@ -1542,6 +1810,7 @@ final class ScreenRecordingManager {
     isolated deinit {
         elapsedTask?.cancel()
         microphoneDiscoveryTask?.cancel()
+        statusHUDController.dismissImmediately()
     }
 
     // MARK: - Permissions & Device Discovery
@@ -1817,10 +2086,15 @@ final class ScreenRecordingManager {
             }
         }
 
-        // 4. Query shareable displays & windows.
+        // 4. Pre-allocate the hidden start/stop status pill window so its persistent CGWindowID is
+        //    included in SCShareableContent and excluded from SCContentFilter starting at frame 0.
+        statusHUDController.prepareWindowForCaptureExclusion()
+
+        // Query shareable displays & windows (including off-screen app windows so hidden UI chrome
+        // like the toolbar or fading status pill is excluded immediately if shown mid-recording).
         let shareableContent: SCShareableContent
         do {
-            shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             hasScreenRecordingPermission = true
         } catch {
             guard self.sessionGeneration == expectedGen, self.state == .starting else {
@@ -1948,9 +2222,9 @@ final class ScreenRecordingManager {
             return
         }
 
-        // 9. Build SCContentFilter excluding ScreenScribble UI chrome (Toolbar, Settings, etc.)
+        // 9. Build SCContentFilter excluding ScreenScribble UI chrome (Toolbar, Settings, Status Pill, etc.)
         //    while keeping CanvasPanel, BoardBackdropPanel, KeystrokeHUDPanel, and CameraOverlayPanel visible.
-        let excludedIDs = excludedWindowNumbers()
+        let excludedIDs = excludedWindowNumbers().union(statusHUDController.excludedWindowNumbers())
         let excludedSCWindows = Self.filterExcludedWindows(
             from: shareableContent.windows,
             excludedWindowNumbers: excludedIDs
@@ -2013,6 +2287,7 @@ final class ScreenRecordingManager {
         self.assetWriter = writer
         self.streamBridge = bridge
         self.stream = newStream
+        self.activeTargetDisplayID = targetDisplay.displayID
         self.activeDisplayName = Self.displayName(for: targetDisplay.displayID, virtualDisplayManager: virtualDisplayManager)
         let bitLabel = encodingSpec.is10BitActive ? "10-bit" : "8-bit"
         self.activeResolutionLabel = "\(pixelSize.label) @ \(configuration.frameRate.framesPerSecond) fps · \(configuration.colorProfile.shortTitle) \(bitLabel)"
@@ -2028,10 +2303,13 @@ final class ScreenRecordingManager {
         elapsedSeconds = 0
         recordedFileSizeBytes = 0
         startElapsedTimer(outputURL: outputURL, generation: expectedGen)
+        statusHUDController.show(.started, targetDisplayID: targetDisplay.displayID)
     }
 
-    func stopRecording() async {
+    func stopRecording(showFeedbackPill: Bool = true) async {
         guard isRecording || state == .starting else { return }
+        let wasActivelyRecording = isRecording
+        let stoppedDisplayID = activeTargetDisplayID
         sessionGeneration &+= 1
         guard let activeStream = stream else {
             cleanupSession(resetToIdle: true)
@@ -2046,6 +2324,11 @@ final class ScreenRecordingManager {
             try await activeStream.stopCapture()
         } catch {
             DiagnosticLogger.shared.log("recording", "stopCaptureWarning", details: error.localizedDescription)
+        }
+
+        // Capture has stopped immediately; show the fading transparent pill without blocking file flush.
+        if showFeedbackPill && wasActivelyRecording {
+            statusHUDController.show(.stopped, targetDisplayID: stoppedDisplayID)
         }
 
         let writerRef = assetWriter
@@ -2107,9 +2390,15 @@ final class ScreenRecordingManager {
 
     private func handleStreamDidStop(error: Error?, generation expectedGen: UInt64) async {
         guard sessionGeneration == expectedGen, (isRecording || state == .starting) else { return }
+        let wasActivelyRecording = isRecording
+        let stoppedDisplayID = activeTargetDisplayID
         sessionGeneration &+= 1
         state = .stopping
         stopElapsedTimer()
+
+        if wasActivelyRecording {
+            statusHUDController.show(.stopped, targetDisplayID: stoppedDisplayID)
+        }
 
         if let error {
             let message = "Recording stopped: \(error.localizedDescription)"
@@ -2185,6 +2474,7 @@ final class ScreenRecordingManager {
         assetWriter = nil
         streamBridge = nil
         currentRecordingURL = nil
+        activeTargetDisplayID = nil
         activeDisplayName = nil
         activeResolutionLabel = nil
         elapsedSeconds = 0

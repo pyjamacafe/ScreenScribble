@@ -627,6 +627,81 @@ struct ScreenRecordingTests {
         }
     }
 
+    @Test @MainActor func `recording status pill panel is transparent, non-activating, and excluded from capture`() {
+        #expect(RecordingStatusPillEvent.started.message == "Recording Started")
+        #expect(RecordingStatusPillEvent.stopped.message == "Recording Stopped")
+        #expect(NSImage(systemSymbolName: RecordingStatusPillEvent.started.symbolName, accessibilityDescription: nil) != nil)
+        #expect(NSImage(systemSymbolName: RecordingStatusPillEvent.stopped.symbolName, accessibilityDescription: nil) != nil)
+
+        let hud = RecordingStatusHUDController(fadeInDuration: 0, holdDuration: 0.05, fadeOutDuration: 0)
+        defer { hud.dismissImmediately() }
+
+        let panel = hud.prepareWindowForCaptureExclusion()
+        #expect(panel.sharingType == .none)
+        #expect(panel.ignoresMouseEvents == true)
+        #expect(panel.isOpaque == false)
+        #expect(panel.backgroundColor == .clear)
+        #expect(panel.hasShadow == false)
+        #expect(panel.canBecomeKey == false)
+        #expect(panel.canBecomeMain == false)
+        #expect(panel.level.rawValue > CanvasPanel.floatingOverlayLevel.rawValue)
+        #expect(panel.collectionBehavior.contains(.canJoinAllSpaces))
+        #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        #expect(panel.collectionBehavior.contains(.stationary))
+        #expect(panel.collectionBehavior.contains(.ignoresCycle))
+        #expect(panel.windowNumber > 0)
+        #expect(panel.isVisible == false)
+
+        let windowID = CGWindowID(panel.windowNumber)
+        #expect(hud.excludedWindowNumbers().contains(windowID))
+
+        let suiteName = "com.screenscribble.tests.statuspill.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        let windowManager = OverlayWindowManager(state: state)
+        #expect(windowManager.recordingExcludedWindowNumbers().contains(windowID))
+    }
+
+    @Test func `recording status pill positions cleanly at top-center of display`() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let frame = RecordingStatusHUDController.pillPanelFrame(for: visible)
+        #expect(frame.width == 340)
+        #expect(frame.height == 68)
+        #expect(frame.midX == visible.midX)
+        #expect(frame.maxY == visible.maxY - 22)
+
+        let narrow = NSRect(x: 100, y: 50, width: 300, height: 120)
+        let clamped = RecordingStatusHUDController.pillPanelFrame(for: narrow)
+        #expect(clamped.width == 268)
+        #expect(clamped.minX >= narrow.minX)
+        #expect(clamped.maxX <= narrow.maxX)
+        #expect(clamped.minY >= narrow.minY)
+    }
+
+    @Test @MainActor func `recording status pill shows immediately on start and stop, handles rapid toggle, and fades out`() async {
+        let hud = RecordingStatusHUDController(fadeInDuration: 0, holdDuration: 0.05, fadeOutDuration: 0)
+        defer { hud.dismissImmediately() }
+
+        hud.show(.started, targetDisplayID: nil)
+        #expect(hud.isShowing == true)
+        #expect(hud.currentEvent == .started)
+        #expect(hud.panel?.sharingType == NSWindow.SharingType.none)
+        #expect(hud.panel?.alphaValue == RecordingStatusHUDController.peakAlpha)
+        #expect(RecordingStatusHUDController.peakAlpha < 1.0)
+
+        // Rapid stop replaces start immediately without leaving stale state.
+        hud.show(.stopped, targetDisplayID: nil)
+        #expect(hud.isShowing == true)
+        #expect(hud.currentEvent == .stopped)
+        #expect(hud.panel?.alphaValue == RecordingStatusHUDController.peakAlpha)
+
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(hud.isShowing == false)
+        #expect(hud.panel?.alphaValue == 0)
+        #expect(hud.panel?.isVisible == false)
+    }
+
     private func makeMonoFloatAudioSampleBuffer(
         sampleRate: Double,
         frameCount: Int,
