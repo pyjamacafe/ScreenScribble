@@ -118,9 +118,11 @@ final class OverlayWindowManager {
             guard let self else { return }
             if let cameraID {
                 self.cameraOverlayPanels[cameraID]?.clearTuckState()
+                self.cameraOverlayPanels[cameraID]?.clearFullScreenState()
             } else {
                 for panel in self.cameraOverlayPanels.values {
                     panel.clearTuckState()
+                    panel.clearFullScreenState()
                 }
             }
             self.updateCameraPanelPlacement(for: cameraID, animated: animated)
@@ -833,6 +835,12 @@ final class OverlayWindowManager {
                 created.onContextMenuAction = { [weak self] action in
                     self?.handleCameraContextMenuAction(action, for: cameraID)
                 }
+                created.onToggleFullScreen = { [weak self] in
+                    self?.toggleCameraFullScreen(for: cameraID, animated: true)
+                }
+                created.onShiftOptionClickTuck = { [weak self] in
+                    self?.tuckCameraToNearestEdge(for: cameraID, animated: true)
+                }
                 created.onTuckStateChanged = { [weak self] _ in
                     self?.evaluateCameraHoverState()
                 }
@@ -898,6 +906,15 @@ final class OverlayWindowManager {
             }
 
             panel.apply(profile: profile)
+            if !profile.optionDoubleClickFullScreen && panel.isFullScreen {
+                let fallbackScreen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
+                panel.exitFullScreen(
+                    fallbackVisibleFrame: fallbackScreen?.visibleFrame,
+                    expectedSize: profile.overlaySize,
+                    animated: true
+                )
+                needsHoverSync = true
+            }
             panel.updateWindowLevel(
                 hoverBehavior: profile.hoverBehavior,
                 isOverlayVisible: state.isOverlayVisible,
@@ -951,6 +968,11 @@ final class OverlayWindowManager {
             }
 
             guard let screen = targetScreen else { continue }
+
+            if panel.isFullScreen {
+                panel.updateFrame(screen.frame, animated: animated)
+                continue
+            }
 
             if let tuckedEdge = panel.tuckedEdge {
                 let tuckedTarget = tuckedEdge.tuckedFrame(
@@ -1169,22 +1191,101 @@ final class OverlayWindowManager {
         }
     }
 
+    private func tuckCameraToNearestEdge(for cameraID: String, animated: Bool) {
+        guard let panel = cameraOverlayPanels[cameraID], !panel.isTucked else { return }
+        let profile = state.profile(for: cameraID)
+        guard profile.shiftOptionClickToTuck else { return }
+
+        let referenceFrame = panel.isFullScreen ? (panel.preFullScreenFrame ?? panel.frame) : panel.frame
+        let center = NSPoint(x: referenceFrame.midX, y: referenceFrame.midY)
+        let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) })
+            ?? panel.screen
+            ?? preferredEnabledScreen()
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let targetScreen else { return }
+
+        if panel.isFullScreen {
+            panel.exitFullScreen(
+                fallbackVisibleFrame: targetScreen.visibleFrame,
+                expectedSize: profile.overlaySize,
+                animated: false
+            )
+        }
+
+        let fallbackEdge = profile.preferredTuckEdge(in: targetScreen.visibleFrame)
+        let edge = CameraTuckEdge.nearestTuckEdge(
+            for: panel.frame,
+            in: targetScreen.visibleFrame,
+            fallback: fallbackEdge
+        )
+        panel.tuck(to: edge, in: targetScreen.visibleFrame, animated: animated)
+    }
+
+    private func toggleCameraFullScreen(for cameraID: String, animated: Bool) {
+        guard let panel = cameraOverlayPanels[cameraID] else { return }
+        let profile = state.profile(for: cameraID)
+
+        if panel.isFullScreen {
+            let fallbackScreen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
+            panel.exitFullScreen(
+                fallbackVisibleFrame: fallbackScreen?.visibleFrame,
+                expectedSize: profile.overlaySize,
+                animated: animated
+            )
+        } else {
+            guard profile.optionDoubleClickFullScreen, !panel.isTucked else { return }
+            // Exit full-screen on any other active camera so two full-screen feeds never stack.
+            for (otherID, otherPanel) in cameraOverlayPanels where otherID != cameraID && otherPanel.isFullScreen {
+                let otherProfile = state.profile(for: otherID)
+                let otherScreen = otherPanel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
+                otherPanel.exitFullScreen(
+                    fallbackVisibleFrame: otherScreen?.visibleFrame,
+                    expectedSize: otherProfile.overlaySize,
+                    animated: animated
+                )
+            }
+            let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+            let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) })
+                ?? panel.screen
+                ?? preferredEnabledScreen()
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            guard let targetScreen else { return }
+            panel.enterFullScreen(in: targetScreen.frame, animated: animated)
+        }
+        evaluateCameraHoverState()
+    }
+
     private func handleCameraContextMenuAction(_ action: CameraContextMenuAction, for cameraID: String) {
         switch action {
         case .cycleCorner:
             cameraOverlayPanels[cameraID]?.clearTuckState()
+            cameraOverlayPanels[cameraID]?.clearFullScreenState()
             state.cycleCameraPosition(for: cameraID)
         case .snapTo(let position):
             cameraOverlayPanels[cameraID]?.clearTuckState()
+            cameraOverlayPanels[cameraID]?.clearFullScreenState()
             state.snapCamera(cameraID, to: position)
         case .tuck(let edge):
             guard let panel = cameraOverlayPanels[cameraID] else { return }
+            if panel.isFullScreen {
+                let profile = state.profile(for: cameraID)
+                let fallbackScreen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
+                panel.exitFullScreen(
+                    fallbackVisibleFrame: fallbackScreen?.visibleFrame,
+                    expectedSize: profile.overlaySize,
+                    animated: false
+                )
+            }
             let screen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
             if let screen {
                 panel.tuck(to: edge, in: screen.visibleFrame, animated: true)
             }
         case .untuck:
             cameraOverlayPanels[cameraID]?.untuck(animated: true)
+        case .toggleFullScreen:
+            toggleCameraFullScreen(for: cameraID, animated: true)
         case .setEdgeStyle(let style):
             var profile = state.profile(for: cameraID)
             profile.edgeStyle = style

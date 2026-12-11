@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import XCTest
 @testable import ScreenScribble
 
@@ -658,5 +659,233 @@ final class CameraOverlayTests: XCTestCase {
         for item in selectedCamSubmenu?.items ?? [] where !item.isSeparatorItem {
             XCTAssertNotNil(item.image, "Missing SF Symbol on \(item.title)")
         }
+    }
+
+    @MainActor
+    func testOptionDoubleClickFullScreenSettingPersistenceAndLegacyDecoding() throws {
+        let suiteName = "com.screenscribble.tests.camfullscreen.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        var profile = state.profile(for: "cam-fs")
+        XCTAssertFalse(profile.optionDoubleClickFullScreen)
+
+        profile.optionDoubleClickFullScreen = true
+        state.setProfile(profile, for: "cam-fs")
+
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertTrue(reloaded.profile(for: "cam-fs").optionDoubleClickFullScreen)
+        XCTAssertTrue(reloaded.profile(for: "cam-fs").clamped().optionDoubleClickFullScreen)
+
+        // Legacy JSON missing `optionDoubleClickFullScreen` decodes cleanly to false.
+        let legacyJSON = #"{"aspectRatio":"ratio16x9","shape":"circle","width":260}"#
+        let decoded = try JSONDecoder().decode(CameraDeviceProfile.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decoded.optionDoubleClickFullScreen)
+
+        // SF Symbol used in Settings & menu bar exists on macOS.
+        XCTAssertNotNil(NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: nil))
+    }
+
+    func testOptionDoubleClickFullScreenGestureDecisionTruthTable() {
+        // Requires Option held + double click + untucked + feature enabled to enter.
+        XCTAssertTrue(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 2, optionHeld: true, isTucked: false, isFullScreen: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 2, optionHeld: true, isTucked: false, isFullScreen: false, featureEnabled: false
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 1, optionHeld: true, isTucked: false, isFullScreen: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 2, optionHeld: false, isTucked: false, isFullScreen: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 2, optionHeld: true, isTucked: true, isFullScreen: false, featureEnabled: true
+        ))
+        // Exiting full-screen via Option + double-click is always allowed even if toggle is later off.
+        XCTAssertTrue(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 2, optionHeld: true, isTucked: false, isFullScreen: true, featureEnabled: false
+        ))
+        // Holding Shift + Option does not trigger full-screen (reserved for Shift + Option + Click tuck).
+        XCTAssertFalse(CameraOverlayContentView.shouldToggleFullScreen(
+            clickCount: 2, optionHeld: true, shiftHeld: true, isTucked: false, isFullScreen: false, featureEnabled: true
+        ))
+    }
+
+    @MainActor
+    func testShiftOptionClickToTuckPersistenceGestureAndNearestEdge() throws {
+        let suiteName = "com.screenscribble.tests.camshifttuck.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        var profile = state.profile(for: "cam-tuck")
+        XCTAssertFalse(profile.shiftOptionClickToTuck)
+
+        profile.shiftOptionClickToTuck = true
+        state.setProfile(profile, for: "cam-tuck")
+
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertTrue(reloaded.profile(for: "cam-tuck").shiftOptionClickToTuck)
+        XCTAssertTrue(reloaded.profile(for: "cam-tuck").clamped().shiftOptionClickToTuck)
+
+        let legacyJSON = #"{"aspectRatio":"ratio4x3","shape":"roundedRect","width":280}"#
+        let decoded = try JSONDecoder().decode(CameraDeviceProfile.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decoded.shiftOptionClickToTuck)
+
+        XCTAssertNotNil(NSImage(systemSymbolName: "arrow.right.to.line", accessibilityDescription: nil))
+
+        // Gesture truth table: requires Shift + Option + single-click + untucked + enabled.
+        XCTAssertTrue(CameraOverlayContentView.shouldTuckOnShiftOptionClick(
+            clickCount: 1, modifierFlags: [.shift, .option], isTucked: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldTuckOnShiftOptionClick(
+            clickCount: 1, modifierFlags: [.shift, .option], isTucked: false, featureEnabled: false
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldTuckOnShiftOptionClick(
+            clickCount: 1, modifierFlags: [.option], isTucked: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldTuckOnShiftOptionClick(
+            clickCount: 1, modifierFlags: [.shift], isTucked: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldTuckOnShiftOptionClick(
+            clickCount: 2, modifierFlags: [.shift, .option], isTucked: false, featureEnabled: true
+        ))
+        XCTAssertFalse(CameraOverlayContentView.shouldTuckOnShiftOptionClick(
+            clickCount: 1, modifierFlags: [.shift, .option], isTucked: true, featureEnabled: true
+        ))
+
+        // Nearest-edge selection picks left half -> .left, right half -> .right, exact center -> fallback.
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let leftRect = NSRect(x: 120, y: 200, width: 280, height: 210)
+        let rightRect = NSRect(x: 1040, y: 200, width: 280, height: 210)
+        let centerRect = NSRect(x: 580, y: 200, width: 280, height: 210)
+        XCTAssertEqual(CameraTuckEdge.nearestTuckEdge(for: leftRect, in: visible, fallback: .right), .left)
+        XCTAssertEqual(CameraTuckEdge.nearestTuckEdge(for: rightRect, in: visible, fallback: .left), .right)
+        XCTAssertEqual(CameraTuckEdge.nearestTuckEdge(for: centerRect, in: visible, fallback: .right), .right)
+        XCTAssertEqual(CameraTuckEdge.nearestTuckEdge(for: centerRect, in: visible, fallback: .left), .left)
+
+        // Dispatching a real Shift + Option + mouseDown invokes onShiftOptionClickTuck and never enters drag.
+        let session = AVCaptureSession()
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-tuck-event",
+            cameraName: "Desk Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.close()
+        }
+        var tuckTriggeredCount = 0
+        panel.onShiftOptionClickTuck = { tuckTriggeredCount += 1 }
+
+        let shiftOptionDown = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [.shift, .option],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.overlayContentView.mouseDown(with: shiftOptionDown)
+        XCTAssertEqual(tuckTriggeredCount, 1)
+        XCTAssertFalse(panel.isDragging)
+    }
+
+    @MainActor
+    func testCameraOverlayPanelEnterExitFullScreenLayoutShadowHoverAndContextMenu() {
+        let session = AVCaptureSession()
+        var profile = CameraDeviceProfile.default
+        profile.shape = .circle
+        profile.edgeStyle = .clean
+        profile.width = 260
+        profile.hoverBehavior = .fadeAndBlur
+        profile.hoverOpacity = 0.15
+        profile.optionDoubleClickFullScreen = false
+        profile.caption = CameraCaptionStyle(text: "Host", fontSize: 16, isBold: true)
+
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-fs-panel",
+            cameraName: "Desk Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.close()
+        }
+
+        let initialFrame = NSRect(x: 900, y: 80, width: profile.overlaySize.width, height: profile.overlaySize.height)
+        panel.setFrame(initialFrame, display: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(panel.isFullScreen)
+        XCTAssertTrue(panel.hasShadow)
+        XCTAssertTrue(panel.overlayContentView.acceptsFirstMouse(for: nil))
+
+        // Context menu hides "Enter Full Screen" when toggle is off.
+        let dummyEvent = NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: .zero,
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        let disabledMenuTitles = panel.overlayContentView.menu(for: dummyEvent)?.items.map(\.title) ?? []
+        XCTAssertFalse(disabledMenuTitles.contains("Enter Full Screen"))
+        XCTAssertFalse(disabledMenuTitles.contains("Exit Full Screen"))
+
+        // Enable toggle -> context menu exposes "Enter Full Screen".
+        profile.optionDoubleClickFullScreen = true
+        panel.apply(profile: profile)
+        let enabledMenuTitles = panel.overlayContentView.menu(for: dummyEvent)?.items.map(\.title) ?? []
+        XCTAssertTrue(enabledMenuTitles.contains("Enter Full Screen"))
+
+        // Enter full-screen: full-bleed video fills screen, caption overlays at bottom-center, no shadow, no hover fade.
+        let screenFrame = NSRect(x: 0, y: 0, width: 1280, height: 720)
+        panel.enterFullScreen(in: screenFrame, animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(panel.isFullScreen)
+        XCTAssertEqual(panel.frame, screenFrame)
+        XCTAssertEqual(panel.preFullScreenFrame, initialFrame)
+        XCTAssertFalse(panel.hasShadow)
+        XCTAssertEqual(panel.overlayContentView.videoFrameInContent, NSRect(origin: .zero, size: screenFrame.size))
+        XCTAssertTrue(panel.overlayContentView.isCaptionVisible)
+        XCTAssertEqual(panel.overlayContentView.captionFrameInContent.minY, 24, accuracy: 0.5)
+
+        // Hovering in full-screen never fades out and respects Option for click-through vs interaction.
+        panel.updateHoverState(hovered: true, behavior: .fadeAndBlur, hoverOpacity: 0.15, optionKeyHeld: false)
+        XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        panel.updateHoverState(hovered: true, behavior: .fadeAndBlur, hoverOpacity: 0.15, optionKeyHeld: true)
+        XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        // Context menu shows "Exit Full Screen" while full-screened.
+        let fullScreenMenuTitles = panel.overlayContentView.menu(for: dummyEvent)?.items.map(\.title) ?? []
+        XCTAssertTrue(fullScreenMenuTitles.contains("Exit Full Screen"))
+
+        // Exit full-screen restores original frame, shadow, and PiP caption below video cutout.
+        let visibleFrame = NSRect(x: 0, y: 0, width: 1280, height: 695)
+        panel.exitFullScreen(fallbackVisibleFrame: visibleFrame, expectedSize: profile.overlaySize, animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(panel.isFullScreen)
+        XCTAssertNil(panel.preFullScreenFrame)
+        XCTAssertTrue(panel.hasShadow)
+        XCTAssertEqual(panel.frame, initialFrame)
+        XCTAssertLessThan(panel.overlayContentView.captionFrameInContent.maxY, panel.overlayContentView.videoFrameInContent.minY)
     }
 }

@@ -687,6 +687,20 @@ enum CameraTuckEdge: String, Codable, Equatable, Sendable {
         }
         return NSRect(x: x, y: clampedY, width: round(size.width), height: round(size.height))
     }
+
+    /// Picks the nearest horizontal edge (`.left` or `.right`) of `visibleFrame` for `frame`,
+    /// falling back to `fallback` when the frame is horizontally centered.
+    static func nearestTuckEdge(
+        for frame: NSRect,
+        in visibleFrame: NSRect,
+        fallback: CameraTuckEdge = .right
+    ) -> CameraTuckEdge {
+        let delta = frame.midX - visibleFrame.midX
+        if abs(delta) < 1.0 {
+            return fallback
+        }
+        return delta < 0 ? .left : .right
+    }
 }
 
 // MARK: - Per-Camera Configuration Profile
@@ -713,6 +727,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     var hoverBehavior: CameraHoverBehavior
     var hoverOpacity: Double
     var startTucked: Bool
+    var optionDoubleClickFullScreen: Bool
+    var shiftOptionClickToTuck: Bool
     var caption: CameraCaptionStyle
 
     static let `default` = CameraDeviceProfile(
@@ -730,6 +746,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         hoverBehavior: .fade,
         hoverOpacity: 0.18,
         startTucked: false,
+        optionDoubleClickFullScreen: false,
+        shiftOptionClickToTuck: false,
         caption: .default
     )
 
@@ -748,6 +766,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         hoverBehavior: CameraHoverBehavior = .fade,
         hoverOpacity: Double = 0.18,
         startTucked: Bool = false,
+        optionDoubleClickFullScreen: Bool = false,
+        shiftOptionClickToTuck: Bool = false,
         caption: CameraCaptionStyle = .default
     ) {
         self.aspectRatio = aspectRatio
@@ -764,12 +784,15 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.hoverBehavior = hoverBehavior
         self.hoverOpacity = hoverOpacity
         self.startTucked = startTucked
+        self.optionDoubleClickFullScreen = optionDoubleClickFullScreen
+        self.shiftOptionClickToTuck = shiftOptionClickToTuck
         self.caption = caption
     }
 
     private enum CodingKeys: String, CodingKey {
         case aspectRatio, shape, edgeStyle, width, cornerRadius, edgeFeatherAmount
         case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity, startTucked
+        case optionDoubleClickFullScreen, shiftOptionClickToTuck
         case caption
     }
 
@@ -789,6 +812,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.hoverBehavior = try c.decodeIfPresent(CameraHoverBehavior.self, forKey: .hoverBehavior) ?? .fade
         self.hoverOpacity = try c.decodeIfPresent(Double.self, forKey: .hoverOpacity) ?? 0.18
         self.startTucked = try c.decodeIfPresent(Bool.self, forKey: .startTucked) ?? false
+        self.optionDoubleClickFullScreen = try c.decodeIfPresent(Bool.self, forKey: .optionDoubleClickFullScreen) ?? false
+        self.shiftOptionClickToTuck = try c.decodeIfPresent(Bool.self, forKey: .shiftOptionClickToTuck) ?? false
         self.caption = try c.decodeIfPresent(CameraCaptionStyle.self, forKey: .caption) ?? .default
     }
 
@@ -808,6 +833,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
             hoverBehavior: hoverBehavior,
             hoverOpacity: min(max(hoverOpacity.isFinite ? hoverOpacity : 0.18, Self.hoverOpacityRange.lowerBound), Self.hoverOpacityRange.upperBound),
             startTucked: startTucked,
+            optionDoubleClickFullScreen: optionDoubleClickFullScreen,
+            shiftOptionClickToTuck: shiftOptionClickToTuck,
             caption: caption.clamped()
         )
     }

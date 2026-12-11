@@ -2679,7 +2679,31 @@ private struct CameraSettingsPane: View {
                 )
             }
 
-            Text("Hold **⌥ Option** to drag or right-click any camera overlay (cameras stay click-through otherwise so you can draw and click behind them). Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
+            Toggle(isOn: Binding(
+                get: { profile.optionDoubleClickFullScreen },
+                set: { newValue in updateProfile(for: cameraID) { $0.optionDoubleClickFullScreen = newValue } }
+            )) {
+                SettingsRowLabel(
+                    title: "Option + Double-Click for Full Screen",
+                    subtitle: "Hold ⌥ Option and double-click this camera overlay to expand it to full screen; Option + double-click again to restore.",
+                    symbol: "arrow.up.left.and.arrow.down.right",
+                    color: .teal
+                )
+            }
+
+            Toggle(isOn: Binding(
+                get: { profile.shiftOptionClickToTuck },
+                set: { newValue in updateProfile(for: cameraID) { $0.shiftOptionClickToTuck = newValue } }
+            )) {
+                SettingsRowLabel(
+                    title: "Shift + Option + Click to Tuck",
+                    subtitle: "Hold ⇧ Shift + ⌥ Option and click this camera overlay to tuck it to the nearest screen edge.",
+                    symbol: "arrow.right.to.line",
+                    color: .mint
+                )
+            }
+
+            Text("Hold **⌥ Option** to drag, right-click, double-click for full screen, or **⇧ Shift + ⌥ Option + click** to tuck (when enabled). Cameras stay click-through otherwise so you can draw and click behind them. Cycle all active camera corners globally with \(state.shortcut(for: .cycleCameraPosition).displayString).")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

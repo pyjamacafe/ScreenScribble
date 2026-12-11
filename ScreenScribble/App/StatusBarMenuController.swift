@@ -800,6 +800,28 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                                 state.setProfile(updated, for: device.id)
                             }
                         ))
+
+                        camMenu.addItem(makeItem(
+                            title: "Option + Double-Click for Full Screen",
+                            symbol: "arrow.up.left.and.arrow.down.right",
+                            isOn: deviceProfile.optionDoubleClickFullScreen,
+                            action: { [state] in
+                                var updated = state.profile(for: device.id)
+                                updated.optionDoubleClickFullScreen.toggle()
+                                state.setProfile(updated, for: device.id)
+                            }
+                        ))
+
+                        camMenu.addItem(makeItem(
+                            title: "Shift + Option + Click to Tuck",
+                            symbol: "arrow.right.to.line",
+                            isOn: deviceProfile.shiftOptionClickToTuck,
+                            action: { [state] in
+                                var updated = state.profile(for: device.id)
+                                updated.shiftOptionClickToTuck.toggle()
+                                state.setProfile(updated, for: device.id)
+                            }
+                        ))
                     })
                 }
             }
