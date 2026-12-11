@@ -328,6 +328,480 @@ enum MicrophoneInputVolumeController {
     }
 }
 
+// MARK: - Universal Linear PCM Extractor (Float32/64, Int16/24/24-in-32/32 + AudioConverter Fallback)
+
+/// Serial-queue helper that extracts normalized Float32 audio from ANY macOS Linear PCM
+/// `CMSampleBuffer` (including 24-bit packed & 24-in-32 USB studio/wireless microphones,
+/// Int16, Int32, Float32, Float64, interleaved or non-interleaved, and CoreAudio `AudioConverter`
+/// fallback for big-endian / unsigned / exotic formats).
+/// Must be accessed exclusively from a single serial queue (`RecordingAssetWriter.writerQueue`).
+final class LinearPCMExtractor {
+    private var ablScratch: UnsafeMutableRawPointer?
+    private var ablScratchCapacity: Int = 0
+    private var fallbackConverter: AudioConverterRef?
+    private var fallbackSourceASBD: AudioStreamBasicDescription?
+    private var fallbackInterleavedFloat: [Float] = []
+
+    deinit {
+        ablScratch?.deallocate()
+        ablScratch = nil
+        ablScratchCapacity = 0
+        disposeFallbackConverter()
+    }
+
+    static func formatSummary(_ asbd: AudioStreamBasicDescription) -> String {
+        let sr = Int(asbd.mSampleRate.rounded())
+        let flags = String(asbd.mFormatFlags, radix: 16)
+        return "sr=\(sr) ch=\(asbd.mChannelsPerFrame) bits=\(asbd.mBitsPerChannel) bpf=\(asbd.mBytesPerFrame) flags=0x\(flags)"
+    }
+
+    func extractMono(
+        from sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription,
+        frameCount: Int,
+        into monoDest: inout [Float]
+    ) -> Bool {
+        guard frameCount > 0, asbd.mFormatID == kAudioFormatLinearPCM, asbd.mChannelsPerFrame > 0 else {
+            return false
+        }
+        guard let (ablPtr, retainedBlock) = copyAudioBufferList(from: sampleBuffer) else {
+            return false
+        }
+        defer { _ = retainedBlock }
+
+        if monoDest.count < frameCount {
+            monoDest = [Float](repeating: 0, count: frameCount)
+        }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let channels = Int(asbd.mChannelsPerFrame)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let isAlignedHigh = (asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0
+        let bytesPerSample = isNonInterleaved
+            ? Int(asbd.mBytesPerFrame)
+            : (Int(asbd.mBytesPerFrame) / max(1, channels))
+        let invChannels = 1.0 / Float(max(1, channels))
+
+        if !isBigEndian {
+            if isFloat && asbd.mBitsPerChannel == 32 && bytesPerSample == 4 {
+                if extractMonoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, into: &monoDest, strideBytes: 4) { ptr, offset in
+                    ptr.loadUnaligned(fromByteOffset: offset, as: Float.self)
+                } {
+                    if channels > 1 { scaleBuffer(&monoDest, count: frameCount, factor: invChannels) }
+                    return true
+                }
+            } else if isFloat && asbd.mBitsPerChannel == 64 && bytesPerSample == 8 {
+                if extractMonoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, into: &monoDest, strideBytes: 8) { ptr, offset in
+                    Float(ptr.loadUnaligned(fromByteOffset: offset, as: Double.self))
+                } {
+                    if channels > 1 { scaleBuffer(&monoDest, count: frameCount, factor: invChannels) }
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 16 && bytesPerSample == 2 {
+                let scale = invChannels / 32_768.0
+                if extractMonoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, into: &monoDest, strideBytes: 2) { ptr, offset in
+                    Float(ptr.loadUnaligned(fromByteOffset: offset, as: Int16.self))
+                } {
+                    scaleBuffer(&monoDest, count: frameCount, factor: scale)
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 24 && bytesPerSample == 3 {
+                let scale = invChannels / 8_388_608.0
+                if extractMonoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, into: &monoDest, strideBytes: 3) { ptr, offset in
+                    Self.decodeInt24LERaw(ptr, byteOffset: offset)
+                } {
+                    scaleBuffer(&monoDest, count: frameCount, factor: scale)
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 24 && bytesPerSample == 4 {
+                let scale = isAlignedHigh ? (invChannels / 2_147_483_648.0) : (invChannels / 8_388_608.0)
+                if extractMonoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, into: &monoDest, strideBytes: 4) { ptr, offset in
+                    let raw = ptr.loadUnaligned(fromByteOffset: offset, as: Int32.self)
+                    return isAlignedHigh ? Float(raw) : Float((raw << 8) >> 8)
+                } {
+                    scaleBuffer(&monoDest, count: frameCount, factor: scale)
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 32 && bytesPerSample == 4 {
+                let scale = invChannels / 2_147_483_648.0
+                if extractMonoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, into: &monoDest, strideBytes: 4) { ptr, offset in
+                    Float(ptr.loadUnaligned(fromByteOffset: offset, as: Int32.self))
+                } {
+                    scaleBuffer(&monoDest, count: frameCount, factor: scale)
+                    return true
+                }
+            }
+        }
+
+        guard convertWithAudioConverter(ablPtr: ablPtr, sourceASBD: asbd, frameCount: frameCount) else {
+            return false
+        }
+        for i in 0..<frameCount {
+            var sum: Float = 0
+            let base = i * channels
+            for ch in 0..<channels {
+                sum += fallbackInterleavedFloat[base + ch]
+            }
+            monoDest[i] = sum * invChannels
+        }
+        return true
+    }
+
+    func extractStereo(
+        from sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription,
+        frameCount: Int,
+        left: inout [Float],
+        right: inout [Float]
+    ) -> Bool {
+        guard frameCount > 0, asbd.mFormatID == kAudioFormatLinearPCM, asbd.mChannelsPerFrame > 0 else {
+            return false
+        }
+        guard let (ablPtr, retainedBlock) = copyAudioBufferList(from: sampleBuffer) else {
+            return false
+        }
+        defer { _ = retainedBlock }
+
+        if left.count < frameCount {
+            left = [Float](repeating: 0, count: frameCount)
+            right = [Float](repeating: 0, count: frameCount)
+        }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let channels = Int(asbd.mChannelsPerFrame)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let isAlignedHigh = (asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0
+        let bytesPerSample = isNonInterleaved
+            ? Int(asbd.mBytesPerFrame)
+            : (Int(asbd.mBytesPerFrame) / max(1, channels))
+
+        if !isBigEndian {
+            if isFloat && asbd.mBitsPerChannel == 32 && bytesPerSample == 4 {
+                if extractStereoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, left: &left, right: &right, strideBytes: 4) { ptr, offset in
+                    ptr.loadUnaligned(fromByteOffset: offset, as: Float.self)
+                } {
+                    return true
+                }
+            } else if isFloat && asbd.mBitsPerChannel == 64 && bytesPerSample == 8 {
+                if extractStereoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, left: &left, right: &right, strideBytes: 8) { ptr, offset in
+                    Float(ptr.loadUnaligned(fromByteOffset: offset, as: Double.self))
+                } {
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 16 && bytesPerSample == 2 {
+                let scale: Float = 1.0 / 32_768.0
+                if extractStereoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, left: &left, right: &right, strideBytes: 2) { ptr, offset in
+                    Float(ptr.loadUnaligned(fromByteOffset: offset, as: Int16.self)) * scale
+                } {
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 24 && bytesPerSample == 3 {
+                let scale: Float = 1.0 / 8_388_608.0
+                if extractStereoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, left: &left, right: &right, strideBytes: 3) { ptr, offset in
+                    Self.decodeInt24LERaw(ptr, byteOffset: offset) * scale
+                } {
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 24 && bytesPerSample == 4 {
+                let scale: Float = isAlignedHigh ? (1.0 / 2_147_483_648.0) : (1.0 / 8_388_608.0)
+                if extractStereoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, left: &left, right: &right, strideBytes: 4) { ptr, offset in
+                    let raw = ptr.loadUnaligned(fromByteOffset: offset, as: Int32.self)
+                    let val = isAlignedHigh ? Float(raw) : Float((raw << 8) >> 8)
+                    return val * scale
+                } {
+                    return true
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 32 && bytesPerSample == 4 {
+                let scale: Float = 1.0 / 2_147_483_648.0
+                if extractStereoTyped(buffers: buffers, channels: channels, frameCount: frameCount, isNonInterleaved: isNonInterleaved, left: &left, right: &right, strideBytes: 4) { ptr, offset in
+                    Float(ptr.loadUnaligned(fromByteOffset: offset, as: Int32.self)) * scale
+                } {
+                    return true
+                }
+            }
+        }
+
+        guard convertWithAudioConverter(ablPtr: ablPtr, sourceASBD: asbd, frameCount: frameCount) else {
+            return false
+        }
+        if channels == 1 {
+            for i in 0..<frameCount {
+                let s = fallbackInterleavedFloat[i]
+                left[i] = s
+                right[i] = s
+            }
+        } else {
+            for i in 0..<frameCount {
+                let base = i * channels
+                left[i] = fallbackInterleavedFloat[base]
+                right[i] = fallbackInterleavedFloat[base + 1]
+            }
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func decodeInt24LERaw(_ ptr: UnsafeRawPointer, byteOffset: Int) -> Float {
+        let bytes = ptr.assumingMemoryBound(to: UInt8.self)
+        let b0 = Int32(bytes[byteOffset])
+        let b1 = Int32(bytes[byteOffset + 1]) << 8
+        let b2 = Int32(Int8(bitPattern: bytes[byteOffset + 2])) << 16
+        return Float(b0 | b1 | b2)
+    }
+
+    private func scaleBuffer(_ buf: inout [Float], count: Int, factor: Float) {
+        buf.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            for i in 0..<count {
+                base[i] *= factor
+            }
+        }
+    }
+
+    private func extractMonoTyped(
+        buffers: UnsafeMutableAudioBufferListPointer,
+        channels: Int,
+        frameCount: Int,
+        isNonInterleaved: Bool,
+        into monoDest: inout [Float],
+        strideBytes: Int,
+        decode: (UnsafeRawPointer, Int) -> Float
+    ) -> Bool {
+        if isNonInterleaved {
+            guard buffers.count >= channels else { return false }
+            let required = frameCount * strideBytes
+            for ch in 0..<channels {
+                guard buffers[ch].mData != nil, Int(buffers[ch].mDataByteSize) >= required else {
+                    return false
+                }
+            }
+            monoDest.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                let ch0 = UnsafeRawPointer(buffers[0].mData!)
+                for i in 0..<frameCount {
+                    dstBase[i] = decode(ch0, i * strideBytes)
+                }
+                for ch in 1..<channels {
+                    let chPtr = UnsafeRawPointer(buffers[ch].mData!)
+                    for i in 0..<frameCount {
+                        dstBase[i] += decode(chPtr, i * strideBytes)
+                    }
+                }
+            }
+            return true
+        } else {
+            guard !buffers.isEmpty,
+                  let raw = buffers[0].mData,
+                  Int(buffers[0].mDataByteSize) >= frameCount * channels * strideBytes else {
+                return false
+            }
+            let src = UnsafeRawPointer(raw)
+            let frameStride = channels * strideBytes
+            monoDest.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        dstBase[i] = decode(src, i * strideBytes)
+                    }
+                } else {
+                    for i in 0..<frameCount {
+                        let frameOffset = i * frameStride
+                        var sum: Float = 0
+                        for ch in 0..<channels {
+                            sum += decode(src, frameOffset + ch * strideBytes)
+                        }
+                        dstBase[i] = sum
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    private func extractStereoTyped(
+        buffers: UnsafeMutableAudioBufferListPointer,
+        channels: Int,
+        frameCount: Int,
+        isNonInterleaved: Bool,
+        left: inout [Float],
+        right: inout [Float],
+        strideBytes: Int,
+        decode: (UnsafeRawPointer, Int) -> Float
+    ) -> Bool {
+        if isNonInterleaved {
+            guard buffers.count >= channels,
+                  let ch0Raw = buffers[0].mData,
+                  Int(buffers[0].mDataByteSize) >= frameCount * strideBytes else {
+                return false
+            }
+            let ch0 = UnsafeRawPointer(ch0Raw)
+            if channels == 1 {
+                for i in 0..<frameCount {
+                    let s = decode(ch0, i * strideBytes)
+                    left[i] = s
+                    right[i] = s
+                }
+                return true
+            }
+            guard let ch1Raw = buffers[1].mData,
+                  Int(buffers[1].mDataByteSize) >= frameCount * strideBytes else {
+                return false
+            }
+            let ch1 = UnsafeRawPointer(ch1Raw)
+            for i in 0..<frameCount {
+                let offset = i * strideBytes
+                left[i] = decode(ch0, offset)
+                right[i] = decode(ch1, offset)
+            }
+            return true
+        } else {
+            guard !buffers.isEmpty,
+                  let raw = buffers[0].mData,
+                  Int(buffers[0].mDataByteSize) >= frameCount * channels * strideBytes else {
+                return false
+            }
+            let src = UnsafeRawPointer(raw)
+            if channels == 1 {
+                for i in 0..<frameCount {
+                    let s = decode(src, i * strideBytes)
+                    left[i] = s
+                    right[i] = s
+                }
+            } else {
+                let frameStride = channels * strideBytes
+                for i in 0..<frameCount {
+                    let frameOffset = i * frameStride
+                    left[i] = decode(src, frameOffset)
+                    right[i] = decode(src, frameOffset + strideBytes)
+                }
+            }
+            return true
+        }
+    }
+
+    private func ensureABLScratch(byteCount: Int) -> UnsafeMutableRawPointer? {
+        if let existing = ablScratch, ablScratchCapacity >= byteCount {
+            return existing
+        }
+        ablScratch?.deallocate()
+        let allocated = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        ablScratch = allocated
+        ablScratchCapacity = byteCount
+        return allocated
+    }
+
+    private func copyAudioBufferList(from sampleBuffer: CMSampleBuffer) -> (UnsafeMutablePointer<AudioBufferList>, CMBlockBuffer?)? {
+        var neededSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size,
+              let scratch = ensureABLScratch(byteCount: neededSize) else {
+            return nil
+        }
+
+        let ablPtr = scratch.assumingMemoryBound(to: AudioBufferList.self)
+        var retainedBlock: CMBlockBuffer?
+        let getStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &retainedBlock
+        )
+        guard getStatus == noErr else { return nil }
+        return (ablPtr, retainedBlock)
+    }
+
+    private func disposeFallbackConverter() {
+        if let conv = fallbackConverter {
+            AudioConverterDispose(conv)
+            fallbackConverter = nil
+            fallbackSourceASBD = nil
+        }
+    }
+
+    private static func asbdEquals(_ a: AudioStreamBasicDescription, _ b: AudioStreamBasicDescription) -> Bool {
+        a.mSampleRate == b.mSampleRate
+            && a.mFormatID == b.mFormatID
+            && a.mFormatFlags == b.mFormatFlags
+            && a.mBytesPerPacket == b.mBytesPerPacket
+            && a.mFramesPerPacket == b.mFramesPerPacket
+            && a.mBytesPerFrame == b.mBytesPerFrame
+            && a.mChannelsPerFrame == b.mChannelsPerFrame
+            && a.mBitsPerChannel == b.mBitsPerChannel
+    }
+
+    private func convertWithAudioConverter(
+        ablPtr: UnsafeMutablePointer<AudioBufferList>,
+        sourceASBD: AudioStreamBasicDescription,
+        frameCount: Int
+    ) -> Bool {
+        let channels = Int(sourceASBD.mChannelsPerFrame)
+        guard channels > 0 else { return false }
+
+        if fallbackConverter == nil || fallbackSourceASBD.map({ !Self.asbdEquals($0, sourceASBD) }) ?? true {
+            disposeFallbackConverter()
+            var src = sourceASBD
+            let bytesPerFrame = UInt32(channels * MemoryLayout<Float>.size)
+            var dst = AudioStreamBasicDescription(
+                mSampleRate: sourceASBD.mSampleRate,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: bytesPerFrame,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: bytesPerFrame,
+                mChannelsPerFrame: sourceASBD.mChannelsPerFrame,
+                mBitsPerChannel: 32,
+                mReserved: 0
+            )
+            var created: AudioConverterRef?
+            let status = AudioConverterNew(&src, &dst, &created)
+            guard status == noErr, let created else { return false }
+            fallbackConverter = created
+            fallbackSourceASBD = sourceASBD
+        }
+
+        guard let converter = fallbackConverter else { return false }
+        let totalFloats = frameCount * channels
+        if fallbackInterleavedFloat.count < totalFloats {
+            fallbackInterleavedFloat = [Float](repeating: 0, count: totalFloats)
+        }
+        let byteCount = UInt32(totalFloats * MemoryLayout<Float>.size)
+        let convertStatus: OSStatus = fallbackInterleavedFloat.withUnsafeMutableBytes { outRaw in
+            var outABL = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: sourceASBD.mChannelsPerFrame,
+                    mDataByteSize: byteCount,
+                    mData: outRaw.baseAddress
+                )
+            )
+            return AudioConverterConvertComplexBuffer(converter, UInt32(frameCount), ablPtr, &outABL)
+        }
+        return convertStatus == noErr
+    }
+}
+
 // MARK: - Microphone Voice Isolation Processor (Apple AUSoundIsolation)
 
 /// Serial-queue processor wrapping Apple's native `kAudioUnitSubType_AUSoundIsolation` (`'vois'`)
@@ -350,11 +824,10 @@ final class MicrophoneVoiceIsolationProcessor {
     private var didBypassForSystemMode: Bool = false
 
     // Pre-allocated reusable buffers (no per-packet heap churn on the serial writer queue).
+    private let pcmExtractor = LinearPCMExtractor()
     private var monoInputBuffer: [Float] = []
     private var monoOutputBuffer: [Float] = []
     private var sliceOutputBuffer: [Float] = [Float](repeating: 0, count: Int(maxFramesPerSlice))
-    private var ablScratch: UnsafeMutableRawPointer?
-    private var ablScratchCapacity: Int = 0
 
     // Transient slice view read synchronously inside `AudioUnitRender`'s `inputProc`.
     private var activeInputPointer: UnsafePointer<Float>?
@@ -362,9 +835,6 @@ final class MicrophoneVoiceIsolationProcessor {
 
     deinit {
         teardownAudioUnit()
-        ablScratch?.deallocate()
-        ablScratch = nil
-        ablScratchCapacity = 0
     }
 
     /// Processes a native-format microphone `CMSampleBuffer` through `AUSoundIsolation`, returning a
@@ -380,8 +850,7 @@ final class MicrophoneVoiceIsolationProcessor {
         let asbd = asbdPtr.pointee
         guard asbd.mFormatID == kAudioFormatLinearPCM,
               asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
-              asbd.mChannelsPerFrame > 0,
-              (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0 else {
+              asbd.mChannelsPerFrame > 0 else {
             return sampleBuffer
         }
 
@@ -402,7 +871,7 @@ final class MicrophoneVoiceIsolationProcessor {
             didBypassForSystemMode = false
         }
 
-        guard extractMonoFloat(from: sampleBuffer, asbd: asbd, frameCount: frameCount) else {
+        guard pcmExtractor.extractMono(from: sampleBuffer, asbd: asbd, frameCount: frameCount, into: &monoInputBuffer) else {
             return sampleBuffer
         }
 
@@ -648,210 +1117,6 @@ final class MicrophoneVoiceIsolationProcessor {
         }
     }
 
-    private func ensureABLScratch(byteCount: Int) -> UnsafeMutableRawPointer? {
-        if let existing = ablScratch, ablScratchCapacity >= byteCount {
-            return existing
-        }
-        ablScratch?.deallocate()
-        let allocated = UnsafeMutableRawPointer.allocate(
-            byteCount: byteCount,
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        ablScratch = allocated
-        ablScratchCapacity = byteCount
-        return allocated
-    }
-
-    private func extractMonoFloat(
-        from sampleBuffer: CMSampleBuffer,
-        asbd: AudioStreamBasicDescription,
-        frameCount: Int
-    ) -> Bool {
-        var neededSize = 0
-        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: &neededSize,
-            bufferListOut: nil,
-            bufferListSize: 0,
-            blockBufferAllocator: nil,
-            blockBufferMemoryAllocator: nil,
-            flags: 0,
-            blockBufferOut: nil
-        )
-        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size,
-              let scratch = ensureABLScratch(byteCount: neededSize) else {
-            return false
-        }
-
-        let ablPtr = scratch.assumingMemoryBound(to: AudioBufferList.self)
-        var retainedBlock: CMBlockBuffer?
-        let getStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: ablPtr,
-            bufferListSize: neededSize,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            blockBufferOut: &retainedBlock
-        )
-        guard getStatus == noErr else { return false }
-        defer { _ = retainedBlock }
-
-        if monoInputBuffer.count < frameCount {
-            monoInputBuffer = [Float](repeating: 0, count: frameCount)
-        }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        let channels = Int(asbd.mChannelsPerFrame)
-        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
-        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-        let invChannels = 1.0 / Float(max(1, channels))
-
-        if isFloat && asbd.mBitsPerChannel == 32 {
-            if isNonInterleaved {
-                guard buffers.count >= channels else { return false }
-                if channels == 1 {
-                    guard let src = buffers[0].mData,
-                          Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
-                        return false
-                    }
-                    monoInputBuffer.withUnsafeMutableBytes { dst in
-                        if let dstBase = dst.baseAddress {
-                            memcpy(dstBase, src, frameCount * MemoryLayout<Float>.size)
-                        }
-                    }
-                    return true
-                }
-                for ch in 0..<channels {
-                    guard buffers[ch].mData != nil,
-                          Int(buffers[ch].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
-                        return false
-                    }
-                }
-                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    let ch0 = buffers[0].mData!.assumingMemoryBound(to: Float.self)
-                    for i in 0..<frameCount { dstBase[i] = ch0[i] }
-                    for ch in 1..<channels {
-                        let ptr = buffers[ch].mData!.assumingMemoryBound(to: Float.self)
-                        for i in 0..<frameCount { dstBase[i] += ptr[i] }
-                    }
-                    for i in 0..<frameCount { dstBase[i] *= invChannels }
-                }
-                return true
-            } else {
-                guard !buffers.isEmpty,
-                      let raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Float>.size else {
-                    return false
-                }
-                let src = raw.assumingMemoryBound(to: Float.self)
-                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    if channels == 1 {
-                        memcpy(dstBase, src, frameCount * MemoryLayout<Float>.size)
-                    } else {
-                        for i in 0..<frameCount {
-                            var sum: Float = 0
-                            let base = i * channels
-                            for ch in 0..<channels { sum += src[base + ch] }
-                            dstBase[i] = sum * invChannels
-                        }
-                    }
-                }
-                return true
-            }
-        }
-
-        if isSignedInt && asbd.mBitsPerChannel == 16 {
-            let scale = invChannels / 32768.0
-            if isNonInterleaved {
-                guard buffers.count >= channels else { return false }
-                for ch in 0..<channels {
-                    guard buffers[ch].mData != nil,
-                          Int(buffers[ch].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size else {
-                        return false
-                    }
-                }
-                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    for i in 0..<frameCount {
-                        var sum: Float = 0
-                        for ch in 0..<channels {
-                            let ptr = buffers[ch].mData!.assumingMemoryBound(to: Int16.self)
-                            sum += Float(ptr[i])
-                        }
-                        dstBase[i] = sum * scale
-                    }
-                }
-                return true
-            } else {
-                guard !buffers.isEmpty,
-                      let raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int16>.size else {
-                    return false
-                }
-                let src = raw.assumingMemoryBound(to: Int16.self)
-                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    for i in 0..<frameCount {
-                        var sum: Float = 0
-                        let base = i * channels
-                        for ch in 0..<channels { sum += Float(src[base + ch]) }
-                        dstBase[i] = sum * scale
-                    }
-                }
-                return true
-            }
-        }
-
-        if isSignedInt && asbd.mBitsPerChannel == 32 {
-            let scale = invChannels / 2_147_483_648.0
-            if isNonInterleaved {
-                guard buffers.count >= channels else { return false }
-                for ch in 0..<channels {
-                    guard buffers[ch].mData != nil,
-                          Int(buffers[ch].mDataByteSize) >= frameCount * MemoryLayout<Int32>.size else {
-                        return false
-                    }
-                }
-                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    for i in 0..<frameCount {
-                        var sum: Float = 0
-                        for ch in 0..<channels {
-                            let ptr = buffers[ch].mData!.assumingMemoryBound(to: Int32.self)
-                            sum += Float(ptr[i])
-                        }
-                        dstBase[i] = sum * scale
-                    }
-                }
-                return true
-            } else {
-                guard !buffers.isEmpty,
-                      let raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int32>.size else {
-                    return false
-                }
-                let src = raw.assumingMemoryBound(to: Int32.self)
-                monoInputBuffer.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    for i in 0..<frameCount {
-                        var sum: Float = 0
-                        let base = i * channels
-                        for ch in 0..<channels { sum += Float(src[base + ch]) }
-                        dstBase[i] = sum * scale
-                    }
-                }
-                return true
-            }
-        }
-
-        return false
-    }
-
     private func renderMonoSlices(audioUnit au: AudioUnit, frameCount: Int) -> Bool {
         if monoOutputBuffer.count < frameCount {
             monoOutputBuffer = [Float](repeating: 0, count: frameCount)
@@ -964,7 +1229,7 @@ final class RealtimeStereoAudioMixer {
     static let targetSampleRate: Double = 48_000.0
     static let targetTimescale: CMTimeScale = 48_000
     static let emitChunkFrames: Int = 960              // 20 ms @ 48 kHz
-    static let maxHoldbackFrames: Int64 = 12_000       // 250 ms (> ~92 ms AUSoundIsolation latency + jitter)
+    static let maxHoldbackFrames: Int64 = 28_800       // 600 ms (handles USB/wireless mic + ~92 ms AUSoundIsolation latency)
     private static let continuitySnapToleranceFrames: Int64 = 48  // 1 ms @ 48 kHz
     private static let maxAccumulatorFrames: Int = 48_000 * 4     // 4 s safety ceiling
 
@@ -974,19 +1239,32 @@ final class RealtimeStereoAudioMixer {
     private var micHighWaterIndex: Int64 = -1
     private var lastSystemEndIndex: Int64 = -1
     private var lastMicEndIndex: Int64 = -1
+    private var systemClockOffsetFrames: Int64 = 0
+    private var micClockOffsetFrames: Int64 = 0
+
+    // Diagnostic counters (read once on recording finish).
+    private(set) var systemPacketsAccepted: Int = 0
+    private(set) var micPacketsAccepted: Int = 0
+    private(set) var systemExtractFailures: Int = 0
+    private(set) var micExtractFailures: Int = 0
+    private(set) var systemSkewRescues: Int = 0
+    private(set) var micSkewRescues: Int = 0
+    private(set) var emittedBuffersCount: Int = 0
+    private(set) var lastSystemFormatSummary: String = "none"
+    private(set) var lastMicFormatSummary: String = "none"
+    private(set) var peakOutputAmplitude: Float = 0
 
     private var accumLeft: [Float] = []
     private var accumRight: [Float] = []
     private var readOffset: Int = 0
 
     // Reusable scratch buffers (zero per-packet heap churn on writerQueue).
+    private let pcmExtractor = LinearPCMExtractor()
     private var extractLeft: [Float] = []
     private var extractRight: [Float] = []
     private var resampleLeft: [Float] = []
     private var resampleRight: [Float] = []
     private var interleavedOut: [Float] = [Float](repeating: 0, count: emitChunkFrames * 2)
-    private var ablScratch: UnsafeMutableRawPointer?
-    private var ablScratchCapacity: Int = 0
     private let outputFormatDescription: CMAudioFormatDescription?
 
     init() {
@@ -1017,20 +1295,16 @@ final class RealtimeStereoAudioMixer {
         self.outputFormatDescription = (status == noErr) ? fmtDesc : nil
     }
 
-    deinit {
-        ablScratch?.deallocate()
-        ablScratch = nil
-        ablScratchCapacity = 0
-    }
-
     func setOriginPTS(_ pts: CMTime) {
         guard !originPTS.isValid, pts.isValid, !pts.isIndefinite else { return }
-        originPTS = CMTimeConvertScale(pts, timescale: Self.targetTimescale, method: .roundHalfAwayFromZero)
+        // Round toward +infinity so emitted chunk 0 is guaranteed >= firstVideoPTS.
+        originPTS = CMTimeConvertScale(pts, timescale: Self.targetTimescale, method: .roundTowardPositiveInfinity)
     }
 
     /// Transparent soft limiter: bit-exact linear up to ±0.90, smooth tanh knee above ±0.90 to avoid
     /// harsh digital clipping when loud desktop audio and loud voice peak simultaneously.
     static func softLimit(_ sample: Float) -> Float {
+        guard sample.isFinite else { return 0 }
         let absVal = abs(sample)
         if absVal <= 0.90 {
             return sample
@@ -1053,10 +1327,20 @@ final class RealtimeStereoAudioMixer {
         }
 
         let asbd = asbdPtr.pointee
+        if source == .system {
+            if lastSystemFormatSummary == "none" {
+                lastSystemFormatSummary = LinearPCMExtractor.formatSummary(asbd)
+            }
+        } else {
+            if lastMicFormatSummary == "none" {
+                lastMicFormatSummary = LinearPCMExtractor.formatSummary(asbd)
+            }
+        }
+
         guard asbd.mFormatID == kAudioFormatLinearPCM,
               asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
-              asbd.mChannelsPerFrame > 0,
-              (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0 else {
+              asbd.mChannelsPerFrame > 0 else {
+            if source == .system { systemExtractFailures += 1 } else { micExtractFailures += 1 }
             return []
         }
 
@@ -1065,7 +1349,14 @@ final class RealtimeStereoAudioMixer {
         let deltaSeconds = CMTimeSubtract(pts, originPTS).seconds
         guard deltaSeconds.isFinite else { return [] }
 
-        guard extractStereoFloat(from: sampleBuffer, asbd: asbd, frameCount: frameCount) else {
+        guard pcmExtractor.extractStereo(
+            from: sampleBuffer,
+            asbd: asbd,
+            frameCount: frameCount,
+            left: &extractLeft,
+            right: &extractRight
+        ) else {
+            if source == .system { systemExtractFailures += 1 } else { micExtractFailures += 1 }
             return []
         }
 
@@ -1080,23 +1371,40 @@ final class RealtimeStereoAudioMixer {
             useResampled = false
         }
 
-        var startIndex = Int64((deltaSeconds * Self.targetSampleRate).rounded())
+        let clockOffset = (source == .system) ? systemClockOffsetFrames : micClockOffsetFrames
+        var startIndex = Int64((deltaSeconds * Self.targetSampleRate).rounded()) + clockOffset
         let lastEnd = (source == .system) ? lastSystemEndIndex : lastMicEndIndex
         if lastEnd >= 0 && abs(startIndex - lastEnd) <= Self.continuitySnapToleranceFrames {
             startIndex = lastEnd
         }
 
-        let endIndex = startIndex + Int64(outCount)
+        var endIndex = startIndex + Int64(outCount)
         if endIndex <= nextEmitSampleIndex {
-            // Packet falls completely before already-emitted audio (e.g. initial priming buffers before t = 0).
-            if endIndex > lastEnd {
+            // While nextEmitSampleIndex == 0, packets ending <= 0 are intentional pre-session priming
+            // frames (e.g. AUSoundIsolation's initial ~92 ms latency). Once output has advanced past
+            // t = 0, rescue a lagging stream (e.g. > 600 ms wireless/USB mic lag or clock skew)
+            // so we never silently drop all future audio from that source.
+            if nextEmitSampleIndex > 0 {
+                let rescueShift = nextEmitSampleIndex - startIndex
                 if source == .system {
-                    lastSystemEndIndex = endIndex
+                    systemClockOffsetFrames += rescueShift
+                    systemSkewRescues += 1
                 } else {
-                    lastMicEndIndex = endIndex
+                    micClockOffsetFrames += rescueShift
+                    micSkewRescues += 1
                 }
+                startIndex = nextEmitSampleIndex
+                endIndex = startIndex + Int64(outCount)
+            } else {
+                if endIndex > lastEnd {
+                    if source == .system {
+                        lastSystemEndIndex = endIndex
+                    } else {
+                        lastMicEndIndex = endIndex
+                    }
+                }
+                return []
             }
-            return []
         }
 
         var emitted: [CMSampleBuffer] = []
@@ -1143,9 +1451,11 @@ final class RealtimeStereoAudioMixer {
         case .system:
             lastSystemEndIndex = endIndex
             systemHighWaterIndex = max(systemHighWaterIndex, endIndex)
+            systemPacketsAccepted += 1
         case .microphone:
             lastMicEndIndex = endIndex
             micHighWaterIndex = max(micHighWaterIndex, endIndex)
+            micPacketsAccepted += 1
         }
 
         emitted.append(contentsOf: drainReadyBuffers())
@@ -1199,8 +1509,14 @@ final class RealtimeStereoAudioMixer {
             let copyCount = min(chunk, available)
             for i in 0..<copyCount {
                 let idx = readOffset + i
-                interleavedOut[i * 2] = Self.softLimit(accumLeft[idx])
-                interleavedOut[i * 2 + 1] = Self.softLimit(accumRight[idx])
+                let l = Self.softLimit(accumLeft[idx])
+                let r = Self.softLimit(accumRight[idx])
+                interleavedOut[i * 2] = l
+                interleavedOut[i * 2 + 1] = r
+                let mag = max(abs(l), abs(r))
+                if mag > peakOutputAmplitude {
+                    peakOutputAmplitude = mag
+                }
             }
             if copyCount < chunk {
                 for i in copyCount..<chunk {
@@ -1216,6 +1532,7 @@ final class RealtimeStereoAudioMixer {
                 formatDescription: fmtDesc
             ) {
                 out.append(sampleBuffer)
+                emittedBuffersCount += 1
             }
 
             readOffset = min(accumLeft.count, readOffset + chunk)
@@ -1235,222 +1552,6 @@ final class RealtimeStereoAudioMixer {
         }
 
         return out
-    }
-
-    private func ensureABLScratch(byteCount: Int) -> UnsafeMutableRawPointer? {
-        if let existing = ablScratch, ablScratchCapacity >= byteCount {
-            return existing
-        }
-        ablScratch?.deallocate()
-        let allocated = UnsafeMutableRawPointer.allocate(
-            byteCount: byteCount,
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        ablScratch = allocated
-        ablScratchCapacity = byteCount
-        return allocated
-    }
-
-    private func extractStereoFloat(
-        from sampleBuffer: CMSampleBuffer,
-        asbd: AudioStreamBasicDescription,
-        frameCount: Int
-    ) -> Bool {
-        var neededSize = 0
-        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: &neededSize,
-            bufferListOut: nil,
-            bufferListSize: 0,
-            blockBufferAllocator: nil,
-            blockBufferMemoryAllocator: nil,
-            flags: 0,
-            blockBufferOut: nil
-        )
-        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size,
-              let scratch = ensureABLScratch(byteCount: neededSize) else {
-            return false
-        }
-
-        let ablPtr = scratch.assumingMemoryBound(to: AudioBufferList.self)
-        var retainedBlock: CMBlockBuffer?
-        let getStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: ablPtr,
-            bufferListSize: neededSize,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            blockBufferOut: &retainedBlock
-        )
-        guard getStatus == noErr else { return false }
-        defer { _ = retainedBlock }
-
-        if extractLeft.count < frameCount {
-            extractLeft = [Float](repeating: 0, count: frameCount)
-            extractRight = [Float](repeating: 0, count: frameCount)
-        }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        let channels = Int(asbd.mChannelsPerFrame)
-        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
-        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-
-        if isFloat && asbd.mBitsPerChannel == 32 {
-            if isNonInterleaved {
-                guard buffers.count >= channels,
-                      let ch0Raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
-                    return false
-                }
-                let ch0 = ch0Raw.assumingMemoryBound(to: Float.self)
-                if channels == 1 {
-                    for i in 0..<frameCount {
-                        let s = ch0[i]
-                        extractLeft[i] = s
-                        extractRight[i] = s
-                    }
-                    return true
-                }
-                guard let ch1Raw = buffers[1].mData,
-                      Int(buffers[1].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
-                    return false
-                }
-                let ch1 = ch1Raw.assumingMemoryBound(to: Float.self)
-                for i in 0..<frameCount {
-                    extractLeft[i] = ch0[i]
-                    extractRight[i] = ch1[i]
-                }
-                return true
-            } else {
-                guard !buffers.isEmpty,
-                      let raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Float>.size else {
-                    return false
-                }
-                let src = raw.assumingMemoryBound(to: Float.self)
-                if channels == 1 {
-                    for i in 0..<frameCount {
-                        let s = src[i]
-                        extractLeft[i] = s
-                        extractRight[i] = s
-                    }
-                } else {
-                    for i in 0..<frameCount {
-                        let base = i * channels
-                        extractLeft[i] = src[base]
-                        extractRight[i] = src[base + 1]
-                    }
-                }
-                return true
-            }
-        }
-
-        if isSignedInt && asbd.mBitsPerChannel == 16 {
-            let scale: Float = 1.0 / 32768.0
-            if isNonInterleaved {
-                guard buffers.count >= channels,
-                      let ch0Raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size else {
-                    return false
-                }
-                let ch0 = ch0Raw.assumingMemoryBound(to: Int16.self)
-                if channels == 1 {
-                    for i in 0..<frameCount {
-                        let s = Float(ch0[i]) * scale
-                        extractLeft[i] = s
-                        extractRight[i] = s
-                    }
-                    return true
-                }
-                guard let ch1Raw = buffers[1].mData,
-                      Int(buffers[1].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size else {
-                    return false
-                }
-                let ch1 = ch1Raw.assumingMemoryBound(to: Int16.self)
-                for i in 0..<frameCount {
-                    extractLeft[i] = Float(ch0[i]) * scale
-                    extractRight[i] = Float(ch1[i]) * scale
-                }
-                return true
-            } else {
-                guard !buffers.isEmpty,
-                      let raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int16>.size else {
-                    return false
-                }
-                let src = raw.assumingMemoryBound(to: Int16.self)
-                if channels == 1 {
-                    for i in 0..<frameCount {
-                        let s = Float(src[i]) * scale
-                        extractLeft[i] = s
-                        extractRight[i] = s
-                    }
-                } else {
-                    for i in 0..<frameCount {
-                        let base = i * channels
-                        extractLeft[i] = Float(src[base]) * scale
-                        extractRight[i] = Float(src[base + 1]) * scale
-                    }
-                }
-                return true
-            }
-        }
-
-        if isSignedInt && asbd.mBitsPerChannel == 32 {
-            let scale: Float = 1.0 / 2_147_483_648.0
-            if isNonInterleaved {
-                guard buffers.count >= channels,
-                      let ch0Raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Int32>.size else {
-                    return false
-                }
-                let ch0 = ch0Raw.assumingMemoryBound(to: Int32.self)
-                if channels == 1 {
-                    for i in 0..<frameCount {
-                        let s = Float(ch0[i]) * scale
-                        extractLeft[i] = s
-                        extractRight[i] = s
-                    }
-                    return true
-                }
-                guard let ch1Raw = buffers[1].mData,
-                      Int(buffers[1].mDataByteSize) >= frameCount * MemoryLayout<Int32>.size else {
-                    return false
-                }
-                let ch1 = ch1Raw.assumingMemoryBound(to: Int32.self)
-                for i in 0..<frameCount {
-                    extractLeft[i] = Float(ch0[i]) * scale
-                    extractRight[i] = Float(ch1[i]) * scale
-                }
-                return true
-            } else {
-                guard !buffers.isEmpty,
-                      let raw = buffers[0].mData,
-                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int32>.size else {
-                    return false
-                }
-                let src = raw.assumingMemoryBound(to: Int32.self)
-                if channels == 1 {
-                    for i in 0..<frameCount {
-                        let s = Float(src[i]) * scale
-                        extractLeft[i] = s
-                        extractRight[i] = s
-                    }
-                } else {
-                    for i in 0..<frameCount {
-                        let base = i * channels
-                        extractLeft[i] = Float(src[base]) * scale
-                        extractRight[i] = Float(src[base + 1]) * scale
-                    }
-                }
-                return true
-            }
-        }
-
-        return false
     }
 
     private func resampleExtracted(fromCount: Int, inputSampleRate: Double, toCount: Int) {
@@ -1554,6 +1655,9 @@ final class RecordingAssetWriter: @unchecked Sendable {
     private var lastSystemAudioPTS: CMTime = .invalid
     private var lastMicrophoneAudioPTS: CMTime = .invalid
     private var writtenVideoFrames: Int = 0
+    private var mixedAudioAppendedCount: Int = 0
+    private var mixedAudioDroppedNotReadyCount: Int = 0
+    private var mixedAudioDroppedPTSCount: Int = 0
     private var onFailure: (@Sendable (Error) -> Void)?
 
     init(
@@ -1833,6 +1937,10 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
                     flushMicrophoneVoiceIsolationTailOnQueue()
                     flushMixedAudioRemainingOnQueue()
+                    if let mixer = audioMixer {
+                        let details = "sysIn=\(mixer.systemPacketsAccepted) sysFail=\(mixer.systemExtractFailures) sysFmt=(\(mixer.lastSystemFormatSummary)) sysRescue=\(mixer.systemSkewRescues) micIn=\(mixer.micPacketsAccepted) micFail=\(mixer.micExtractFailures) micFmt=(\(mixer.lastMicFormatSummary)) micRescue=\(mixer.micSkewRescues) emitted=\(mixer.emittedBuffersCount) appended=\(mixedAudioAppendedCount) dropNotReady=\(mixedAudioDroppedNotReadyCount) dropPTS=\(mixedAudioDroppedPTSCount) peak=\(String(format: "%.3f", mixer.peakOutputAmplitude))"
+                        DiagnosticLogger.shared.log("recording", "mixedAudioSummary", details: details)
+                    }
                     videoInput.markAsFinished()
                     mixedAudioInput?.markAsFinished()
                     systemAudioInput?.markAsFinished()
@@ -2062,7 +2170,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
     }
 
-    private func appendMixedBuffersOnQueue(_ buffers: [CMSampleBuffer]) {
+    private func appendMixedBuffersOnQueue(_ buffers: [CMSampleBuffer], waitForReadiness: Bool = false) {
         guard !buffers.isEmpty,
               let mixedInput = mixedAudioInput,
               assetWriter.status == .writing else {
@@ -2073,14 +2181,25 @@ final class RecordingAssetWriter: @unchecked Sendable {
             let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
             guard pts.isValid, !pts.isIndefinite,
                   CMTimeCompare(pts, firstVideoPTS) >= 0 else {
+                mixedAudioDroppedPTSCount += 1
                 continue
             }
             if lastMixedAudioPTS.isValid, CMTimeCompare(pts, lastMixedAudioPTS) <= 0 {
+                mixedAudioDroppedPTSCount += 1
                 continue
             }
-            guard mixedInput.isReadyForMoreMediaData else { continue }
+            if waitForReadiness && !mixedInput.isReadyForMoreMediaData {
+                for _ in 0..<50 where !mixedInput.isReadyForMoreMediaData {
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+            }
+            guard mixedInput.isReadyForMoreMediaData else {
+                mixedAudioDroppedNotReadyCount += 1
+                continue
+            }
             if mixedInput.append(buffer) {
                 lastMixedAudioPTS = pts
+                mixedAudioAppendedCount += 1
             } else if assetWriter.status != .writing || assetWriter.error != nil {
                 let err = assetWriter.error ?? NSError(
                     domain: "com.screenscribble.recording",
@@ -2102,7 +2221,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
         if let mixer = audioMixer, mixedAudioInput != nil {
             let readyBuffers = mixer.ingest(tailBuffer, source: .microphone)
-            appendMixedBuffersOnQueue(readyBuffers)
+            appendMixedBuffersOnQueue(readyBuffers, waitForReadiness: true)
             return
         }
         guard let micInput = microphoneAudioInput, micInput.isReadyForMoreMediaData else {
@@ -2127,7 +2246,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
             return
         }
         let remaining = mixer.flushRemaining()
-        appendMixedBuffersOnQueue(remaining)
+        appendMixedBuffersOnQueue(remaining, waitForReadiness: true)
     }
 }
 

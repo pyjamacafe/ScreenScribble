@@ -801,11 +801,11 @@ struct ScreenRecordingTests {
         #expect(abs(firstSamples[20] - 0.50) < 0.01)
         #expect(abs(firstSamples[21] - 0.20) < 0.01)
 
-        // 3. Stall-safety: if only one stream delivers > 250 ms, mixer emits rather than stalling forever.
+        // 3. Stall-safety: if only one stream delivers > 600 ms, mixer emits rather than stalling forever.
         let soloMixer = RealtimeStereoAudioMixer()
         soloMixer.setOriginPTS(origin)
         var soloEmitted: [CMSampleBuffer] = []
-        for step in 0..<20 { // 400 ms of mic-only while system audio never arrives
+        for step in 0..<40 { // 800 ms of mic-only while system audio never arrives
             let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * 960), timescale: 48_000))
             let micBuf = try makeMonoFloatAudioSampleBuffer(
                 sampleRate: 48_000,
@@ -817,7 +817,144 @@ struct ScreenRecordingTests {
         }
         #expect(!soloEmitted.isEmpty)
         soloEmitted.append(contentsOf: soloMixer.flushRemaining())
-        #expect(soloEmitted.reduce(0) { $0 + CMSampleBufferGetNumSamples($1) } == 19_200)
+        #expect(soloEmitted.reduce(0) { $0 + CMSampleBufferGetNumSamples($1) } == 38_400)
+
+        // 4. Late-stream skew rescue: if mic lags System Audio by 800 ms (> 600 ms holdback),
+        //    mixer rescues mic onto the live output timeline instead of dropping all future mic audio.
+        let skewMixer = RealtimeStereoAudioMixer()
+        skewMixer.setOriginPTS(origin)
+        var skewEmitted: [CMSampleBuffer] = []
+        for step in 0..<45 { // 900 ms of silent system audio advances nextEmitSampleIndex past 0
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * 960), timescale: 48_000))
+            let sysBuf = try makeStereoNonInterleavedFloatSampleBuffer(
+                sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                left: { _ in 0 }, right: { _ in 0 }
+            )
+            skewEmitted.append(contentsOf: skewMixer.ingest(sysBuf, source: .system))
+        }
+        #expect(!skewEmitted.isEmpty)
+
+        // Now deliver 10 chunks of audible mic whose PTS starts way back at t = 0 (already behind nextEmitSampleIndex).
+        for step in 0..<10 {
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * 960), timescale: 48_000))
+            let lateMic = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                generator: { _ in 0.35 }
+            )
+            skewEmitted.append(contentsOf: skewMixer.ingest(lateMic, source: .microphone))
+        }
+        skewEmitted.append(contentsOf: skewMixer.flushRemaining())
+        #expect(skewMixer.micSkewRescues >= 1)
+        #expect(skewMixer.peakOutputAmplitude > 0.30)
+    }
+
+    @Test func `LinearPCMExtractor decodes 24-bit packed, 24-in-32, big-endian fallback, and feeds mixed MP4`() async throws {
+        let extractor = LinearPCMExtractor()
+        var left: [Float] = []
+        var right: [Float] = []
+        var mono: [Float] = []
+
+        // 1. Packed 24-bit signed little-endian stereo (typical Hollyland / RØDE USB wireless microphone format).
+        let int24Packed = try makeInterleavedInt24PackedSampleBuffer(
+            sampleRate: 48_000,
+            channels: 2,
+            frameCount: 480,
+            presentationTime: .zero,
+            generator: { _, ch in ch == 0 ? 0.50 : -0.25 }
+        )
+        let asbd24 = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(int24Packed)!)?.pointee)
+        #expect(extractor.extractStereo(from: int24Packed, asbd: asbd24, frameCount: 480, left: &left, right: &right) == true)
+        #expect(abs(left[10] - 0.50) < 0.002)
+        #expect(abs(right[10] - (-0.25)) < 0.002)
+        #expect(extractor.extractMono(from: int24Packed, asbd: asbd24, frameCount: 480, into: &mono) == true)
+        #expect(abs(mono[10] - 0.125) < 0.002)
+
+        // 2. 24-bit signed integer stored high-aligned inside 32-bit words.
+        let int24In32 = try makeInterleavedInt24In32SampleBuffer(
+            sampleRate: 48_000,
+            channels: 1,
+            frameCount: 480,
+            alignedHigh: true,
+            presentationTime: .zero,
+            generator: { _ in 0.40 }
+        )
+        let asbd24In32 = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(int24In32)!)?.pointee)
+        #expect(extractor.extractStereo(from: int24In32, asbd: asbd24In32, frameCount: 480, left: &left, right: &right) == true)
+        #expect(abs(left[10] - 0.40) < 0.002)
+        #expect(abs(right[10] - 0.40) < 0.002)
+
+        // 3. Big-endian Int16 exercises the CoreAudio AudioConverter fallback path.
+        let bigEndianInt16 = try makeBigEndianMonoInt16SampleBuffer(
+            sampleRate: 48_000,
+            frameCount: 480,
+            presentationTime: .zero,
+            value: 0.30
+        )
+        let asbdBE = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(bigEndianInt16)!)?.pointee)
+        #expect(extractor.extractStereo(from: bigEndianInt16, asbd: asbdBE, frameCount: 480, left: &left, right: &right) == true)
+        #expect(abs(left[10] - 0.30) < 0.005)
+        #expect(abs(right[10] - 0.30) < 0.005)
+
+        // 4. End-to-end 10-bit HEVC MP4 with real host-clock nanosecond PTS, non-interleaved silent
+        //    48 kHz system audio, and audible 24-bit packed USB microphone audio -> audible Track 1!
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-24bit-mp4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("usb24_mixed.mp4")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .hevc,
+            colorProfile: .displayP3,
+            quality: .standard,
+            use10BitHEVC: true
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: true,
+            captureMicrophone: true,
+            enableMicrophoneVoiceIsolation: false,
+            separateAudioTracks: false
+        )
+        try writer.start()
+
+        let baseHostPTS = CMClockGetTime(CMClockGetHostTimeClock())
+        var audioStep = 0
+        for index in 0..<15 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            let videoPTS = CMTimeAdd(baseHostPTS, CMTime(value: CMTimeValue(index), timescale: 30))
+            _ = writer.appendPixelBuffer(pb, presentationTime: videoPTS)
+
+            let targetAudioStep = min(25, ((index + 1) * 25 + 14) / 15)
+            while audioStep < targetAudioStep {
+                let pts = CMTimeAdd(baseHostPTS, CMTime(value: CMTimeValue(audioStep * 960), timescale: 48_000))
+                let silentSys = try makeStereoNonInterleavedFloatSampleBuffer(
+                    sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                    left: { _ in 0 }, right: { _ in 0 }
+                )
+                let usb24Mic = try makeInterleavedInt24PackedSampleBuffer(
+                    sampleRate: 48_000, channels: 2, frameCount: 960, presentationTime: pts,
+                    generator: { i, _ in sin(Float(audioStep * 960 + i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.45 }
+                )
+                writer.writerQueue.sync {
+                    writer.appendStreamSampleBuffer(silentSys, of: .audio)
+                    writer.appendStreamSampleBuffer(usb24Mic, of: .microphone)
+                }
+                audioStep += 1
+            }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+
+        let savedURL = try await writer.finish().get()
+        let asset = AVURLAsset(url: savedURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(audioTracks.count == 1)
+        let track = try #require(audioTracks.first)
+        let peakAmplitude = try decodeMaxAbsAudioAmplitude(asset: asset, track: track)
+        #expect(peakAmplitude > 0.20, "Expected audible 24-bit USB mic signal on mixed MP4 Track 1, got peak \(peakAmplitude)")
     }
 
     @Test func `AVAssetWriter mixes silent system audio and audible mic into one playable stereo MP4 audio track`() async throws {
@@ -949,6 +1086,232 @@ struct ScreenRecordingTests {
         let asset = AVURLAsset(url: savedURL)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         #expect(audioTracks.count == 2)
+    }
+
+    private func makeStereoNonInterleavedFloatSampleBuffer(
+        sampleRate: Double,
+        frameCount: Int,
+        presentationTime: CMTime,
+        left: (Int) -> Float,
+        right: (Int) -> Float
+    ) throws -> CMSampleBuffer {
+        var leftSamples = [Float](repeating: 0, count: frameCount)
+        var rightSamples = [Float](repeating: 0, count: frameCount)
+        for i in 0..<frameCount {
+            leftSamples[i] = left(i)
+            rightSamples[i] = right(i)
+        }
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        let planeBytes = frameCount * MemoryLayout<Float>.size
+        let totalBytes = planeBytes * 2
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: totalBytes,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = leftSamples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: planeBytes)
+        }
+        _ = rightSamples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: planeBytes, dataLength: planeBytes)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
+    }
+
+    private func makeInterleavedInt24PackedSampleBuffer(
+        sampleRate: Double,
+        channels: Int,
+        frameCount: Int,
+        presentationTime: CMTime,
+        generator: (Int, Int) -> Float
+    ) throws -> CMSampleBuffer {
+        var bytes = [UInt8](repeating: 0, count: frameCount * channels * 3)
+        for i in 0..<frameCount {
+            for ch in 0..<channels {
+                let clamped = max(-1.0, min(0.999999, generator(i, ch)))
+                let v = Int32((clamped * 8_388_607.0).rounded())
+                let base = (i * channels + ch) * 3
+                bytes[base] = UInt8(truncatingIfNeeded: v)
+                bytes[base + 1] = UInt8(truncatingIfNeeded: v >> 8)
+                bytes[base + 2] = UInt8(truncatingIfNeeded: v >> 16)
+            }
+        }
+        let bpf = UInt32(channels * 3)
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bpf,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bpf,
+            mChannelsPerFrame: UInt32(channels),
+            mBitsPerChannel: 24,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes.count,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: bytes.count,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = bytes.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes.count)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
+    }
+
+    private func makeInterleavedInt24In32SampleBuffer(
+        sampleRate: Double,
+        channels: Int,
+        frameCount: Int,
+        alignedHigh: Bool,
+        presentationTime: CMTime,
+        generator: (Int) -> Float
+    ) throws -> CMSampleBuffer {
+        var words = [Int32](repeating: 0, count: frameCount * channels)
+        for i in 0..<frameCount {
+            let clamped = max(-1.0, min(0.999999, generator(i)))
+            let v24 = Int32((clamped * 8_388_607.0).rounded())
+            let word = alignedHigh ? (v24 << 8) : v24
+            for ch in 0..<channels {
+                words[i * channels + ch] = word
+            }
+        }
+        let bpf = UInt32(channels * 4)
+        let flags: AudioFormatFlags = kAudioFormatFlagIsSignedInteger | (alignedHigh ? kAudioFormatFlagIsAlignedHigh : 0)
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: flags,
+            mBytesPerPacket: bpf,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bpf,
+            mChannelsPerFrame: UInt32(channels),
+            mBitsPerChannel: 24,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        let byteCount = words.count * MemoryLayout<Int32>.size
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = words.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
+    }
+
+    private func makeBigEndianMonoInt16SampleBuffer(
+        sampleRate: Double,
+        frameCount: Int,
+        presentationTime: CMTime,
+        value: Float
+    ) throws -> CMSampleBuffer {
+        let s = Int16((max(-1.0, min(0.9999, value)) * 32_767.0).rounded()).bigEndian
+        let samples = [Int16](repeating: s, count: frameCount)
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsBigEndian,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        let byteCount = samples.count * MemoryLayout<Int16>.size
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = samples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
     }
 
     private func makeStereoInterleavedFloatSampleBuffer(
