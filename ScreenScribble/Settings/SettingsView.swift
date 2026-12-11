@@ -1974,6 +1974,7 @@ private struct CameraSettingsPane: View {
                         let name = state.displayName(forCameraID: cameraID, connectedDevices: devices)
                         let symbol = live?.symbolName ?? CameraDeviceInfo.symbolName(forName: name, isExternal: false)
                         let dotColor = statusDotColor(for: cameraID, isConnected: live != nil)
+                        let layerIndex = state.profile(for: cameraID).layerIndex
                         let statusText: String = {
                             guard live != nil else { return "\(name) (Offline)" }
                             if !state.isCameraEnabled(cameraID) { return "\(name) (Hidden)" }
@@ -1987,9 +1988,9 @@ private struct CameraSettingsPane: View {
                             title: name,
                             symbolName: symbol,
                             statusDotColor: dotColor,
-                            badgeText: nil,
+                            badgeText: "#\(layerIndex)",
                             isSelected: currentTab == .camera(cameraID),
-                            helpText: statusText
+                            helpText: "\(statusText) · Layer #\(layerIndex) (lower stays on top)"
                         ) {
                             state.editingCameraID = cameraID
                             activeSubTab = .camera(cameraID)
@@ -2160,6 +2161,25 @@ private struct CameraSettingsPane: View {
 
                         Spacer(minLength: 8)
 
+                        HStack(spacing: 4) {
+                            Text("#\(deviceProfile.layerIndex)")
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 24, alignment: .trailing)
+                            Stepper(
+                                "",
+                                value: Binding(
+                                    get: { state.profile(for: cameraID).layerIndex },
+                                    set: { newValue in updateProfile(for: cameraID) { $0.layerIndex = newValue } }
+                                ),
+                                in: CameraDeviceProfile.layerIndexRange
+                            )
+                            .labelsHidden()
+                            .controlSize(.small)
+                        }
+                        .help("Layer Order (#\(deviceProfile.layerIndex)) — lower numbers stay on top of higher numbers when cameras overlap")
+
                         Toggle(isOn: Binding(
                             get: { state.isCameraEnabled(cameraID) },
                             set: { state.setCameraEnabled($0, for: cameraID) }
@@ -2190,7 +2210,7 @@ private struct CameraSettingsPane: View {
                     }
                 }
 
-                Text("Only these cameras can connect and appear in the menu bar. Click a camera's tab above or **Configure** to customize it. Toggle a switch to temporarily hide it without removing it.")
+                Text("Only these cameras can connect and appear in the menu bar. Click a camera's tab above or **Configure** to customize it. Lower layer numbers (**#0**, **#1**, …) stay on top of higher numbers when overlays overlap.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2665,6 +2685,28 @@ private struct CameraSettingsPane: View {
                     Label("Cycle Corner", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(.bordered)
+            }
+
+            Stepper(
+                value: Binding(
+                    get: { profile.layerIndex },
+                    set: { newValue in updateProfile(for: cameraID) { $0.layerIndex = newValue } }
+                ),
+                in: CameraDeviceProfile.layerIndexRange
+            ) {
+                HStack {
+                    SettingsRowLabel(
+                        title: "Layer Order",
+                        subtitle: "Lower numbers stay on top of higher numbers when camera overlays overlap.",
+                        symbol: "square.3.layers.3d.top.filled",
+                        color: .purple
+                    )
+                    Spacer()
+                    Text("#\(profile.layerIndex)")
+                        .fontWeight(.semibold)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Toggle(isOn: Binding(

@@ -30,6 +30,11 @@ final class CameraOverlayPanel: NSPanel {
         set { overlayContentView.onShiftOptionClickTuck = newValue }
     }
 
+    var onNeedsZOrderSync: (() -> Void)? {
+        get { overlayContentView.onNeedsZOrderSync }
+        set { overlayContentView.onNeedsZOrderSync = newValue }
+    }
+
     var onTuckStateChanged: ((CameraTuckEdge?) -> Void)?
     private(set) var tuckedEdge: CameraTuckEdge? = nil
     var isTucked: Bool { tuckedEdge != nil }
@@ -114,12 +119,13 @@ final class CameraOverlayPanel: NSPanel {
             : CanvasPanel.boardCameraUnderStrokesLevel
     }
 
+    @discardableResult
     func updateWindowLevel(
         hoverBehavior: CameraHoverBehavior,
         isOverlayVisible: Bool,
         boardMode: BoardMode,
         optionKeyHeld: Bool
-    ) {
+    ) -> Bool {
         let target = Self.targetWindowLevel(
             hoverBehavior: hoverBehavior,
             isOverlayVisible: isOverlayVisible,
@@ -130,7 +136,9 @@ final class CameraOverlayPanel: NSPanel {
         if level != target {
             level = target
             orderFrontRegardless()
+            return true
         }
+        return false
     }
 
     func tuck(to edge: CameraTuckEdge, in visibleFrame: NSRect, animated: Bool) {
@@ -422,9 +430,10 @@ final class CameraOverlayPanel: NSPanel {
     }
 }
 
-enum CameraContextMenuAction: Sendable {
+enum CameraContextMenuAction: Equatable, Sendable {
     case cycleCorner
     case snapTo(CameraSmartPosition)
+    case setLayerIndex(Int)
     case tuck(CameraTuckEdge)
     case untuck
     case toggleFullScreen
@@ -578,6 +587,7 @@ final class CameraOverlayContentView: NSView {
     var onContextMenuAction: ((CameraContextMenuAction) -> Void)?
     var onToggleFullScreen: (() -> Void)?
     var onShiftOptionClickTuck: (() -> Void)?
+    var onNeedsZOrderSync: (() -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -1059,8 +1069,17 @@ final class CameraOverlayContentView: NSView {
         return featureEnabled || isFullScreen
     }
 
+    private func scheduleZOrderSync() {
+        guard onNeedsZOrderSync != nil else { return }
+        onNeedsZOrderSync?()
+        DispatchQueue.main.async { [weak self] in
+            self?.onNeedsZOrderSync?()
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
+        defer { scheduleZOrderSync() }
         activeLatchedPosition = nil
         if tuckedEdge != nil {
             dragStartedWhileTucked = true
@@ -1144,6 +1163,7 @@ final class CameraOverlayContentView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard let window else { return }
+        defer { onNeedsZOrderSync?() }
         guard let startMouse = dragStartMouseScreen else {
             if let panel = window as? CameraOverlayPanel, !panel.isTucked {
                 let shouldIgnore = !event.modifierFlags.contains(.option)
@@ -1236,6 +1256,11 @@ final class CameraOverlayContentView: NSView {
     // MARK: - Right-Click Context Menu
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        if onNeedsZOrderSync != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.onNeedsZOrderSync?()
+            }
+        }
         let menu = NSMenu(title: cameraName)
 
         let header = NSMenuItem(title: cameraName, action: nil, keyEquivalent: "")
@@ -1258,6 +1283,44 @@ final class CameraOverlayContentView: NSView {
         let snapRoot = NSMenuItem(title: "Snap To", action: nil, keyEquivalent: "")
         snapRoot.submenu = snapMenu
         menu.addItem(snapRoot)
+
+        let layerMenu = NSMenu(title: "Layer Order")
+        let lowerBound = CameraDeviceProfile.layerIndexRange.lowerBound
+        let upperBound = CameraDeviceProfile.layerIndexRange.upperBound
+        let canBringForward = profile.layerIndex > lowerBound
+        let bringForwardItem = NSMenuItem(
+            title: canBringForward ? "Bring Forward (#\(profile.layerIndex - 1))" : "Bring Forward",
+            action: canBringForward ? #selector(handleSetLayerIndex(_:)) : nil,
+            keyEquivalent: ""
+        )
+        bringForwardItem.target = self
+        bringForwardItem.representedObject = profile.layerIndex - 1
+        bringForwardItem.isEnabled = canBringForward
+        layerMenu.addItem(bringForwardItem)
+
+        let canSendBackward = profile.layerIndex < upperBound
+        let sendBackwardItem = NSMenuItem(
+            title: canSendBackward ? "Send Backward (#\(profile.layerIndex + 1))" : "Send Backward",
+            action: canSendBackward ? #selector(handleSetLayerIndex(_:)) : nil,
+            keyEquivalent: ""
+        )
+        sendBackwardItem.target = self
+        sendBackwardItem.representedObject = profile.layerIndex + 1
+        sendBackwardItem.isEnabled = canSendBackward
+        layerMenu.addItem(sendBackwardItem)
+
+        layerMenu.addItem(.separator())
+        for index in 0...5 {
+            let itemTitle = (index == 0) ? "#0 (Top)" : "#\(index)"
+            let item = NSMenuItem(title: itemTitle, action: #selector(handleSetLayerIndex(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = index
+            item.state = (profile.layerIndex == index) ? .on : .off
+            layerMenu.addItem(item)
+        }
+        let layerRoot = NSMenuItem(title: "Layer Order (#\(profile.layerIndex))", action: nil, keyEquivalent: "")
+        layerRoot.submenu = layerMenu
+        menu.addItem(layerRoot)
 
         if isFullScreen || profile.optionDoubleClickFullScreen {
             let fullScreenItem = NSMenuItem(
@@ -1359,6 +1422,11 @@ final class CameraOverlayContentView: NSView {
         guard let raw = sender.representedObject as? String,
               let pos = CameraSmartPosition(rawValue: raw) else { return }
         onContextMenuAction?(.snapTo(pos))
+    }
+
+    @objc private func handleSetLayerIndex(_ sender: NSMenuItem) {
+        guard let index = sender.representedObject as? Int else { return }
+        onContextMenuAction?(.setLayerIndex(index))
     }
 
     @objc private func handleTuckLeft() {

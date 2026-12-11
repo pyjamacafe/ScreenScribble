@@ -127,6 +127,7 @@ final class OverlayWindowManager {
             }
             self.updateCameraPanelPlacement(for: cameraID, animated: animated)
             self.evaluateCameraHoverState()
+            self.applyCameraZOrder()
         }
         state.onSuspendGlobalHotkeys = { [weak self] suspended in
             guard let self else { return }
@@ -831,6 +832,7 @@ final class OverlayWindowManager {
                 )
                 created.onPositionCommitted = { [weak self] origin, snapped in
                     self?.state.commitCameraDrag(for: cameraID, origin: origin, snappedPosition: snapped)
+                    self?.applyCameraZOrder()
                 }
                 created.onContextMenuAction = { [weak self] action in
                     self?.handleCameraContextMenuAction(action, for: cameraID)
@@ -843,6 +845,10 @@ final class OverlayWindowManager {
                 }
                 created.onTuckStateChanged = { [weak self] _ in
                     self?.evaluateCameraHoverState()
+                    self?.applyCameraZOrder()
+                }
+                created.onNeedsZOrderSync = { [weak self] in
+                    self?.applyCameraZOrder()
                 }
                 cameraOverlayPanels[cameraID] = created
                 created.orderFrontRegardless()
@@ -873,6 +879,7 @@ final class OverlayWindowManager {
         }
         syncCameraHoverMonitors()
         evaluateCameraHoverState()
+        applyCameraZOrder()
     }
 
     /// Lightweight camera profile update path that avoids `AVCaptureDevice.DiscoverySession`
@@ -882,6 +889,7 @@ final class OverlayWindowManager {
 
         let optionHeld = NSEvent.modifierFlags.contains(.option)
         var needsHoverSync = false
+        var needsZOrderSync = false
 
         for (cameraID, panel) in cameraOverlayPanels {
             let profile = state.profile(for: cameraID)
@@ -914,13 +922,20 @@ final class OverlayWindowManager {
                     animated: true
                 )
                 needsHoverSync = true
+                needsZOrderSync = true
             }
-            panel.updateWindowLevel(
+            if panel.updateWindowLevel(
                 hoverBehavior: profile.hoverBehavior,
                 isOverlayVisible: state.isOverlayVisible,
                 boardMode: state.boardMode,
                 optionKeyHeld: optionHeld
-            )
+            ) {
+                needsZOrderSync = true
+            }
+
+            if previous?.layerIndex != profile.layerIndex {
+                needsZOrderSync = true
+            }
 
             let sizeChanged = (previous?.overlaySize != profile.overlaySize)
             let positionAlsoChanged = (previous?.position != profile.position || previous?.customOrigin != profile.customOrigin)
@@ -936,6 +951,9 @@ final class OverlayWindowManager {
         if needsHoverSync {
             syncCameraHoverMonitors()
             evaluateCameraHoverState()
+        }
+        if needsZOrderSync {
+            applyCameraZOrder()
         }
     }
 
@@ -1131,15 +1149,18 @@ final class OverlayWindowManager {
         let cursor = NSEvent.mouseLocation
         let optionHeld = NSEvent.modifierFlags.contains(.option)
         lastOptionKeyHeld = optionHeld
+        var anyLevelChanged = false
 
         for (cameraID, panel) in cameraOverlayPanels {
             let profile = state.profile(for: cameraID)
-            panel.updateWindowLevel(
+            if panel.updateWindowLevel(
                 hoverBehavior: profile.hoverBehavior,
                 isOverlayVisible: state.isOverlayVisible,
                 boardMode: state.boardMode,
                 optionKeyHeld: optionHeld
-            )
+            ) {
+                anyLevelChanged = true
+            }
             guard profile.hoverBehavior != .off else {
                 panel.resetHoverState(optionKeyHeld: optionHeld)
                 continue
@@ -1154,6 +1175,10 @@ final class OverlayWindowManager {
                 hoverOpacity: profile.hoverOpacity,
                 optionKeyHeld: optionHeld
             )
+        }
+
+        if anyLevelChanged {
+            applyCameraZOrder()
         }
     }
 
@@ -1189,6 +1214,68 @@ final class OverlayWindowManager {
                 optionKeyHeld: optionKeyHeld
             )
         }
+        applyCameraZOrder()
+    }
+
+    /// Orders camera IDs back-to-front so applying `.above` in sequence places the camera
+    /// with the lowest `layerIndex` strictly on top of all others.
+    /// Ties break deterministically by `selectionOrder` (earlier selected stays on top),
+    /// then lexicographically by camera ID.
+    nonisolated static func backToFrontCameraOrder(
+        cameraIDs: [String],
+        layerIndexForID: (String) -> Int,
+        selectionOrder: [String]
+    ) -> [String] {
+        guard cameraIDs.count > 1 else { return cameraIDs }
+        var selectionRank: [String: Int] = [:]
+        selectionRank.reserveCapacity(selectionOrder.count)
+        for (idx, id) in selectionOrder.enumerated() where selectionRank[id] == nil {
+            selectionRank[id] = idx
+        }
+        let fallbackRank = selectionOrder.count
+        return cameraIDs.sorted { lhs, rhs in
+            let lhsIndex = layerIndexForID(lhs)
+            let rhsIndex = layerIndexForID(rhs)
+            if lhsIndex != rhsIndex {
+                return lhsIndex > rhsIndex
+            }
+            let lhsRank = selectionRank[lhs] ?? fallbackRank
+            let rhsRank = selectionRank[rhs] ?? fallbackRank
+            if lhsRank != rhsRank {
+                return lhsRank > rhsRank
+            }
+            return lhs > rhs
+        }
+    }
+
+    /// Enforces deterministic camera Z-order within each window level so lower `layerIndex`
+    /// values always float strictly above higher `layerIndex` values.
+    private func applyCameraZOrder() {
+        guard state.showCameraOverlay, cameraOverlayPanels.count > 1 else { return }
+
+        var groupsByLevel: [Int: [String]] = [:]
+        for (cameraID, panel) in cameraOverlayPanels where panel.isVisible && panel.windowNumber > 0 {
+            groupsByLevel[panel.level.rawValue, default: []].append(cameraID)
+        }
+
+        let selectionOrder = state.selectedCameraIDs
+        for cameraIDs in groupsByLevel.values where cameraIDs.count > 1 {
+            let backToFront = Self.backToFrontCameraOrder(
+                cameraIDs: cameraIDs,
+                layerIndexForID: { [state] id in state.profile(for: id).layerIndex },
+                selectionOrder: selectionOrder
+            )
+            guard let firstID = backToFront.first,
+                  var belowWindowNumber = cameraOverlayPanels[firstID]?.windowNumber,
+                  belowWindowNumber > 0 else {
+                continue
+            }
+            for cameraID in backToFront.dropFirst() {
+                guard let panel = cameraOverlayPanels[cameraID], panel.windowNumber > 0 else { continue }
+                panel.order(.above, relativeTo: belowWindowNumber)
+                belowWindowNumber = panel.windowNumber
+            }
+        }
     }
 
     private func tuckCameraToNearestEdge(for cameraID: String, animated: Bool) {
@@ -1220,6 +1307,7 @@ final class OverlayWindowManager {
             fallback: fallbackEdge
         )
         panel.tuck(to: edge, in: targetScreen.visibleFrame, animated: animated)
+        applyCameraZOrder()
     }
 
     private func toggleCameraFullScreen(for cameraID: String, animated: Bool) {
@@ -1255,6 +1343,7 @@ final class OverlayWindowManager {
             panel.enterFullScreen(in: targetScreen.frame, animated: animated)
         }
         evaluateCameraHoverState()
+        applyCameraZOrder()
     }
 
     private func handleCameraContextMenuAction(_ action: CameraContextMenuAction, for cameraID: String) {
@@ -1267,6 +1356,10 @@ final class OverlayWindowManager {
             cameraOverlayPanels[cameraID]?.clearTuckState()
             cameraOverlayPanels[cameraID]?.clearFullScreenState()
             state.snapCamera(cameraID, to: position)
+        case .setLayerIndex(let index):
+            var profile = state.profile(for: cameraID)
+            profile.layerIndex = index
+            state.setProfile(profile, for: cameraID)
         case .tuck(let edge):
             guard let panel = cameraOverlayPanels[cameraID] else { return }
             if panel.isFullScreen {

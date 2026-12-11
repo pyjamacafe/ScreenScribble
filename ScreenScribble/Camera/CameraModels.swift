@@ -712,6 +712,8 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     static let borderWidthRange: ClosedRange<CGFloat> = 0...8
     static let zoomRange: ClosedRange<Double> = 1.0...3.0
     static let hoverOpacityRange: ClosedRange<Double> = 0.0...0.60
+    static let layerIndexRange: ClosedRange<Int> = 0...99
+    static let defaultLayerIndex: Int = 1
 
     var aspectRatio: CameraAspectRatio
     var shape: CameraShape
@@ -729,6 +731,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
     var startTucked: Bool
     var optionDoubleClickFullScreen: Bool
     var shiftOptionClickToTuck: Bool
+    var layerIndex: Int
     var caption: CameraCaptionStyle
 
     static let `default` = CameraDeviceProfile(
@@ -748,6 +751,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         startTucked: false,
         optionDoubleClickFullScreen: false,
         shiftOptionClickToTuck: false,
+        layerIndex: defaultLayerIndex,
         caption: .default
     )
 
@@ -768,6 +772,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         startTucked: Bool = false,
         optionDoubleClickFullScreen: Bool = false,
         shiftOptionClickToTuck: Bool = false,
+        layerIndex: Int = CameraDeviceProfile.defaultLayerIndex,
         caption: CameraCaptionStyle = .default
     ) {
         self.aspectRatio = aspectRatio
@@ -786,13 +791,14 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.startTucked = startTucked
         self.optionDoubleClickFullScreen = optionDoubleClickFullScreen
         self.shiftOptionClickToTuck = shiftOptionClickToTuck
+        self.layerIndex = layerIndex
         self.caption = caption
     }
 
     private enum CodingKeys: String, CodingKey {
         case aspectRatio, shape, edgeStyle, width, cornerRadius, edgeFeatherAmount
         case borderWidth, isMirrored, zoom, position, customOrigin, hoverBehavior, hoverOpacity, startTucked
-        case optionDoubleClickFullScreen, shiftOptionClickToTuck
+        case optionDoubleClickFullScreen, shiftOptionClickToTuck, layerIndex
         case caption
     }
 
@@ -814,6 +820,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
         self.startTucked = try c.decodeIfPresent(Bool.self, forKey: .startTucked) ?? false
         self.optionDoubleClickFullScreen = try c.decodeIfPresent(Bool.self, forKey: .optionDoubleClickFullScreen) ?? false
         self.shiftOptionClickToTuck = try c.decodeIfPresent(Bool.self, forKey: .shiftOptionClickToTuck) ?? false
+        self.layerIndex = try c.decodeIfPresent(Int.self, forKey: .layerIndex) ?? Self.defaultLayerIndex
         self.caption = try c.decodeIfPresent(CameraCaptionStyle.self, forKey: .caption) ?? .default
     }
 
@@ -835,6 +842,7 @@ struct CameraDeviceProfile: Codable, Equatable, Sendable {
             startTucked: startTucked,
             optionDoubleClickFullScreen: optionDoubleClickFullScreen,
             shiftOptionClickToTuck: shiftOptionClickToTuck,
+            layerIndex: min(max(layerIndex, Self.layerIndexRange.lowerBound), Self.layerIndexRange.upperBound),
             caption: caption.clamped()
         )
     }

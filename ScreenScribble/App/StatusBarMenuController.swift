@@ -760,6 +760,47 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                             }
                         })
 
+                        let currentLayer = deviceProfile.layerIndex
+                        let lowerLayerBound = CameraDeviceProfile.layerIndexRange.lowerBound
+                        let upperLayerBound = CameraDeviceProfile.layerIndexRange.upperBound
+                        camMenu.addItem(makeSubmenuItem(title: "Layer Order: #\(currentLayer)", symbol: "square.3.layers.3d.top.filled") { layerMenu in
+                            let canBringForward = currentLayer > lowerLayerBound
+                            layerMenu.addItem(makeItem(
+                                title: canBringForward ? "Bring Forward (#\(currentLayer - 1))" : "Bring Forward",
+                                symbol: "square.2.layers.3d.top.filled",
+                                isEnabled: canBringForward,
+                                action: { [state] in
+                                    var updated = state.profile(for: device.id)
+                                    updated.layerIndex = max(lowerLayerBound, updated.layerIndex - 1)
+                                    state.setProfile(updated, for: device.id)
+                                }
+                            ))
+                            let canSendBackward = currentLayer < upperLayerBound
+                            layerMenu.addItem(makeItem(
+                                title: canSendBackward ? "Send Backward (#\(currentLayer + 1))" : "Send Backward",
+                                symbol: "square.2.layers.3d.bottom.filled",
+                                isEnabled: canSendBackward,
+                                action: { [state] in
+                                    var updated = state.profile(for: device.id)
+                                    updated.layerIndex = min(upperLayerBound, updated.layerIndex + 1)
+                                    state.setProfile(updated, for: device.id)
+                                }
+                            ))
+                            layerMenu.addItem(.separator())
+                            for index in 0...5 {
+                                layerMenu.addItem(makeItem(
+                                    title: index == 0 ? "#0 (Top)" : "#\(index)",
+                                    symbol: "number",
+                                    isOn: currentLayer == index,
+                                    action: { [state] in
+                                        var updated = state.profile(for: device.id)
+                                        updated.layerIndex = index
+                                        state.setProfile(updated, for: device.id)
+                                    }
+                                ))
+                            }
+                        })
+
                         camMenu.addItem(makeSubmenuItem(title: "Edge Style: \(deviceProfile.edgeStyle.title)", symbol: "square.on.square") { styleMenu in
                             for style in CameraEdgeStyle.allCases {
                                 styleMenu.addItem(makeItem(

@@ -262,13 +262,15 @@ final class UpdateManagerTests: XCTestCase {
         let cycleTask = Task { @MainActor in
             await manager.cyclePermissions(kinds: [.accessibility, .screenRecording], waitForManualToggles: true)
         }
-        await Task.yield()
-        await Task.yield()
+        for _ in 0..<50 where manager.activeCycleKind != .accessibility || manager.stepStates[.accessibility] != .awaitingToggle {
+            await Task.yield()
+        }
         XCTAssertEqual(manager.activeCycleKind, .accessibility)
         mockStatuses[.accessibility] = .granted
         manager.refreshAllStatuses()
-        await Task.yield()
-        await Task.yield()
+        for _ in 0..<50 where manager.activeCycleKind != .screenRecording || manager.stepStates[.screenRecording] != .awaitingToggle {
+            await Task.yield()
+        }
         XCTAssertEqual(manager.activeCycleKind, .screenRecording)
         manager.advanceCycleStep(markSkipped: true)
         await cycleTask.value

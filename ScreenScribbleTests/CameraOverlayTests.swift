@@ -580,6 +580,7 @@ final class CameraOverlayTests: XCTestCase {
         )
         defer {
             panel.detachSession()
+            panel.orderOut(nil)
             panel.close()
         }
         XCTAssertFalse(panel.overlayContentView.isCaptionVisible)
@@ -777,6 +778,7 @@ final class CameraOverlayTests: XCTestCase {
         )
         defer {
             panel.detachSession()
+            panel.orderOut(nil)
             panel.close()
         }
         var tuckTriggeredCount = 0
@@ -818,6 +820,7 @@ final class CameraOverlayTests: XCTestCase {
         )
         defer {
             panel.detachSession()
+            panel.orderOut(nil)
             panel.close()
         }
 
@@ -887,5 +890,199 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertTrue(panel.hasShadow)
         XCTAssertEqual(panel.frame, initialFrame)
         XCTAssertLessThan(panel.overlayContentView.captionFrameInContent.maxY, panel.overlayContentView.videoFrameInContent.minY)
+    }
+
+    @MainActor
+    func testCameraLayerIndexDefaultPersistenceClampingAndBackToFrontOrdering() throws {
+        // Default profile starts at layerIndex 1 and clamps out-of-range values to 0...99.
+        XCTAssertEqual(CameraDeviceProfile.default.layerIndex, 1)
+        var lowProfile = CameraDeviceProfile.default
+        lowProfile.layerIndex = -5
+        XCTAssertEqual(lowProfile.clamped().layerIndex, 0)
+
+        var highProfile = CameraDeviceProfile.default
+        highProfile.layerIndex = 250
+        XCTAssertEqual(highProfile.clamped().layerIndex, 99)
+
+        // Legacy profile JSON without `layerIndex` decodes safely to default (1).
+        let legacyJSON = #"{"aspectRatio":"ratio4x3","shape":"roundedRect","width":280}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(CameraDeviceProfile.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.layerIndex, CameraDeviceProfile.defaultLayerIndex)
+
+        // Persistence round-trip via SessionState.
+        let suiteName = "com.screenscribble.tests.cameraLayerIndex.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        var customProfile = CameraDeviceProfile.default
+        customProfile.layerIndex = 0
+        state.setProfile(customProfile, for: "cam-front")
+        var backProfile = CameraDeviceProfile.default
+        backProfile.layerIndex = 4
+        state.setProfile(backProfile, for: "cam-back")
+
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.profile(for: "cam-front").layerIndex, 0)
+        XCTAssertEqual(reloaded.profile(for: "cam-back").layerIndex, 4)
+
+        // Pure back-to-front Z-ordering: lowest layerIndex ends up LAST (topmost).
+        let indices: [String: Int] = [
+            "cam-a": 3,
+            "cam-b": 0,
+            "cam-c": 1,
+            "cam-d": 2
+        ]
+        let ordered = OverlayWindowManager.backToFrontCameraOrder(
+            cameraIDs: ["cam-a", "cam-b", "cam-c", "cam-d"],
+            layerIndexForID: { indices[$0] ?? 1 },
+            selectionOrder: ["cam-a", "cam-b", "cam-c", "cam-d"]
+        )
+        XCTAssertEqual(ordered, ["cam-a", "cam-d", "cam-c", "cam-b"])
+
+        // Ties break deterministically by selectionOrder (earlier selected stays on top), then ID.
+        let tieOrdered = OverlayWindowManager.backToFrontCameraOrder(
+            cameraIDs: ["cam-2", "cam-1", "cam-3"],
+            layerIndexForID: { _ in 1 },
+            selectionOrder: ["cam-1", "cam-2", "cam-3"]
+        )
+        XCTAssertEqual(tieOrdered, ["cam-3", "cam-2", "cam-1"])
+
+        let unselectedTie = OverlayWindowManager.backToFrontCameraOrder(
+            cameraIDs: ["cam-a", "cam-b"],
+            layerIndexForID: { _ in 2 },
+            selectionOrder: []
+        )
+        XCTAssertEqual(unselectedTie, ["cam-b", "cam-a"])
+
+        // Single or empty lists return unchanged.
+        XCTAssertEqual(
+            OverlayWindowManager.backToFrontCameraOrder(cameraIDs: ["solo"], layerIndexForID: { _ in 1 }, selectionOrder: ["solo"]),
+            ["solo"]
+        )
+        XCTAssertEqual(
+            OverlayWindowManager.backToFrontCameraOrder(cameraIDs: [], layerIndexForID: { _ in 1 }, selectionOrder: []),
+            []
+        )
+    }
+
+    @MainActor
+    func testCameraOverlayPanelLayerOrderContextMenuLevelChangeAndZOrderSync() {
+        // Verify SF Symbols used for layer order UI resolve on macOS.
+        for symbol in [
+            "square.3.layers.3d.top.filled",
+            "square.2.layers.3d.top.filled",
+            "square.2.layers.3d.bottom.filled",
+            "number"
+        ] {
+            XCTAssertNotNil(NSImage(systemSymbolName: symbol, accessibilityDescription: nil), "Missing SF Symbol: \(symbol)")
+        }
+
+        let session = AVCaptureSession()
+        var profile = CameraDeviceProfile.default
+        profile.layerIndex = 2
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-z-panel",
+            cameraName: "Overhead Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        // Context menu exposes Layer Order submenu with Bring Forward / Send Backward / #0..#5.
+        var receivedActions: [CameraContextMenuAction] = []
+        panel.onContextMenuAction = { receivedActions.append($0) }
+
+        let dummyRightClick = NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: .zero,
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        )!
+        let menu = panel.overlayContentView.menu(for: dummyRightClick)
+        let layerRoot = menu?.items.first(where: { $0.title == "Layer Order (#2)" })
+        XCTAssertNotNil(layerRoot)
+        let layerSubmenu = layerRoot?.submenu
+        XCTAssertNotNil(layerSubmenu)
+
+        let bringForward = layerSubmenu?.items.first(where: { $0.title == "Bring Forward (#1)" })
+        XCTAssertNotNil(bringForward)
+        XCTAssertTrue(bringForward?.isEnabled == true)
+
+        let sendBackward = layerSubmenu?.items.first(where: { $0.title == "Send Backward (#3)" })
+        XCTAssertNotNil(sendBackward)
+        XCTAssertTrue(sendBackward?.isEnabled == true)
+
+        let currentItem = layerSubmenu?.items.first(where: { $0.title == "#2" })
+        XCTAssertEqual(currentItem?.state, .on)
+
+        let topItem = layerSubmenu?.items.first(where: { $0.title == "#0 (Top)" })
+        XCTAssertNotNil(topItem)
+        XCTAssertEqual(topItem?.state, .off)
+
+        // Triggering a Layer Order menu item delivers `.setLayerIndex`.
+        if let bringForward, let action = bringForward.action {
+            NSApp.sendAction(action, to: bringForward.target, from: bringForward)
+        }
+        if let topItem, let action = topItem.action {
+            NSApp.sendAction(action, to: topItem.target, from: topItem)
+        }
+        XCTAssertEqual(receivedActions, [.setLayerIndex(1), .setLayerIndex(0)])
+
+        // At lower bound (0), Bring Forward is disabled; at upper bound (99), Send Backward is disabled.
+        profile.layerIndex = 0
+        panel.apply(profile: profile)
+        let minMenu = panel.overlayContentView.menu(for: dummyRightClick)?
+            .items.first(where: { $0.title == "Layer Order (#0)" })?.submenu
+        XCTAssertEqual(minMenu?.items.first(where: { $0.title == "Bring Forward" })?.isEnabled, false)
+        XCTAssertEqual(minMenu?.items.first(where: { $0.title == "#0 (Top)" })?.state, .on)
+
+        profile.layerIndex = 99
+        panel.apply(profile: profile)
+        let maxMenu = panel.overlayContentView.menu(for: dummyRightClick)?
+            .items.first(where: { $0.title == "Layer Order (#99)" })?.submenu
+        XCTAssertEqual(maxMenu?.items.first(where: { $0.title == "Send Backward" })?.isEnabled, false)
+
+        // updateWindowLevel returns true only when level actually changes.
+        let initialChange = panel.updateWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .transparent,
+            optionKeyHeld: false
+        )
+        XCTAssertTrue(initialChange)
+        let repeatedSameLevel = panel.updateWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .transparent,
+            optionKeyHeld: false
+        )
+        XCTAssertFalse(repeatedSameLevel)
+
+        // Clicking a panel notifies onNeedsZOrderSync so a lower-priority camera cannot stay on top.
+        var zSyncCount = 0
+        panel.onNeedsZOrderSync = { zSyncCount += 1 }
+        let optionClick = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 20, y: 20),
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.overlayContentView.mouseDown(with: optionClick)
+        XCTAssertGreaterThanOrEqual(zSyncCount, 1)
     }
 }
