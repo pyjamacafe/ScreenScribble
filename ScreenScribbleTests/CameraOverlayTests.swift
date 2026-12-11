@@ -1085,4 +1085,107 @@ final class CameraOverlayTests: XCTestCase {
         panel.overlayContentView.mouseDown(with: optionClick)
         XCTAssertGreaterThanOrEqual(zSyncCount, 1)
     }
+
+    @MainActor
+    func testEffectiveCameraWindowLevelsPreventHigherIndexCameraJumpingAboveLowerIndexUnderAnnotations() {
+        let underTransparent = CanvasPanel.transparentCameraUnderStrokesLevel
+        let underBoard = CanvasPanel.boardCameraUnderStrokesLevel
+        let floating = CanvasPanel.floatingOverlayLevel
+
+        // User's exact scenario: Overlay 1 (#1, hover = .off) + Overlay 2 (#2, hover = .fadeClickThrough)
+        // When annotations turn on (transparent mode), Overlay 1 drops below strokes (23), so Overlay 2
+        // MUST clamp down to 23 too instead of staying at 29 above Overlay 1.
+        let transparentMixed = OverlayWindowManager.effectiveCameraWindowLevels(
+            cameraIDs: ["overlay-2", "overlay-1"],
+            layerIndexForID: { $0 == "overlay-1" ? 1 : 2 },
+            selectionOrder: ["overlay-2", "overlay-1"],
+            desiredLevelForID: { id in
+                CameraOverlayPanel.targetWindowLevel(
+                    hoverBehavior: id == "overlay-1" ? .off : .fadeClickThrough,
+                    isOverlayVisible: true,
+                    boardMode: .transparent,
+                    optionKeyHeld: false
+                )
+            }
+        )
+        XCTAssertEqual(transparentMixed["overlay-1"], underTransparent)
+        XCTAssertEqual(transparentMixed["overlay-2"], underTransparent)
+
+        // Same invariant in Whiteboard / Blackboard mode: Overlay 2 clamps to boardCameraUnderStrokesLevel.
+        let boardMixed = OverlayWindowManager.effectiveCameraWindowLevels(
+            cameraIDs: ["overlay-2", "overlay-1"],
+            layerIndexForID: { $0 == "overlay-1" ? 1 : 2 },
+            selectionOrder: ["overlay-2", "overlay-1"],
+            desiredLevelForID: { id in
+                CameraOverlayPanel.targetWindowLevel(
+                    hoverBehavior: id == "overlay-1" ? .off : .fade,
+                    isOverlayVisible: true,
+                    boardMode: .whiteboard,
+                    optionKeyHeld: false
+                )
+            }
+        )
+        XCTAssertEqual(boardMixed["overlay-1"], underBoard)
+        XCTAssertEqual(boardMixed["overlay-2"], underBoard)
+
+        // Reverse order: Face Cam (#1, hover = .fadeClickThrough) stays ABOVE annotations (29),
+        // while Desk Cam (#2, hover = .off) stays BELOW annotations (23).
+        let faceOverDesk = OverlayWindowManager.effectiveCameraWindowLevels(
+            cameraIDs: ["desk", "face"],
+            layerIndexForID: { $0 == "face" ? 1 : 2 },
+            selectionOrder: ["desk", "face"],
+            desiredLevelForID: { id in
+                CameraOverlayPanel.targetWindowLevel(
+                    hoverBehavior: id == "desk" ? .off : .fadeClickThrough,
+                    isOverlayVisible: true,
+                    boardMode: .transparent,
+                    optionKeyHeld: false
+                )
+            }
+        )
+        XCTAssertEqual(faceOverDesk["face"], floating)
+        XCTAssertEqual(faceOverDesk["desk"], underTransparent)
+
+        // 3-camera chain: #0 (fade) stays above strokes (29), #1 (off) sits under strokes (23),
+        // and #2 (fade) is clamped to under strokes (23) so it never jumps above #1.
+        let threeCams = OverlayWindowManager.effectiveCameraWindowLevels(
+            cameraIDs: ["c2", "c0", "c1"],
+            layerIndexForID: { id in
+                switch id {
+                case "c0": return 0
+                case "c1": return 1
+                default: return 2
+                }
+            },
+            selectionOrder: ["c0", "c1", "c2"],
+            desiredLevelForID: { id in
+                CameraOverlayPanel.targetWindowLevel(
+                    hoverBehavior: id == "c1" ? .off : .fade,
+                    isOverlayVisible: true,
+                    boardMode: .transparent,
+                    optionKeyHeld: false
+                )
+            }
+        )
+        XCTAssertEqual(threeCams["c0"], floating)
+        XCTAssertEqual(threeCams["c1"], underTransparent)
+        XCTAssertEqual(threeCams["c2"], underTransparent)
+
+        // When Option is held for dragging/gestures, all cameras rise to floatingOverlayLevel.
+        let optionHeldLevels = OverlayWindowManager.effectiveCameraWindowLevels(
+            cameraIDs: ["overlay-1", "overlay-2"],
+            layerIndexForID: { $0 == "overlay-1" ? 1 : 2 },
+            selectionOrder: ["overlay-1", "overlay-2"],
+            desiredLevelForID: { id in
+                CameraOverlayPanel.targetWindowLevel(
+                    hoverBehavior: id == "overlay-1" ? .off : .fadeClickThrough,
+                    isOverlayVisible: true,
+                    boardMode: .transparent,
+                    optionKeyHeld: true
+                )
+            }
+        )
+        XCTAssertEqual(optionHeldLevels["overlay-1"], floating)
+        XCTAssertEqual(optionHeldLevels["overlay-2"], floating)
+    }
 }

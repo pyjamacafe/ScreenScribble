@@ -814,14 +814,12 @@ final class OverlayWindowManager {
         for cameraID in activeIDs {
             let profile = state.profile(for: cameraID)
             let liveSession = cameraCaptureManager.session(for: cameraID)
-            let panel: CameraOverlayPanel
             if let existing = cameraOverlayPanels[cameraID] {
                 existing.updateSession(liveSession)
                 existing.apply(profile: profile)
                 if !existing.isVisible {
                     existing.orderFrontRegardless()
                 }
-                panel = existing
             } else {
                 let deviceName = cameraCaptureManager.availableDevices.first(where: { $0.id == cameraID })?.name ?? "Camera"
                 let created = CameraOverlayPanel(
@@ -852,19 +850,12 @@ final class OverlayWindowManager {
                 }
                 cameraOverlayPanels[cameraID] = created
                 created.orderFrontRegardless()
-                panel = created
                 if profile.startTucked {
                     newlyCreatedTuckIDs.insert(cameraID)
                 }
             }
 
             lastAppliedCameraProfiles[cameraID] = profile
-            panel.updateWindowLevel(
-                hoverBehavior: profile.hoverBehavior,
-                isOverlayVisible: state.isOverlayVisible,
-                boardMode: state.boardMode,
-                optionKeyHeld: optionHeld
-            )
         }
 
         updateCameraPanelPlacement(for: nil, animated: false)
@@ -877,6 +868,7 @@ final class OverlayWindowManager {
                 panel.tuck(to: edge, in: screen.visibleFrame, animated: false)
             }
         }
+        _ = applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld)
         syncCameraHoverMonitors()
         evaluateCameraHoverState()
         applyCameraZOrder()
@@ -889,7 +881,7 @@ final class OverlayWindowManager {
 
         let optionHeld = NSEvent.modifierFlags.contains(.option)
         var needsHoverSync = false
-        var needsZOrderSync = false
+        var needsLevelOrZOrderSync = false
 
         for (cameraID, panel) in cameraOverlayPanels {
             let profile = state.profile(for: cameraID)
@@ -922,19 +914,11 @@ final class OverlayWindowManager {
                     animated: true
                 )
                 needsHoverSync = true
-                needsZOrderSync = true
-            }
-            if panel.updateWindowLevel(
-                hoverBehavior: profile.hoverBehavior,
-                isOverlayVisible: state.isOverlayVisible,
-                boardMode: state.boardMode,
-                optionKeyHeld: optionHeld
-            ) {
-                needsZOrderSync = true
+                needsLevelOrZOrderSync = true
             }
 
-            if previous?.layerIndex != profile.layerIndex {
-                needsZOrderSync = true
+            if previous?.layerIndex != profile.layerIndex || previous?.hoverBehavior != profile.hoverBehavior {
+                needsLevelOrZOrderSync = true
             }
 
             let sizeChanged = (previous?.overlaySize != profile.overlaySize)
@@ -948,11 +932,14 @@ final class OverlayWindowManager {
             }
         }
 
+        if needsLevelOrZOrderSync {
+            _ = applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld)
+        }
         if needsHoverSync {
             syncCameraHoverMonitors()
             evaluateCameraHoverState()
         }
-        if needsZOrderSync {
+        if needsLevelOrZOrderSync {
             applyCameraZOrder()
         }
     }
@@ -1149,18 +1136,10 @@ final class OverlayWindowManager {
         let cursor = NSEvent.mouseLocation
         let optionHeld = NSEvent.modifierFlags.contains(.option)
         lastOptionKeyHeld = optionHeld
-        var anyLevelChanged = false
+        let anyLevelChanged = applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld)
 
         for (cameraID, panel) in cameraOverlayPanels {
             let profile = state.profile(for: cameraID)
-            if panel.updateWindowLevel(
-                hoverBehavior: profile.hoverBehavior,
-                isOverlayVisible: state.isOverlayVisible,
-                boardMode: state.boardMode,
-                optionKeyHeld: optionHeld
-            ) {
-                anyLevelChanged = true
-            }
             guard profile.hoverBehavior != .off else {
                 panel.resetHoverState(optionKeyHeld: optionHeld)
                 continue
@@ -1205,16 +1184,67 @@ final class OverlayWindowManager {
 
     private func syncCameraWindowLevels(optionKeyHeld: Bool = NSEvent.modifierFlags.contains(.option)) {
         guard state.showCameraOverlay else { return }
-        for (cameraID, panel) in cameraOverlayPanels {
-            let profile = state.profile(for: cameraID)
-            panel.updateWindowLevel(
-                hoverBehavior: profile.hoverBehavior,
-                isOverlayVisible: state.isOverlayVisible,
-                boardMode: state.boardMode,
-                optionKeyHeld: optionKeyHeld
-            )
-        }
+        _ = applyEffectiveCameraWindowLevels(optionKeyHeld: optionKeyHeld)
         applyCameraZOrder()
+    }
+
+    /// Computes monotonic `NSWindow.Level` values across active cameras in front-to-back
+    /// `layerIndex` order so a higher-index (back) camera can never sit at a higher window level
+    /// than a lower-index (front) camera — even when their `hoverBehavior` settings differ.
+    nonisolated static func effectiveCameraWindowLevels(
+        cameraIDs: [String],
+        layerIndexForID: (String) -> Int,
+        selectionOrder: [String],
+        desiredLevelForID: (String) -> NSWindow.Level
+    ) -> [String: NSWindow.Level] {
+        let frontToBack = backToFrontCameraOrder(
+            cameraIDs: cameraIDs,
+            layerIndexForID: layerIndexForID,
+            selectionOrder: selectionOrder
+        ).reversed()
+
+        var result: [String: NSWindow.Level] = [:]
+        result.reserveCapacity(cameraIDs.count)
+        var ceilingRawValue = Int.max
+
+        for cameraID in frontToBack {
+            let desired = desiredLevelForID(cameraID)
+            let clampedRaw = min(desired.rawValue, ceilingRawValue)
+            result[cameraID] = NSWindow.Level(rawValue: clampedRaw)
+            ceilingRawValue = clampedRaw
+        }
+        return result
+    }
+
+    @discardableResult
+    private func applyEffectiveCameraWindowLevels(optionKeyHeld: Bool) -> Bool {
+        guard state.showCameraOverlay, !cameraOverlayPanels.isEmpty else { return false }
+        let cameraIDs = Array(cameraOverlayPanels.keys)
+        let effectiveLevels = Self.effectiveCameraWindowLevels(
+            cameraIDs: cameraIDs,
+            layerIndexForID: { [state] id in state.profile(for: id).layerIndex },
+            selectionOrder: state.selectedCameraIDs,
+            desiredLevelForID: { [state, cameraOverlayPanels] id in
+                let profile = state.profile(for: id)
+                let isTucked = cameraOverlayPanels[id]?.isTucked ?? false
+                return CameraOverlayPanel.targetWindowLevel(
+                    hoverBehavior: profile.hoverBehavior,
+                    isOverlayVisible: state.isOverlayVisible,
+                    boardMode: state.boardMode,
+                    optionKeyHeld: optionKeyHeld,
+                    isTucked: isTucked
+                )
+            }
+        )
+
+        var anyLevelChanged = false
+        for (cameraID, panel) in cameraOverlayPanels {
+            guard let target = effectiveLevels[cameraID] else { continue }
+            if panel.applyWindowLevel(target) {
+                anyLevelChanged = true
+            }
+        }
+        return anyLevelChanged
     }
 
     /// Orders camera IDs back-to-front so applying `.above` in sequence places the camera

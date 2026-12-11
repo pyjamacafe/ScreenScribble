@@ -120,6 +120,16 @@ final class CameraOverlayPanel: NSPanel {
     }
 
     @discardableResult
+    func applyWindowLevel(_ target: NSWindow.Level) -> Bool {
+        if level != target {
+            level = target
+            orderFrontRegardless()
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
     func updateWindowLevel(
         hoverBehavior: CameraHoverBehavior,
         isOverlayVisible: Bool,
@@ -133,12 +143,7 @@ final class CameraOverlayPanel: NSPanel {
             optionKeyHeld: optionKeyHeld,
             isTucked: isTucked
         )
-        if level != target {
-            level = target
-            orderFrontRegardless()
-            return true
-        }
-        return false
+        return applyWindowLevel(target)
     }
 
     func tuck(to edge: CameraTuckEdge, in visibleFrame: NSRect, animated: Bool) {
