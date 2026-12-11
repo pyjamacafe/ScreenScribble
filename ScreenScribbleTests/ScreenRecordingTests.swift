@@ -702,6 +702,341 @@ struct ScreenRecordingTests {
         #expect(hud.panel?.isVisible == false)
     }
 
+    @Test @MainActor func `separate audio tracks preference defaults false, persists, and menu bar exposes Voice Isolation`() {
+        let suiteName = "com.screenscribble.tests.separateAudio.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        #expect(state.recordingSeparateAudioTracks == false)
+        #expect(state.recordingConfigurationSnapshot().separateAudioTracks == false)
+
+        state.recordingSeparateAudioTracks = true
+        let reloaded = SessionState(defaults: defaults)
+        #expect(reloaded.recordingSeparateAudioTracks == true)
+        #expect(reloaded.recordingConfigurationSnapshot().separateAudioTracks == true)
+
+        // Verify SF Symbols used in Settings / Menu Bar resolve on macOS.
+        #expect(NSImage(systemSymbolName: "slider.vertical.3", accessibilityDescription: nil) != nil)
+        #expect(NSImage(systemSymbolName: "person.wave.2", accessibilityDescription: nil) != nil)
+
+        // Verify Menu Bar Screen Recording submenu exposes Voice Isolation toggle and tracks recordMicrophone state.
+        let controller = AppController(state: state)
+        let menuController = StatusBarMenuController(controller: controller)
+        controller.state.recordMicrophone = false
+        controller.state.recordingMicrophoneVoiceIsolation = true
+        let menuWhenMicOff = NSMenu()
+        menuController.rebuildMenu(menuWhenMicOff)
+        let recItemOff = menuWhenMicOff.items.first(where: { $0.title.hasPrefix("Screen Recording") })
+        let voiceIsoOff = recItemOff?.submenu?.items.first(where: { $0.title == "Voice Isolation" })
+        #expect(voiceIsoOff != nil)
+        #expect(voiceIsoOff?.isEnabled == false)
+        #expect(voiceIsoOff?.state == NSControl.StateValue.on)
+
+        controller.state.recordMicrophone = true
+        let menuWhenMicOn = NSMenu()
+        menuController.rebuildMenu(menuWhenMicOn)
+        let recItemOn = menuWhenMicOn.items.first(where: { $0.title.hasPrefix("Screen Recording") })
+        let voiceIsoOn = recItemOn?.submenu?.items.first(where: { $0.title == "Voice Isolation" })
+        #expect(voiceIsoOn != nil)
+        #expect(voiceIsoOn?.isEnabled == true)
+        #expect(voiceIsoOn?.state == NSControl.StateValue.on)
+
+        if let voiceIsoOn, let action = voiceIsoOn.action {
+            NSApp.sendAction(action, to: voiceIsoOn.target, from: voiceIsoOn)
+        }
+        #expect(controller.state.recordingMicrophoneVoiceIsolation == false)
+    }
+
+    @Test func `RealtimeStereoAudioMixer aligns latency-shifted mic with system audio, resamples, soft-limits, and flushes`() throws {
+        // 1. Soft limiter is bit-exact below 0.90 and smoothly bounds peaks below 1.0.
+        #expect(RealtimeStereoAudioMixer.softLimit(0.42) == 0.42)
+        #expect(RealtimeStereoAudioMixer.softLimit(-0.85) == -0.85)
+        let limitedPos = RealtimeStereoAudioMixer.softLimit(1.8)
+        let limitedNeg = RealtimeStereoAudioMixer.softLimit(-1.8)
+        #expect(limitedPos > 0.90 && limitedPos < 1.0)
+        #expect(limitedNeg < -0.90 && limitedNeg > -1.0)
+
+        // 2. System audio arrives 100 ms ahead of latency-compensated mic (simulating AUSoundIsolation).
+        let mixer = RealtimeStereoAudioMixer()
+        let origin = CMTime(value: 48_000, timescale: 48_000) // t = 1.0s
+        mixer.setOriginPTS(origin)
+
+        var emitted: [CMSampleBuffer] = []
+        // Feed 10 chunks (200 ms) of constant system audio L = +0.20, R = -0.10.
+        for step in 0..<10 {
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * 960), timescale: 48_000))
+            let sysBuf = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: 960,
+                presentationTime: pts,
+                left: { _ in 0.20 },
+                right: { _ in -0.10 }
+            )
+            emitted.append(contentsOf: mixer.ingest(sysBuf, source: .system))
+        }
+        // Within 250 ms holdback window, mixer waits for mic rather than dropping mic audio.
+        #expect(emitted.isEmpty)
+
+        // Now feed 10 chunks (200 ms) of 16 kHz mono mic (+0.30) aligned at the SAME origin timeline (arriving late).
+        for step in 0..<10 {
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * 960), timescale: 48_000))
+            let micBuf = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 16_000,
+                frameCount: 320, // 20 ms @ 16 kHz -> resamples to 960 frames @ 48 kHz
+                presentationTime: pts,
+                generator: { _ in 0.30 }
+            )
+            emitted.append(contentsOf: mixer.ingest(micBuf, source: .microphone))
+        }
+        emitted.append(contentsOf: mixer.flushRemaining())
+
+        let totalFrames = emitted.reduce(0) { $0 + CMSampleBufferGetNumSamples($1) }
+        #expect(totalFrames == 9_600)
+
+        // Check mixed values: Left = 0.20 + 0.30 = 0.50, Right = -0.10 + 0.30 = 0.20.
+        let firstChunk = try #require(emitted.first)
+        let firstSamples = readInterleavedStereoFloats(in: firstChunk)
+        #expect(firstSamples.count == 960 * 2)
+        #expect(abs(firstSamples[20] - 0.50) < 0.01)
+        #expect(abs(firstSamples[21] - 0.20) < 0.01)
+
+        // 3. Stall-safety: if only one stream delivers > 250 ms, mixer emits rather than stalling forever.
+        let soloMixer = RealtimeStereoAudioMixer()
+        soloMixer.setOriginPTS(origin)
+        var soloEmitted: [CMSampleBuffer] = []
+        for step in 0..<20 { // 400 ms of mic-only while system audio never arrives
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * 960), timescale: 48_000))
+            let micBuf = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: 960,
+                presentationTime: pts,
+                generator: { _ in 0.25 }
+            )
+            soloEmitted.append(contentsOf: soloMixer.ingest(micBuf, source: .microphone))
+        }
+        #expect(!soloEmitted.isEmpty)
+        soloEmitted.append(contentsOf: soloMixer.flushRemaining())
+        #expect(soloEmitted.reduce(0) { $0 + CMSampleBufferGetNumSamples($1) } == 19_200)
+    }
+
+    @Test func `AVAssetWriter mixes silent system audio and audible mic into one playable stereo MP4 audio track`() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-mixed-mp4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("mixed_audio.mp4")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .h264,
+            colorProfile: .rec709,
+            quality: .standard,
+            use10BitHEVC: false
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: true,
+            captureMicrophone: true,
+            enableMicrophoneVoiceIsolation: false,
+            separateAudioTracks: false
+        )
+        try writer.start()
+
+        // Interleave 15 video frames (0.5s @ 30fps), silent system audio, and audible 440Hz mic audio.
+        var audioStep = 0
+        for index in 0..<15 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            let videoPTS = CMTime(value: CMTimeValue(index), timescale: 30)
+            _ = writer.appendPixelBuffer(pb, presentationTime: videoPTS)
+
+            let targetAudioStep = min(25, ((index + 1) * 25 + 14) / 15)
+            while audioStep < targetAudioStep {
+                let pts = CMTime(value: CMTimeValue(audioStep * 960), timescale: 48_000)
+                let silentSystem = try makeStereoInterleavedFloatSampleBuffer(
+                    sampleRate: 48_000,
+                    frameCount: 960,
+                    presentationTime: pts,
+                    left: { _ in 0 },
+                    right: { _ in 0 }
+                )
+                let audibleMic = try makeMonoFloatAudioSampleBuffer(
+                    sampleRate: 48_000,
+                    frameCount: 960,
+                    presentationTime: pts,
+                    generator: { i in sin(Float(audioStep * 960 + i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.45 }
+                )
+                writer.writerQueue.sync {
+                    writer.appendStreamSampleBuffer(silentSystem, of: .audio)
+                    writer.appendStreamSampleBuffer(audibleMic, of: .microphone)
+                }
+                audioStep += 1
+            }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+
+        let savedURL = try await writer.finish().get()
+        let asset = AVURLAsset(url: savedURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        // Universal VLC / browser / QuickTime compatibility: exactly ONE stereo AAC audio track.
+        #expect(audioTracks.count == 1)
+
+        let track = try #require(audioTracks.first)
+        let descs = try await track.load(.formatDescriptions)
+        let firstDesc = try #require(descs.first)
+        let asbd = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(firstDesc)?.pointee)
+        #expect(asbd.mChannelsPerFrame == 2)
+        #expect(Int(asbd.mSampleRate.rounded()) == 48_000)
+
+        // Decode Track 1 back to PCM and verify the audible mic signal survived into Track 1.
+        let peakAmplitude = try decodeMaxAbsAudioAmplitude(asset: asset, track: track)
+        #expect(peakAmplitude > 0.20, "Expected audible mixed microphone signal on Track 1, got peak \(peakAmplitude)")
+    }
+
+    @Test func `AVAssetWriter preserves two separate audio tracks when separateAudioTracks is enabled`() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-sep-mp4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("separate_audio.mp4")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .h264,
+            colorProfile: .rec709,
+            quality: .standard,
+            use10BitHEVC: false
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: true,
+            captureMicrophone: true,
+            enableMicrophoneVoiceIsolation: false,
+            separateAudioTracks: true
+        )
+        try writer.start()
+
+        var audioStep = 0
+        for index in 0..<10 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            _ = writer.appendPixelBuffer(pb, presentationTime: CMTime(value: CMTimeValue(index), timescale: 30))
+
+            let targetAudioStep = min(16, ((index + 1) * 16 + 9) / 10)
+            while audioStep < targetAudioStep {
+                let pts = CMTime(value: CMTimeValue(audioStep * 960), timescale: 48_000)
+                let sys = try makeStereoInterleavedFloatSampleBuffer(
+                    sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                    left: { _ in 0.05 }, right: { _ in 0.05 }
+                )
+                let mic = try makeMonoFloatAudioSampleBuffer(
+                    sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                    generator: { _ in 0.15 }
+                )
+                writer.writerQueue.sync {
+                    writer.appendStreamSampleBuffer(sys, of: .audio)
+                    writer.appendStreamSampleBuffer(mic, of: .microphone)
+                }
+                audioStep += 1
+            }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+
+        let savedURL = try await writer.finish().get()
+        let asset = AVURLAsset(url: savedURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(audioTracks.count == 2)
+    }
+
+    private func makeStereoInterleavedFloatSampleBuffer(
+        sampleRate: Double,
+        frameCount: Int,
+        presentationTime: CMTime,
+        left: (Int) -> Float,
+        right: (Int) -> Float
+    ) throws -> CMSampleBuffer {
+        var samples = [Float](repeating: 0, count: frameCount * 2)
+        for i in 0..<frameCount {
+            samples[i * 2] = left(i)
+            samples[i * 2 + 1] = right(i)
+        }
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &fmtDesc
+        )
+        guard fmtStatus == noErr, let fmtDesc else { throw NSError(domain: "ScreenRecordingTests", code: Int(fmtStatus)) }
+
+        let byteCount = samples.count * MemoryLayout<Float>.size
+        var block: CMBlockBuffer?
+        let bStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+        )
+        guard bStatus == kCMBlockBufferNoErr, let block else { throw NSError(domain: "ScreenRecordingTests", code: Int(bStatus)) }
+        _ = samples.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        var sample: CMSampleBuffer?
+        let sStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmtDesc,
+            sampleCount: frameCount, presentationTimeStamp: presentationTime,
+            packetDescriptions: nil, sampleBufferOut: &sample
+        )
+        guard sStatus == noErr, let sample else { throw NSError(domain: "ScreenRecordingTests", code: Int(sStatus)) }
+        return sample
+    }
+
+    private func readInterleavedStereoFloats(in sampleBuffer: CMSampleBuffer) -> [Float] {
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return [] }
+        var length = 0
+        var ptr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+              let ptr else {
+            return []
+        }
+        let count = length / MemoryLayout<Float>.size
+        return ptr.withMemoryRebound(to: Float.self, capacity: count) { Array(UnsafeBufferPointer(start: $0, count: count)) }
+    }
+
+    private func decodeMaxAbsAudioAmplitude(asset: AVURLAsset, track: AVAssetTrack) throws -> Float {
+        let reader = try AVAssetReader(asset: asset)
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? NSError(domain: "ScreenRecordingTests", code: -1)
+        }
+        var peak: Float = 0
+        while let sample = output.copyNextSampleBuffer() {
+            peak = max(peak, maxAbsMonoFloat(in: sample))
+        }
+        return peak
+    }
+
     private func makeMonoFloatAudioSampleBuffer(
         sampleRate: Double,
         frameCount: Int,

@@ -104,8 +104,8 @@ final class AppController {
     private(set) var hasCompletedTerminationPreparation = false
     private var terminationPreparationTask: Task<Void, Never>?
 
-    init() {
-        let session = SessionState()
+    init(state: SessionState = SessionState()) {
+        let session = state
         self.state = session
         let winManager = OverlayWindowManager(state: session)
         self.windowManager = winManager

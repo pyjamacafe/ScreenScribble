@@ -3055,6 +3055,18 @@ private struct RecordingSettingsPane: View {
                             color: .secondary
                         )
                     }
+
+                    if state.recordSystemAudio {
+                        Toggle(isOn: $state.recordingSeparateAudioTracks) {
+                            SettingsRowLabel(
+                                title: "Keep Separate Audio Tracks",
+                                subtitle: "Off (recommended): mixes System Audio and Microphone into one stereo track so VLC, browsers, and QuickTime play all audio. Turn on for multi-track editing.",
+                                symbol: "slider.vertical.3",
+                                color: .indigo
+                            )
+                        }
+                        .disabled(isLocked)
+                    }
                 }
 
                 Toggle(isOn: $state.recordingShowCursor) {

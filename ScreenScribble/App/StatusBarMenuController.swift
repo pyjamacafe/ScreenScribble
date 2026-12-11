@@ -659,6 +659,14 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             ))
 
             submenu.addItem(makeItem(
+                title: "Voice Isolation",
+                symbol: "person.wave.2",
+                isOn: state.recordingMicrophoneVoiceIsolation,
+                isEnabled: !locked && state.recordMicrophone,
+                action: { [state] in state.recordingMicrophoneVoiceIsolation.toggle() }
+            ))
+
+            submenu.addItem(makeItem(
                 title: "Hide Toolbar in Recording",
                 symbol: "dock.rectangle",
                 isOn: state.recordingHideToolbar,

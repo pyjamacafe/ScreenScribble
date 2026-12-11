@@ -943,6 +943,580 @@ final class MicrophoneVoiceIsolationProcessor {
     }
 }
 
+// MARK: - Real-Time Stereo Audio Mixer (System Audio + Microphone -> Single Track)
+
+/// Serial-queue real-time mixer that combines asynchronous System Audio and Microphone
+/// `CMSampleBuffer` streams into one time-aligned 48 kHz stereo Float32 stream.
+///
+/// Why this exists: cross-platform players (VLC, IINA, mpv, browsers, YouTube, Slack) only play
+/// Audio Track 1 by default. Writing System Audio as Track 1 and Microphone as Track 2 causes
+/// silent playback outside QuickTime whenever desktop audio is quiet. Mixing both sources into
+/// one stereo track guarantees universal playback while preserving exact lip-sync across
+/// `AUSoundIsolation`'s ~92 ms latency compensation.
+///
+/// Must be accessed exclusively from a single serial queue (`RecordingAssetWriter.writerQueue`).
+final class RealtimeStereoAudioMixer {
+    enum Source {
+        case system
+        case microphone
+    }
+
+    static let targetSampleRate: Double = 48_000.0
+    static let targetTimescale: CMTimeScale = 48_000
+    static let emitChunkFrames: Int = 960              // 20 ms @ 48 kHz
+    static let maxHoldbackFrames: Int64 = 12_000       // 250 ms (> ~92 ms AUSoundIsolation latency + jitter)
+    private static let continuitySnapToleranceFrames: Int64 = 48  // 1 ms @ 48 kHz
+    private static let maxAccumulatorFrames: Int = 48_000 * 4     // 4 s safety ceiling
+
+    private var originPTS: CMTime = .invalid
+    private var nextEmitSampleIndex: Int64 = 0
+    private var systemHighWaterIndex: Int64 = -1
+    private var micHighWaterIndex: Int64 = -1
+    private var lastSystemEndIndex: Int64 = -1
+    private var lastMicEndIndex: Int64 = -1
+
+    private var accumLeft: [Float] = []
+    private var accumRight: [Float] = []
+    private var readOffset: Int = 0
+
+    // Reusable scratch buffers (zero per-packet heap churn on writerQueue).
+    private var extractLeft: [Float] = []
+    private var extractRight: [Float] = []
+    private var resampleLeft: [Float] = []
+    private var resampleRight: [Float] = []
+    private var interleavedOut: [Float] = [Float](repeating: 0, count: emitChunkFrames * 2)
+    private var ablScratch: UnsafeMutableRawPointer?
+    private var ablScratchCapacity: Int = 0
+    private let outputFormatDescription: CMAudioFormatDescription?
+
+    init() {
+        var stereoASBD = AudioStreamBasicDescription(
+            mSampleRate: Self.targetSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+        var fmtDesc: CMAudioFormatDescription?
+        let status = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &stereoASBD,
+            layoutSize: MemoryLayout<AudioChannelLayout>.size,
+            layout: &layout,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &fmtDesc
+        )
+        self.outputFormatDescription = (status == noErr) ? fmtDesc : nil
+    }
+
+    deinit {
+        ablScratch?.deallocate()
+        ablScratch = nil
+        ablScratchCapacity = 0
+    }
+
+    func setOriginPTS(_ pts: CMTime) {
+        guard !originPTS.isValid, pts.isValid, !pts.isIndefinite else { return }
+        originPTS = CMTimeConvertScale(pts, timescale: Self.targetTimescale, method: .roundHalfAwayFromZero)
+    }
+
+    /// Transparent soft limiter: bit-exact linear up to ±0.90, smooth tanh knee above ±0.90 to avoid
+    /// harsh digital clipping when loud desktop audio and loud voice peak simultaneously.
+    static func softLimit(_ sample: Float) -> Float {
+        let absVal = abs(sample)
+        if absVal <= 0.90 {
+            return sample
+        }
+        let excess = (absVal - 0.90) / 0.10
+        let limited = 0.90 + 0.0999 * tanh(excess)
+        return sample < 0 ? -limited : limited
+    }
+
+    /// Ingests a native-format `CMSampleBuffer` from either `.system` or `.microphone` and returns
+    /// any fully aligned 20 ms mixed stereo `CMSampleBuffer`s that are now ready to encode.
+    @discardableResult
+    func ingest(_ sampleBuffer: CMSampleBuffer, source: Source) -> [CMSampleBuffer] {
+        guard originPTS.isValid else { return [] }
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frameCount > 0,
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return []
+        }
+
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0,
+              (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0 else {
+            return []
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid, !pts.isIndefinite else { return [] }
+        let deltaSeconds = CMTimeSubtract(pts, originPTS).seconds
+        guard deltaSeconds.isFinite else { return [] }
+
+        guard extractStereoFloat(from: sampleBuffer, asbd: asbd, frameCount: frameCount) else {
+            return []
+        }
+
+        let outCount: Int
+        let useResampled: Bool
+        if abs(asbd.mSampleRate - Self.targetSampleRate) > 1.0 {
+            outCount = max(1, Int((Double(frameCount) * Self.targetSampleRate / asbd.mSampleRate).rounded()))
+            resampleExtracted(fromCount: frameCount, inputSampleRate: asbd.mSampleRate, toCount: outCount)
+            useResampled = true
+        } else {
+            outCount = frameCount
+            useResampled = false
+        }
+
+        var startIndex = Int64((deltaSeconds * Self.targetSampleRate).rounded())
+        let lastEnd = (source == .system) ? lastSystemEndIndex : lastMicEndIndex
+        if lastEnd >= 0 && abs(startIndex - lastEnd) <= Self.continuitySnapToleranceFrames {
+            startIndex = lastEnd
+        }
+
+        let endIndex = startIndex + Int64(outCount)
+        if endIndex <= nextEmitSampleIndex {
+            // Packet falls completely before already-emitted audio (e.g. initial priming buffers before t = 0).
+            if endIndex > lastEnd {
+                if source == .system {
+                    lastSystemEndIndex = endIndex
+                } else {
+                    lastMicEndIndex = endIndex
+                }
+            }
+            return []
+        }
+
+        var emitted: [CMSampleBuffer] = []
+
+        // Guard against unbounded accumulator growth after a long pause/discontinuity on one source.
+        if endIndex - nextEmitSampleIndex > Int64(Self.maxAccumulatorFrames) {
+            let forceUntil = max(nextEmitSampleIndex, startIndex - Self.maxHoldbackFrames)
+            emitted.append(contentsOf: emitBuffers(upTo: forceUntil, allowPartialTail: false))
+            if endIndex - nextEmitSampleIndex > Int64(Self.maxAccumulatorFrames) {
+                // Jump timeline directly past extreme silence gap to stay bounded.
+                accumLeft.removeAll(keepingCapacity: true)
+                accumRight.removeAll(keepingCapacity: true)
+                readOffset = 0
+                nextEmitSampleIndex = max(nextEmitSampleIndex, startIndex)
+            }
+        }
+
+        let skip = Int(max(0, nextEmitSampleIndex - startIndex))
+        let writeCount = outCount - skip
+        guard writeCount > 0 else { return emitted }
+
+        let offset = Int(max(0, startIndex - nextEmitSampleIndex))
+        let requiredLength = readOffset + offset + writeCount
+        if accumLeft.count < requiredLength {
+            let growth = requiredLength - accumLeft.count
+            accumLeft.append(contentsOf: repeatElement(Float(0), count: growth))
+            accumRight.append(contentsOf: repeatElement(Float(0), count: growth))
+        }
+
+        let dstBaseIndex = readOffset + offset
+        if useResampled {
+            for i in 0..<writeCount {
+                accumLeft[dstBaseIndex + i] += resampleLeft[skip + i]
+                accumRight[dstBaseIndex + i] += resampleRight[skip + i]
+            }
+        } else {
+            for i in 0..<writeCount {
+                accumLeft[dstBaseIndex + i] += extractLeft[skip + i]
+                accumRight[dstBaseIndex + i] += extractRight[skip + i]
+            }
+        }
+
+        switch source {
+        case .system:
+            lastSystemEndIndex = endIndex
+            systemHighWaterIndex = max(systemHighWaterIndex, endIndex)
+        case .microphone:
+            lastMicEndIndex = endIndex
+            micHighWaterIndex = max(micHighWaterIndex, endIndex)
+        }
+
+        emitted.append(contentsOf: drainReadyBuffers())
+        return emitted
+    }
+
+    func drainReadyBuffers() -> [CMSampleBuffer] {
+        guard originPTS.isValid else { return [] }
+        let safeWatermark: Int64
+        if systemHighWaterIndex >= 0 && micHighWaterIndex >= 0 {
+            safeWatermark = max(
+                min(systemHighWaterIndex, micHighWaterIndex),
+                max(systemHighWaterIndex, micHighWaterIndex) - Self.maxHoldbackFrames
+            )
+        } else if systemHighWaterIndex >= 0 || micHighWaterIndex >= 0 {
+            safeWatermark = max(systemHighWaterIndex, micHighWaterIndex) - Self.maxHoldbackFrames
+        } else {
+            return []
+        }
+        return emitBuffers(upTo: safeWatermark, allowPartialTail: false)
+    }
+
+    /// Emits all remaining buffered audio up to the latest high-water mark when stopping a recording.
+    func flushRemaining() -> [CMSampleBuffer] {
+        guard originPTS.isValid else { return [] }
+        let targetEnd = max(systemHighWaterIndex, micHighWaterIndex)
+        guard targetEnd > nextEmitSampleIndex else { return [] }
+        return emitBuffers(upTo: targetEnd, allowPartialTail: true)
+    }
+
+    private func emitBuffers(upTo targetEnd: Int64, allowPartialTail: Bool) -> [CMSampleBuffer] {
+        guard let fmtDesc = outputFormatDescription else { return [] }
+        var out: [CMSampleBuffer] = []
+
+        while nextEmitSampleIndex < targetEnd {
+            let remaining = targetEnd - nextEmitSampleIndex
+            let chunk: Int
+            if remaining >= Int64(Self.emitChunkFrames) {
+                chunk = Self.emitChunkFrames
+            } else if allowPartialTail {
+                chunk = Int(remaining)
+            } else {
+                break
+            }
+
+            if interleavedOut.count < chunk * 2 {
+                interleavedOut = [Float](repeating: 0, count: chunk * 2)
+            }
+
+            let available = max(0, accumLeft.count - readOffset)
+            let copyCount = min(chunk, available)
+            for i in 0..<copyCount {
+                let idx = readOffset + i
+                interleavedOut[i * 2] = Self.softLimit(accumLeft[idx])
+                interleavedOut[i * 2 + 1] = Self.softLimit(accumRight[idx])
+            }
+            if copyCount < chunk {
+                for i in copyCount..<chunk {
+                    interleavedOut[i * 2] = 0
+                    interleavedOut[i * 2 + 1] = 0
+                }
+            }
+
+            let pts = CMTimeAdd(originPTS, CMTime(value: nextEmitSampleIndex, timescale: Self.targetTimescale))
+            if let sampleBuffer = makeStereoInterleavedSampleBuffer(
+                frameCount: chunk,
+                presentationTime: pts,
+                formatDescription: fmtDesc
+            ) {
+                out.append(sampleBuffer)
+            }
+
+            readOffset = min(accumLeft.count, readOffset + chunk)
+            nextEmitSampleIndex += Int64(chunk)
+
+            if readOffset >= 4096 {
+                accumLeft.removeFirst(readOffset)
+                accumRight.removeFirst(readOffset)
+                readOffset = 0
+            }
+        }
+
+        if allowPartialTail && readOffset > 0 {
+            accumLeft.removeFirst(min(readOffset, accumLeft.count))
+            accumRight.removeFirst(min(readOffset, accumRight.count))
+            readOffset = 0
+        }
+
+        return out
+    }
+
+    private func ensureABLScratch(byteCount: Int) -> UnsafeMutableRawPointer? {
+        if let existing = ablScratch, ablScratchCapacity >= byteCount {
+            return existing
+        }
+        ablScratch?.deallocate()
+        let allocated = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        ablScratch = allocated
+        ablScratchCapacity = byteCount
+        return allocated
+    }
+
+    private func extractStereoFloat(
+        from sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription,
+        frameCount: Int
+    ) -> Bool {
+        var neededSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size,
+              let scratch = ensureABLScratch(byteCount: neededSize) else {
+            return false
+        }
+
+        let ablPtr = scratch.assumingMemoryBound(to: AudioBufferList.self)
+        var retainedBlock: CMBlockBuffer?
+        let getStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &retainedBlock
+        )
+        guard getStatus == noErr else { return false }
+        defer { _ = retainedBlock }
+
+        if extractLeft.count < frameCount {
+            extractLeft = [Float](repeating: 0, count: frameCount)
+            extractRight = [Float](repeating: 0, count: frameCount)
+        }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let channels = Int(asbd.mChannelsPerFrame)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            if isNonInterleaved {
+                guard buffers.count >= channels,
+                      let ch0Raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
+                    return false
+                }
+                let ch0 = ch0Raw.assumingMemoryBound(to: Float.self)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        let s = ch0[i]
+                        extractLeft[i] = s
+                        extractRight[i] = s
+                    }
+                    return true
+                }
+                guard let ch1Raw = buffers[1].mData,
+                      Int(buffers[1].mDataByteSize) >= frameCount * MemoryLayout<Float>.size else {
+                    return false
+                }
+                let ch1 = ch1Raw.assumingMemoryBound(to: Float.self)
+                for i in 0..<frameCount {
+                    extractLeft[i] = ch0[i]
+                    extractRight[i] = ch1[i]
+                }
+                return true
+            } else {
+                guard !buffers.isEmpty,
+                      let raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Float>.size else {
+                    return false
+                }
+                let src = raw.assumingMemoryBound(to: Float.self)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        let s = src[i]
+                        extractLeft[i] = s
+                        extractRight[i] = s
+                    }
+                } else {
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        extractLeft[i] = src[base]
+                        extractRight[i] = src[base + 1]
+                    }
+                }
+                return true
+            }
+        }
+
+        if isSignedInt && asbd.mBitsPerChannel == 16 {
+            let scale: Float = 1.0 / 32768.0
+            if isNonInterleaved {
+                guard buffers.count >= channels,
+                      let ch0Raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size else {
+                    return false
+                }
+                let ch0 = ch0Raw.assumingMemoryBound(to: Int16.self)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        let s = Float(ch0[i]) * scale
+                        extractLeft[i] = s
+                        extractRight[i] = s
+                    }
+                    return true
+                }
+                guard let ch1Raw = buffers[1].mData,
+                      Int(buffers[1].mDataByteSize) >= frameCount * MemoryLayout<Int16>.size else {
+                    return false
+                }
+                let ch1 = ch1Raw.assumingMemoryBound(to: Int16.self)
+                for i in 0..<frameCount {
+                    extractLeft[i] = Float(ch0[i]) * scale
+                    extractRight[i] = Float(ch1[i]) * scale
+                }
+                return true
+            } else {
+                guard !buffers.isEmpty,
+                      let raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int16>.size else {
+                    return false
+                }
+                let src = raw.assumingMemoryBound(to: Int16.self)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        let s = Float(src[i]) * scale
+                        extractLeft[i] = s
+                        extractRight[i] = s
+                    }
+                } else {
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        extractLeft[i] = Float(src[base]) * scale
+                        extractRight[i] = Float(src[base + 1]) * scale
+                    }
+                }
+                return true
+            }
+        }
+
+        if isSignedInt && asbd.mBitsPerChannel == 32 {
+            let scale: Float = 1.0 / 2_147_483_648.0
+            if isNonInterleaved {
+                guard buffers.count >= channels,
+                      let ch0Raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * MemoryLayout<Int32>.size else {
+                    return false
+                }
+                let ch0 = ch0Raw.assumingMemoryBound(to: Int32.self)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        let s = Float(ch0[i]) * scale
+                        extractLeft[i] = s
+                        extractRight[i] = s
+                    }
+                    return true
+                }
+                guard let ch1Raw = buffers[1].mData,
+                      Int(buffers[1].mDataByteSize) >= frameCount * MemoryLayout<Int32>.size else {
+                    return false
+                }
+                let ch1 = ch1Raw.assumingMemoryBound(to: Int32.self)
+                for i in 0..<frameCount {
+                    extractLeft[i] = Float(ch0[i]) * scale
+                    extractRight[i] = Float(ch1[i]) * scale
+                }
+                return true
+            } else {
+                guard !buffers.isEmpty,
+                      let raw = buffers[0].mData,
+                      Int(buffers[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int32>.size else {
+                    return false
+                }
+                let src = raw.assumingMemoryBound(to: Int32.self)
+                if channels == 1 {
+                    for i in 0..<frameCount {
+                        let s = Float(src[i]) * scale
+                        extractLeft[i] = s
+                        extractRight[i] = s
+                    }
+                } else {
+                    for i in 0..<frameCount {
+                        let base = i * channels
+                        extractLeft[i] = Float(src[base]) * scale
+                        extractRight[i] = Float(src[base + 1]) * scale
+                    }
+                }
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func resampleExtracted(fromCount: Int, inputSampleRate: Double, toCount: Int) {
+        if resampleLeft.count < toCount {
+            resampleLeft = [Float](repeating: 0, count: toCount)
+            resampleRight = [Float](repeating: 0, count: toCount)
+        }
+        let step = inputSampleRate / Self.targetSampleRate
+        let maxSrcIndex = fromCount - 1
+        for i in 0..<toCount {
+            let pos = Double(i) * step
+            let idx0 = min(maxSrcIndex, Int(pos))
+            let idx1 = min(maxSrcIndex, idx0 + 1)
+            let frac = Float(pos - Double(idx0))
+            let l0 = extractLeft[idx0]
+            let r0 = extractRight[idx0]
+            resampleLeft[i] = l0 + (extractLeft[idx1] - l0) * frac
+            resampleRight[i] = r0 + (extractRight[idx1] - r0) * frac
+        }
+    }
+
+    private func makeStereoInterleavedSampleBuffer(
+        frameCount: Int,
+        presentationTime: CMTime,
+        formatDescription: CMAudioFormatDescription
+    ) -> CMSampleBuffer? {
+        let byteCount = frameCount * 2 * MemoryLayout<Float>.size
+        var blockBuffer: CMBlockBuffer?
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        )
+        guard allocStatus == kCMBlockBufferNoErr, let blockBuffer else { return nil }
+
+        let copyStatus = interleavedOut.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: byteCount
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        var sampleBuffer: CMSampleBuffer?
+        let createStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: formatDescription,
+            sampleCount: frameCount,
+            presentationTimeStamp: presentationTime,
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        return (createStatus == noErr) ? sampleBuffer : nil
+    }
+}
+
 // MARK: - RecordingAssetWriter (Color-Managed AVAssetWriter Pipeline)
 
 /// Thread-safe, serial-queue `AVAssetWriter` pipeline that writes hardware-encoded video
@@ -955,8 +1529,10 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
     private let assetWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
+    private let mixedAudioInput: AVAssetWriterInput?
     private let systemAudioInput: AVAssetWriterInput?
     private let microphoneAudioInput: AVAssetWriterInput?
+    private let audioMixer: RealtimeStereoAudioMixer?
     private let voiceIsolationProcessor: MicrophoneVoiceIsolationProcessor?
     private var cachedPixelBufferFormatDescription: CMVideoFormatDescription?
 
@@ -974,6 +1550,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
     private var hasStartedSession: Bool = false
     private var firstVideoPTS: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
+    private var lastMixedAudioPTS: CMTime = .invalid
     private var lastSystemAudioPTS: CMTime = .invalid
     private var lastMicrophoneAudioPTS: CMTime = .invalid
     private var writtenVideoFrames: Int = 0
@@ -986,6 +1563,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
         captureSystemAudio: Bool,
         captureMicrophone: Bool,
         enableMicrophoneVoiceIsolation: Bool = true,
+        separateAudioTracks: Bool = false,
         onFailure: (@Sendable (Error) -> Void)? = nil
     ) throws {
         self.outputURL = outputURL
@@ -1036,47 +1614,72 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
         writer.add(vInput)
 
-        let systemAudioSettings: [String: Any] = [
+        var stereoChannelLayout = AudioChannelLayout()
+        stereoChannelLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+        let stereoChannelLayoutData = Data(bytes: &stereoChannelLayout, count: MemoryLayout<AudioChannelLayout>.size)
+
+        var monoChannelLayout = AudioChannelLayout()
+        monoChannelLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Mono
+        let monoChannelLayoutData = Data(bytes: &monoChannelLayout, count: MemoryLayout<AudioChannelLayout>.size)
+
+        let stereoAudioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 48_000,
             AVNumberOfChannelsKey: 2,
+            AVChannelLayoutKey: stereoChannelLayoutData,
             AVEncoderBitRateKey: 192_000
         ]
 
         // Voice microphones are typically mono; encoding 1 channel cuts software AAC CPU roughly in half
-        // with identical spoken-voice fidelity while keeping system audio full stereo.
+        // with identical spoken-voice fidelity while keeping system/mixed audio full stereo.
         let microphoneAudioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 48_000,
             AVNumberOfChannelsKey: 1,
+            AVChannelLayoutKey: monoChannelLayoutData,
             AVEncoderBitRateKey: 128_000
         ]
 
-        var sysInput: AVAssetWriterInput?
-        if captureSystemAudio {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: systemAudioSettings)
-            input.expectsMediaDataInRealTime = true
-            if writer.canAdd(input) {
-                writer.add(input)
-                sysInput = input
-            }
-        }
+        let shouldMixIntoSingleTrack = captureSystemAudio && captureMicrophone && !separateAudioTracks
 
+        var mixedInput: AVAssetWriterInput?
+        var sysInput: AVAssetWriterInput?
         var micInput: AVAssetWriterInput?
-        if captureMicrophone {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: microphoneAudioSettings)
+
+        if shouldMixIntoSingleTrack {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: stereoAudioSettings)
             input.expectsMediaDataInRealTime = true
             if writer.canAdd(input) {
                 writer.add(input)
-                micInput = input
+                mixedInput = input
+            }
+        } else {
+            if captureSystemAudio {
+                let input = AVAssetWriterInput(mediaType: .audio, outputSettings: stereoAudioSettings)
+                input.expectsMediaDataInRealTime = true
+                if writer.canAdd(input) {
+                    writer.add(input)
+                    sysInput = input
+                }
+            }
+
+            if captureMicrophone {
+                let input = AVAssetWriterInput(mediaType: .audio, outputSettings: microphoneAudioSettings)
+                input.expectsMediaDataInRealTime = true
+                if writer.canAdd(input) {
+                    writer.add(input)
+                    micInput = input
+                }
             }
         }
 
         self.assetWriter = writer
         self.videoInput = vInput
+        self.mixedAudioInput = mixedInput
         self.systemAudioInput = sysInput
         self.microphoneAudioInput = micInput
-        self.voiceIsolationProcessor = (micInput != nil && enableMicrophoneVoiceIsolation)
+        self.audioMixer = (mixedInput != nil) ? RealtimeStereoAudioMixer() : nil
+        self.voiceIsolationProcessor = (captureMicrophone && (mixedInput != nil || micInput != nil) && enableMicrophoneVoiceIsolation)
             ? MicrophoneVoiceIsolationProcessor()
             : nil
     }
@@ -1229,7 +1832,9 @@ final class RecordingAssetWriter: @unchecked Sendable {
                     }
 
                     flushMicrophoneVoiceIsolationTailOnQueue()
+                    flushMixedAudioRemainingOnQueue()
                     videoInput.markAsFinished()
+                    mixedAudioInput?.markAsFinished()
                     systemAudioInput?.markAsFinished()
                     microphoneAudioInput?.markAsFinished()
                     writerState = .finishing([continuation])
@@ -1332,6 +1937,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
         if !hasStartedSession {
             assetWriter.startSession(atSourceTime: pts)
             firstVideoPTS = pts
+            audioMixer?.setOriginPTS(pts)
             hasStartedSession = true
         }
 
@@ -1390,7 +1996,9 @@ final class RecordingAssetWriter: @unchecked Sendable {
         isMicrophone: Bool
     ) {
         guard case .writing = writerState else { return }
-        guard let input, hasStartedSession else { return }
+        guard hasStartedSession else { return }
+        let useMixedPipeline = (mixedAudioInput != nil && audioMixer != nil)
+        guard useMixedPipeline || input != nil else { return }
         guard assetWriter.status == .writing else {
             let err = assetWriter.error ?? NSError(
                 domain: "com.screenscribble.recording",
@@ -1419,6 +2027,13 @@ final class RecordingAssetWriter: @unchecked Sendable {
             bufferToAppend = sampleBuffer
         }
 
+        if useMixedPipeline, let mixer = audioMixer {
+            let readyBuffers = mixer.ingest(bufferToAppend, source: isMicrophone ? .microphone : .system)
+            appendMixedBuffersOnQueue(readyBuffers)
+            return
+        }
+
+        guard let input else { return }
         let effectivePTS = CMSampleBufferGetPresentationTimeStamp(bufferToAppend)
         guard effectivePTS.isValid, !effectivePTS.isIndefinite else { return }
         // Initial ~92ms latency-compensated priming buffers fall before `firstVideoPTS` and are skipped cleanly.
@@ -1447,13 +2062,50 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
     }
 
+    private func appendMixedBuffersOnQueue(_ buffers: [CMSampleBuffer]) {
+        guard !buffers.isEmpty,
+              let mixedInput = mixedAudioInput,
+              assetWriter.status == .writing else {
+            return
+        }
+        for buffer in buffers {
+            guard case .writing = writerState, assetWriter.status == .writing else { return }
+            let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+            guard pts.isValid, !pts.isIndefinite,
+                  CMTimeCompare(pts, firstVideoPTS) >= 0 else {
+                continue
+            }
+            if lastMixedAudioPTS.isValid, CMTimeCompare(pts, lastMixedAudioPTS) <= 0 {
+                continue
+            }
+            guard mixedInput.isReadyForMoreMediaData else { continue }
+            if mixedInput.append(buffer) {
+                lastMixedAudioPTS = pts
+            } else if assetWriter.status != .writing || assetWriter.error != nil {
+                let err = assetWriter.error ?? NSError(
+                    domain: "com.screenscribble.recording",
+                    code: -109,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to append mixed audio samples to recording."]
+                )
+                transitionToFailedOnQueue(err)
+                return
+            }
+        }
+    }
+
     private func flushMicrophoneVoiceIsolationTailOnQueue() {
-        guard let micInput = microphoneAudioInput,
-              let processor = voiceIsolationProcessor,
+        guard let processor = voiceIsolationProcessor,
               hasStartedSession,
               assetWriter.status == .writing,
-              micInput.isReadyForMoreMediaData,
               let tailBuffer = processor.flushTail() else {
+            return
+        }
+        if let mixer = audioMixer, mixedAudioInput != nil {
+            let readyBuffers = mixer.ingest(tailBuffer, source: .microphone)
+            appendMixedBuffersOnQueue(readyBuffers)
+            return
+        }
+        guard let micInput = microphoneAudioInput, micInput.isReadyForMoreMediaData else {
             return
         }
         let tailPTS = CMSampleBufferGetPresentationTimeStamp(tailBuffer)
@@ -1465,6 +2117,17 @@ final class RecordingAssetWriter: @unchecked Sendable {
         if micInput.append(tailBuffer) {
             lastMicrophoneAudioPTS = tailPTS
         }
+    }
+
+    private func flushMixedAudioRemainingOnQueue() {
+        guard let mixer = audioMixer,
+              mixedAudioInput != nil,
+              hasStartedSession,
+              assetWriter.status == .writing else {
+            return
+        }
+        let remaining = mixer.flushRemaining()
+        appendMixedBuffersOnQueue(remaining)
     }
 }
 
@@ -2200,6 +2863,7 @@ final class ScreenRecordingManager {
                 captureSystemAudio: configuration.captureSystemAudio,
                 captureMicrophone: useMicrophone,
                 enableMicrophoneVoiceIsolation: configuration.enableMicrophoneVoiceIsolation,
+                separateAudioTracks: configuration.separateAudioTracks,
                 onFailure: { [weak self] error in
                     Task { @MainActor [weak self] in
                         await self?.handleWriterFailure(error: error, generation: expectedGen)
@@ -2243,6 +2907,10 @@ final class ScreenRecordingManager {
         streamConfig.pixelFormat = encodingSpec.capturePixelFormat
         streamConfig.colorSpaceName = configuration.colorProfile.captureColorSpaceName
         streamConfig.capturesAudio = configuration.captureSystemAudio
+        if configuration.captureSystemAudio {
+            streamConfig.sampleRate = Int(RealtimeStereoAudioMixer.targetSampleRate)
+            streamConfig.channelCount = 2
+        }
         streamConfig.excludesCurrentProcessAudio = true
         streamConfig.captureMicrophone = useMicrophone
         if useMicrophone, let micID = resolvedMicDeviceID {
@@ -2295,7 +2963,7 @@ final class ScreenRecordingManager {
         DiagnosticLogger.shared.log(
             "recording",
             "start",
-            details: "display=\(targetDisplay.displayID) size=\(pixelSize.label) scale=\(scaleFactor) fps=\(configuration.frameRate.framesPerSecond) codec=\(configuration.codec.rawValue) bitDepth=\(bitLabel) color=\(configuration.colorProfile.rawValue) cq=\(encodingSpec.constantQualityFactor) gop=\(RecordingVideoEncodingSpec.maxKeyFrameIntervalDurationSeconds)s bframes=true sysAudio=\(configuration.captureSystemAudio) mic=\(useMicrophone) micVol=\(micVolumeLog) voiceIsolation=\(useMicrophone && configuration.enableMicrophoneVoiceIsolation) sysMicMode=\(AVCaptureDevice.activeMicrophoneMode.rawValue)"
+            details: "display=\(targetDisplay.displayID) size=\(pixelSize.label) scale=\(scaleFactor) fps=\(configuration.frameRate.framesPerSecond) codec=\(configuration.codec.rawValue) bitDepth=\(bitLabel) color=\(configuration.colorProfile.rawValue) cq=\(encodingSpec.constantQualityFactor) gop=\(RecordingVideoEncodingSpec.maxKeyFrameIntervalDurationSeconds)s bframes=true sysAudio=\(configuration.captureSystemAudio) mic=\(useMicrophone) mixedAudio=\(configuration.captureSystemAudio && useMicrophone && !configuration.separateAudioTracks) micVol=\(micVolumeLog) voiceIsolation=\(useMicrophone && configuration.enableMicrophoneVoiceIsolation) sysMicMode=\(AVCaptureDevice.activeMicrophoneMode.rawValue)"
         )
 
         let startedAt = Date()

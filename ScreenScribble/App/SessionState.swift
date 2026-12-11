@@ -793,6 +793,7 @@ final class SessionState {
         static let selectedMicrophoneID = "selectedMicrophoneID"
         static let recordingAutoBoostMicVolume = "recordingAutoBoostMicVolume"
         static let recordingMicrophoneVoiceIsolation = "recordingMicrophoneVoiceIsolation"
+        static let recordingSeparateAudioTracks = "recordingSeparateAudioTracks"
         static let recordingShowCursor = "recordingShowCursor"
         static let recordingHideToolbar = "recordingHideToolbar"
         static let recordingRevealOnFinish = "recordingRevealOnFinish"
@@ -1427,6 +1428,15 @@ final class SessionState {
         }
     }
 
+    /// When `false` (default), System Audio and Microphone are mixed in real time into one stereo AAC track
+    /// so VLC, web browsers, YouTube, and QuickTime all play complete audio automatically.
+    /// When `true`, System Audio and Microphone are written as two separate audio tracks for NLE editors.
+    var recordingSeparateAudioTracks: Bool {
+        didSet {
+            defaults.set(recordingSeparateAudioTracks, forKey: DefaultsKey.recordingSeparateAudioTracks)
+        }
+    }
+
     var recordingShowCursor: Bool {
         didSet {
             defaults.set(recordingShowCursor, forKey: DefaultsKey.recordingShowCursor)
@@ -1768,6 +1778,7 @@ final class SessionState {
         } else {
             self.recordingMicrophoneVoiceIsolation = true
         }
+        self.recordingSeparateAudioTracks = defaults.bool(forKey: DefaultsKey.recordingSeparateAudioTracks)
         if defaults.object(forKey: DefaultsKey.recordingShowCursor) != nil {
             self.recordingShowCursor = defaults.bool(forKey: DefaultsKey.recordingShowCursor)
         } else {
@@ -1908,6 +1919,7 @@ final class SessionState {
             DefaultsKey.selectedMicrophoneID,
             DefaultsKey.recordingAutoBoostMicVolume,
             DefaultsKey.recordingMicrophoneVoiceIsolation,
+            DefaultsKey.recordingSeparateAudioTracks,
             DefaultsKey.recordingShowCursor,
             DefaultsKey.recordingHideToolbar,
             DefaultsKey.recordingRevealOnFinish,
@@ -1977,6 +1989,7 @@ final class SessionState {
         selectedMicrophoneID = ""
         recordingAutoBoostMicVolume = true
         recordingMicrophoneVoiceIsolation = true
+        recordingSeparateAudioTracks = false
         recordingShowCursor = true
         recordingHideToolbar = true
         recordingRevealOnFinish = true
@@ -2527,6 +2540,7 @@ final class SessionState {
             microphoneDeviceID: selectedMicrophoneID.isEmpty ? nil : selectedMicrophoneID,
             autoBoostMicrophoneVolume: recordingAutoBoostMicVolume,
             enableMicrophoneVoiceIsolation: recordingMicrophoneVoiceIsolation,
+            separateAudioTracks: recordingSeparateAudioTracks,
             showCursor: recordingShowCursor,
             hideToolbar: recordingHideToolbar,
             revealOnFinish: recordingRevealOnFinish,
