@@ -21,6 +21,10 @@ final class HotkeyManager {
     private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]
     private var handlers: [UInt32: @MainActor () -> Void] = [:]
 
+    var registeredIDs: Set<UInt32> {
+        Set(hotKeyRefs.keys)
+    }
+
     init() {
         let assigned = Self.nextSignature
         Self.nextSignature &+= 1

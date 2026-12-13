@@ -44,6 +44,7 @@ final class KeystrokeMonitor {
     @ObservationIgnored var shouldIgnoreEvent: (@MainActor (NSEvent) -> Bool)?
 
     private nonisolated static let globalActions: [ShortcutAction] = [
+        .toggleAppEnabled,
         .toggleOverlay,
         .toggleKeystrokes,
         .toggleCamera,

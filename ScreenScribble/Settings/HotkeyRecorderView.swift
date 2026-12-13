@@ -189,7 +189,7 @@ struct HotkeyRecorderView: View {
             onKeyDown: { event in
                 let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
                 let carbonMods = KeyShortcut.carbonModifiers(from: flags)
-                if requiresModifier && carbonMods == 0 {
+                if requiresModifier && carbonMods == 0 && !KeyShortcut.isFunctionKey(event.keyCode) {
                     return false
                 }
 

@@ -122,6 +122,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         root.addItem(makeItem(
             title: toolsEnabled ? "Deactivate Tools" : "Activate Tools",
             symbol: toolsEnabled ? "power.circle.fill" : "power.circle",
+            shortcut: state.shortcut(for: .toggleAppEnabled),
             action: { [weak controller] in
                 guard let controller else { return }
                 controller.setAppEnabled(!controller.state.isAppEnabled)

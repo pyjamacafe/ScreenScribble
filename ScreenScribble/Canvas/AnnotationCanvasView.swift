@@ -697,6 +697,7 @@ final class AnnotationCanvasView: NSView {
 
         updateCursorTrackingArea(enabled: false)
         updateFocusTrackingArea(enabled: false)
+        window?.invalidateCursorRects(for: self)
         focusSpotlightLayer.setActive(false, center: .zero, radius: state.focusRadius, dimOpacity: state.focusDimOpacity, scale: 2.0)
         focusSpotlightLayer.releaseCachedCutoutImage()
 
@@ -1083,6 +1084,7 @@ final class AnnotationCanvasView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func resetCursorRects() {
+        guard state.isOverlayVisible else { return }
         addCursorRect(bounds, cursor: activeCursor())
     }
 
@@ -2487,10 +2489,10 @@ final class AnnotationCanvasView: NSView {
 
     func applyCursorIfPointerInside(cursorScreenPoint: NSPoint = NSEvent.mouseLocation) {
         guard state.isOverlayVisible else { return }
-        if let window {
-            window.invalidateCursorRects(for: self)
-            window.resetCursorRects()
-        }
+        // Use AppKit's coalesced cursor-rect invalidation only; never invoke
+        // `NSWindow.resetCursorRects()` directly because doing so leaks duplicate
+        // internal cursor tracking areas on every call.
+        window?.invalidateCursorRects(for: self)
         let localPoint = localPointFromScreen(cursorScreenPoint)
         if bounds.contains(localPoint) {
             activeCursor().set()
@@ -2539,38 +2541,39 @@ final class AnnotationCanvasView: NSView {
     }
 
     private func updateCursorTrackingArea(enabled: Bool) {
-        if let existing = cursorTrackingArea {
+        window?.acceptsMouseMovedEvents = enabled
+
+        if enabled {
+            guard cursorTrackingArea == nil else { return }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.cursorUpdate, .mouseMoved, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            cursorTrackingArea = area
+        } else if let existing = cursorTrackingArea {
             removeTrackingArea(existing)
             cursorTrackingArea = nil
         }
-        window?.acceptsMouseMovedEvents = enabled
-
-        guard enabled else { return }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.cursorUpdate, .mouseMoved, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        cursorTrackingArea = area
     }
 
     private func updateFocusTrackingArea(enabled: Bool) {
-        if let existing = focusTrackingArea {
+        if enabled {
+            guard focusTrackingArea == nil else { return }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            focusTrackingArea = area
+        } else if let existing = focusTrackingArea {
             removeTrackingArea(existing)
             focusTrackingArea = nil
         }
-
-        guard enabled else { return }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        focusTrackingArea = area
     }
 
     private func localPointFromScreen(_ screenPoint: NSPoint) -> CGPoint {

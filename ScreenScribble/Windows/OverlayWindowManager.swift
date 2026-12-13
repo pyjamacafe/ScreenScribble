@@ -6,12 +6,21 @@ import SwiftUI
 /// ToolbarPanel, the independent KeyCastr-style KeystrokeHUDPanel, global hotkeys, and zero-CPU idle sleep.
 @MainActor
 final class OverlayWindowManager {
-    private enum HotkeyID {
+    enum HotkeyID {
         static let toggleOverlay: UInt32 = 1
         static let toggleKeystrokes: UInt32 = 2
         static let toggleCamera: UInt32 = 3
         static let cycleCameraPosition: UInt32 = 4
         static let toggleRecording: UInt32 = 5
+        static let toggleAppEnabled: UInt32 = 6
+
+        static let toolIDs: [UInt32] = [
+            toggleOverlay,
+            toggleKeystrokes,
+            toggleCamera,
+            cycleCameraPosition,
+            toggleRecording
+        ]
     }
 
     let state: SessionState
@@ -20,6 +29,10 @@ final class OverlayWindowManager {
     let cameraCaptureManager = CameraCaptureManager()
 
     private let hotkeyManager = HotkeyManager()
+
+    var registeredGlobalHotkeyIDs: Set<UInt32> {
+        hotkeyManager.registeredIDs
+    }
 
     private var canvasPanels: [CGDirectDisplayID: (panel: CanvasPanel, view: AnnotationCanvasView)] = [:]
     private var boardBackdropPanels: [CGDirectDisplayID: BoardBackdropPanel] = [:]
@@ -64,8 +77,9 @@ final class OverlayWindowManager {
         wireStateCallbacks()
         observeScreenChanges()
         observeMenuTracking()
+        registerAppEnabledHotkey()
         if state.isAppEnabled {
-            registerGlobalHotkeys()
+            registerToolGlobalHotkeys()
             syncKeystrokes(promptIfNeeded: false)
             syncCameraOverlay(promptIfNeeded: false)
         }
@@ -135,17 +149,28 @@ final class OverlayWindowManager {
             self.areGlobalHotkeysSuspended = suspended
             if suspended {
                 self.hotkeyManager.unregisterAll()
-            } else if self.state.isAppEnabled {
-                self.registerGlobalHotkeys()
+            } else {
+                self.registerAppEnabledHotkey()
+                if self.state.isAppEnabled {
+                    self.registerToolGlobalHotkeys()
+                }
             }
         }
         state.onAppEnabledChanged = { [weak self] enabled in
             guard let self else { return }
-            if enabled && !self.areGlobalHotkeysSuspended {
-                self.registerGlobalHotkeys()
+            guard !self.areGlobalHotkeysSuspended else { return }
+            if enabled {
+                self.registerAppEnabledHotkey()
+                self.registerToolGlobalHotkeys()
             } else {
-                self.hotkeyManager.unregisterAll()
+                // Keep the master Activate / Deactivate Tools hotkey active so pressing it again
+                // re-activates ScreenScribble tools cleanly.
+                self.unregisterToolGlobalHotkeys()
             }
+        }
+        state.onAppEnabledHotkeyChanged = { [weak self] shortcut in
+            guard let self, !self.areGlobalHotkeysSuspended else { return }
+            self.registerAppEnabledHotkey(shortcut: shortcut)
         }
         state.onHotkeyChanged = { [weak self] shortcut in
             guard let self, self.state.isAppEnabled, !self.areGlobalHotkeysSuspended else { return }
@@ -193,7 +218,15 @@ final class OverlayWindowManager {
         }
     }
 
-    private func registerGlobalHotkeys() {
+    private func registerAppEnabledHotkey(shortcut: KeyShortcut? = nil) {
+        let resolvedShortcut = shortcut ?? state.shortcut(for: .toggleAppEnabled)
+        hotkeyManager.register(id: HotkeyID.toggleAppEnabled, shortcut: resolvedShortcut) { [weak self] in
+            DiagnosticLogger.shared.log("hotkey", "toggleAppEnabled", details: "shortcut=\(resolvedShortcut.displayString)")
+            self?.state.toggleAppEnabled()
+        }
+    }
+
+    private func registerToolGlobalHotkeys() {
         let overlayShortcut = state.shortcut(for: .toggleOverlay)
         hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: overlayShortcut) { [weak self] in
             DiagnosticLogger.shared.log("hotkey", "toggleOverlay", details: "shortcut=\(overlayShortcut.displayString)")
@@ -218,6 +251,12 @@ final class OverlayWindowManager {
         hotkeyManager.register(id: HotkeyID.toggleRecording, shortcut: recShortcut) { [weak self] in
             DiagnosticLogger.shared.log("hotkey", "toggleRecording", details: "shortcut=\(recShortcut.displayString)")
             self?.state.toggleRecording()
+        }
+    }
+
+    private func unregisterToolGlobalHotkeys() {
+        for id in HotkeyID.toolIDs {
+            hotkeyManager.unregister(id: id)
         }
     }
 
@@ -1785,6 +1824,11 @@ final class OverlayWindowManager {
         lastActiveDisplayID = displayID
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
+        if state.shortcut(for: .toggleAppEnabled).matches(event: event) {
+            guard !event.isARepeat else { return true }
+            state.toggleAppEnabled()
+            return true
+        }
         if state.shortcut(for: .openSettings).matches(event: event) {
             guard !event.isARepeat else { return true }
             state.onOpenSettings?()

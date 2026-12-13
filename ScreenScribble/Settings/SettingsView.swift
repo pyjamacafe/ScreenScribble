@@ -3595,6 +3595,7 @@ private struct ShortcutsSettingsPane: View {
     @Bindable var state: SessionState
 
     private let appActions: [ShortcutAction] = [
+        .toggleAppEnabled,
         .toggleOverlay,
         .toggleKeystrokes,
         .toggleCamera,
@@ -3664,6 +3665,7 @@ private struct ShortcutsSettingsPane: View {
 
     private func iconInfo(for action: ShortcutAction) -> (symbol: String, color: Color) {
         switch action {
+        case .toggleAppEnabled: return ("power.circle", .green)
         case .toggleOverlay: return ("pencil.and.outline", .blue)
         case .toggleKeystrokes: return ("command.square", .indigo)
         case .toggleCamera: return (CameraDeviceInfo.featureSymbolName, .teal)

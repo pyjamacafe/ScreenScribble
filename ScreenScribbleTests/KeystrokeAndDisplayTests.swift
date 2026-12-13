@@ -343,4 +343,101 @@ final class KeystrokeAndDisplayTests: XCTestCase {
         reloaded.clearIgnoredKeystrokes()
         XCTAssertTrue(reloaded.keystrokeIgnoredShortcuts.isEmpty)
     }
+
+    @MainActor
+    func testToggleAppEnabledF8ShortcutLifecycleMenuAndSuppression() throws {
+        let suiteName = "com.screenscribble.tests.toggleAppEnabled.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        let defaultShortcut = ShortcutAction.toggleAppEnabled.defaultShortcut
+        XCTAssertEqual(defaultShortcut, KeyShortcut(keyCode: UInt32(kVK_F8), carbonModifiers: 0))
+        XCTAssertEqual(defaultShortcut.displayString, "F8")
+        XCTAssertEqual(defaultShortcut.keyEquivalent?.character, Character(UnicodeScalar(NSF8FunctionKey)!))
+        XCTAssertTrue(ShortcutAction.toggleAppEnabled.requiresModifier)
+        XCTAssertTrue(KeyShortcut.isFunctionKey(UInt32(kVK_F8)))
+        XCTAssertFalse(KeyShortcut.isFunctionKey(UInt32(kVK_ANSI_A)))
+
+        // KeystrokeMonitor suppresses F8 (with or without macOS's `.function` modifier flag) even when overlay is hidden.
+        XCTAssertTrue(
+            KeystrokeMonitor.shouldIgnoreShortcut(
+                keyCode: UInt16(kVK_F8),
+                modifiers: [],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts,
+                ignoredShortcuts: []
+            )
+        )
+        XCTAssertTrue(
+            KeystrokeMonitor.shouldIgnoreShortcut(
+                keyCode: UInt16(kVK_F8),
+                modifiers: [.function],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts,
+                ignoredShortcuts: []
+            )
+        )
+        XCTAssertFalse(
+            KeystrokeMonitor.shouldIgnoreShortcut(
+                keyCode: UInt16(kVK_F9),
+                modifiers: [.function],
+                isOverlayVisible: false,
+                shortcuts: state.shortcuts,
+                ignoredShortcuts: []
+            )
+        )
+
+        // AppController wires state.toggleAppEnabled() and keeps the F8 hotkey registered while tools are disabled.
+        let controller = AppController(state: state)
+        let wm = controller.windowManager
+        XCTAssertTrue(state.isAppEnabled)
+        XCTAssertTrue(wm.registeredGlobalHotkeyIDs.contains(OverlayWindowManager.HotkeyID.toggleAppEnabled))
+        for toolID in OverlayWindowManager.HotkeyID.toolIDs {
+            XCTAssertTrue(wm.registeredGlobalHotkeyIDs.contains(toolID))
+        }
+
+        // Menu bar shows F8 shortcut on Deactivate Tools.
+        let statusBarController = try XCTUnwrap(controller.statusBarMenuController)
+        let menu = NSMenu()
+        statusBarController.rebuildMenu(menu)
+        let f8Equivalent = String(UnicodeScalar(NSF8FunctionKey)!)
+        XCTAssertEqual(menu.items.first?.title, "Deactivate Tools")
+        XCTAssertEqual(menu.items.first?.keyEquivalent, f8Equivalent)
+        XCTAssertEqual(menu.items.first?.keyEquivalentModifierMask, [])
+
+        // Pressing F8 deactivates tools, unregisters tool hotkeys, and keeps toggleAppEnabled registered.
+        state.toggleAppEnabled()
+        XCTAssertFalse(state.isAppEnabled)
+        XCTAssertEqual(wm.registeredGlobalHotkeyIDs, [OverlayWindowManager.HotkeyID.toggleAppEnabled])
+
+        statusBarController.rebuildMenu(menu)
+        XCTAssertEqual(menu.items.first?.title, "Activate Tools")
+        XCTAssertEqual(menu.items.first?.keyEquivalent, f8Equivalent)
+
+        // Suspending global hotkeys (while recording a new shortcut) temporarily unregisters everything,
+        // and resuming while deactivated restores ONLY toggleAppEnabled.
+        state.onSuspendGlobalHotkeys?(true)
+        XCTAssertTrue(wm.registeredGlobalHotkeyIDs.isEmpty)
+        state.onSuspendGlobalHotkeys?(false)
+        XCTAssertEqual(wm.registeredGlobalHotkeyIDs, [OverlayWindowManager.HotkeyID.toggleAppEnabled])
+
+        // Pressing F8 again re-activates tools and re-arms all tool hotkeys.
+        state.toggleAppEnabled()
+        XCTAssertTrue(state.isAppEnabled)
+        XCTAssertTrue(wm.registeredGlobalHotkeyIDs.contains(OverlayWindowManager.HotkeyID.toggleAppEnabled))
+        for toolID in OverlayWindowManager.HotkeyID.toolIDs {
+            XCTAssertTrue(wm.registeredGlobalHotkeyIDs.contains(toolID))
+        }
+
+        // Customizing and resetting persists cleanly.
+        let custom = KeyShortcut(keyCode: UInt32(kVK_F9), carbonModifiers: UInt32(cmdKey))
+        state.setShortcut(custom, for: .toggleAppEnabled)
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.shortcut(for: .toggleAppEnabled), custom)
+        XCTAssertEqual(reloaded.shortcut(for: .toggleAppEnabled).displayString, "⌘F9")
+
+        reloaded.resetAllShortcuts()
+        XCTAssertEqual(reloaded.shortcut(for: .toggleAppEnabled), defaultShortcut)
+    }
 }

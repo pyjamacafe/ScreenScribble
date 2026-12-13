@@ -122,6 +122,10 @@ final class AppController {
             self?.windowManager.hideOverlay(suppressAutoClear: true)
         }
 
+        session.onToggleAppEnabled = { [weak self] in
+            guard let self else { return }
+            self.setAppEnabled(!self.state.isAppEnabled)
+        }
         session.onToggleRecording = { [weak self] in
             self?.toggleRecording()
         }
@@ -398,6 +402,7 @@ final class ScreenScribbleAppDelegate: NSObject, NSApplicationDelegate {
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         controller = AppController()
     }
 

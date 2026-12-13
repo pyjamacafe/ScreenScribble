@@ -1597,4 +1597,110 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertTrue(cx.isFinite && abs(cx) < 10_000, "Expected finite margin-aligned centerX, got \(cx)")
         XCTAssertTrue(cy.isFinite && abs(cy) < 10_000, "Expected finite margin-aligned centerY, got \(cy)")
     }
+
+    @MainActor
+    func testRepeatedCursorAppliesAndShowHideDoNotLeakTrackingEvents() {
+        let suiteName = "com.screenscribble.tests.cursorleak.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        let mouse = NSEvent.mouseLocation
+        let frame = NSScreen.main?.frame ?? NSRect(x: mouse.x - 400, y: mouse.y - 300, width: 800, height: 600)
+        let panel = CanvasPanel(screenFrame: frame)
+        let canvas = AnnotationCanvasView(frame: NSRect(origin: .zero, size: frame.size), state: state)
+        panel.contentView = canvas
+
+        var enteredCount = 0
+        var exitedCount = 0
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseEntered, .mouseExited]) { event in
+            if event.window === panel {
+                if event.type == .mouseEntered {
+                    enteredCount += 1
+                } else if event.type == .mouseExited {
+                    exitedCount += 1
+                }
+            }
+            return event
+        }
+        defer {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+            state.isOverlayVisible = false
+            canvas.prepareForHide(autoClear: false)
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+        }
+
+        func pumpEvents(_ duration: TimeInterval = 0.08) {
+            let until = Date().addingTimeInterval(duration)
+            while let event = NSApplication.shared.nextEvent(
+                matching: .any,
+                until: until,
+                inMode: .default,
+                dequeue: true
+            ) {
+                NSApplication.shared.sendEvent(event)
+            }
+        }
+
+        var showEnteredCounts: [Int] = []
+        var hideExitedCounts: [Int] = []
+
+        for _ in 0..<8 {
+            enteredCount = 0
+            exitedCount = 0
+            state.isOverlayVisible = true
+            state.activeTool = .pen
+            panel.makeKeyAndOrderFront(nil)
+            canvas.syncToolAndFocusState(cursorScreenPoint: mouse)
+
+            // Repeatedly switch tools & reapply cursor (previously leaked +1 internal tracking area per call;
+            // 8 cycles × 5 applies = 40 calls would explode to 40+ events per show/hide).
+            for tool: AnnotationTool in [.sharpie, .eraser, .pen, .sharpie, .pen] {
+                state.activeTool = tool
+                canvas.syncToolAndFocusState(cursorScreenPoint: mouse)
+                canvas.applyCursorIfPointerInside(cursorScreenPoint: mouse)
+            }
+            XCTAssertEqual(canvas.trackingAreas.count, 1, "Non-focus interactive canvas should hold exactly 1 cursor tracking area")
+
+            // Switching to Focus adds 1 focus tracking area without duplicating existing ones.
+            state.activeTool = .focus
+            canvas.syncToolAndFocusState(cursorScreenPoint: mouse)
+            canvas.syncToolAndFocusState(cursorScreenPoint: mouse)
+            XCTAssertEqual(canvas.trackingAreas.count, 2, "Focus mode should hold cursor + focus tracking areas without churn")
+
+            state.activeTool = .pen
+            canvas.syncToolAndFocusState(cursorScreenPoint: mouse)
+            XCTAssertEqual(canvas.trackingAreas.count, 1)
+
+            pumpEvents()
+            showEnteredCounts.append(enteredCount)
+
+            enteredCount = 0
+            exitedCount = 0
+            state.isOverlayVisible = false
+            canvas.prepareForHide(autoClear: false)
+            panel.orderOut(nil)
+            XCTAssertEqual(canvas.trackingAreas.count, 0, "Hidden canvas should release all tracking areas")
+
+            pumpEvents()
+            hideExitedCounts.append(exitedCount)
+        }
+
+        XCTAssertEqual(showEnteredCounts.count, 8)
+        XCTAssertEqual(hideExitedCounts.count, 8)
+        XCTAssertLessThanOrEqual(
+            showEnteredCounts.max() ?? 0,
+            6,
+            "No runaway mouseEntered storm on CanvasPanel across 40 cursor updates: \(showEnteredCounts)"
+        )
+        XCTAssertLessThanOrEqual(
+            hideExitedCounts.max() ?? 0,
+            6,
+            "No runaway mouseExited storm on CanvasPanel across 40 cursor updates: \(hideExitedCounts)"
+        )
+    }
 }

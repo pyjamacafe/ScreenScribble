@@ -399,6 +399,7 @@ enum KeystrokePosition: String, CaseIterable, Identifiable, Sendable {
 // MARK: - Configurable Shortcuts
 
 enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
+    case toggleAppEnabled
     case toggleOverlay
     case toggleKeystrokes
     case toggleCamera
@@ -422,6 +423,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var title: String {
         switch self {
+        case .toggleAppEnabled: return "Activate / Deactivate Tools (Global)"
         case .toggleOverlay: return "Toggle Overlay (Global)"
         case .toggleKeystrokes: return "Show Keystrokes (Global)"
         case .toggleCamera: return "Show Camera Overlay (Global)"
@@ -445,7 +447,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var requiresModifier: Bool {
         switch self {
-        case .toggleOverlay, .toggleKeystrokes, .toggleCamera, .cycleCameraPosition, .toggleRecording, .openSettings, .quit:
+        case .toggleAppEnabled, .toggleOverlay, .toggleKeystrokes, .toggleCamera, .cycleCameraPosition, .toggleRecording, .openSettings, .quit:
             return true
         default:
             return false
@@ -454,6 +456,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var defaultShortcut: KeyShortcut {
         switch self {
+        case .toggleAppEnabled:
+            return KeyShortcut(keyCode: UInt32(kVK_F8), carbonModifiers: 0)
         case .toggleOverlay:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(cmdKey | shiftKey))
         case .toggleKeystrokes:
@@ -589,8 +593,47 @@ struct KeyShortcut: Codable, Equatable, Hashable, Sendable {
         case kVK_RightArrow: return .rightArrow
         case kVK_UpArrow: return .upArrow
         case kVK_DownArrow: return .downArrow
+        case kVK_F1: return Self.functionKeyEquivalent(NSF1FunctionKey)
+        case kVK_F2: return Self.functionKeyEquivalent(NSF2FunctionKey)
+        case kVK_F3: return Self.functionKeyEquivalent(NSF3FunctionKey)
+        case kVK_F4: return Self.functionKeyEquivalent(NSF4FunctionKey)
+        case kVK_F5: return Self.functionKeyEquivalent(NSF5FunctionKey)
+        case kVK_F6: return Self.functionKeyEquivalent(NSF6FunctionKey)
+        case kVK_F7: return Self.functionKeyEquivalent(NSF7FunctionKey)
+        case kVK_F8: return Self.functionKeyEquivalent(NSF8FunctionKey)
+        case kVK_F9: return Self.functionKeyEquivalent(NSF9FunctionKey)
+        case kVK_F10: return Self.functionKeyEquivalent(NSF10FunctionKey)
+        case kVK_F11: return Self.functionKeyEquivalent(NSF11FunctionKey)
+        case kVK_F12: return Self.functionKeyEquivalent(NSF12FunctionKey)
+        case kVK_F13: return Self.functionKeyEquivalent(NSF13FunctionKey)
+        case kVK_F14: return Self.functionKeyEquivalent(NSF14FunctionKey)
+        case kVK_F15: return Self.functionKeyEquivalent(NSF15FunctionKey)
+        case kVK_F16: return Self.functionKeyEquivalent(NSF16FunctionKey)
+        case kVK_F17: return Self.functionKeyEquivalent(NSF17FunctionKey)
+        case kVK_F18: return Self.functionKeyEquivalent(NSF18FunctionKey)
+        case kVK_F19: return Self.functionKeyEquivalent(NSF19FunctionKey)
+        case kVK_F20: return Self.functionKeyEquivalent(NSF20FunctionKey)
         default: return nil
         }
+    }
+
+    private static func functionKeyEquivalent(_ scalarValue: Int) -> KeyEquivalent? {
+        guard let scalar = UnicodeScalar(scalarValue) else { return nil }
+        return KeyEquivalent(Character(scalar))
+    }
+
+    static func isFunctionKey(_ keyCode: UInt32) -> Bool {
+        switch Int(keyCode) {
+        case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+             kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func isFunctionKey(_ keyCode: UInt16) -> Bool {
+        isFunctionKey(UInt32(keyCode))
     }
 
     func matches(event: NSEvent) -> Bool {
@@ -679,6 +722,14 @@ struct KeyShortcut: Codable, Equatable, Hashable, Sendable {
         case kVK_F10: return "F10"
         case kVK_F11: return "F11"
         case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
         default: return "Key(\(keyCode))"
         }
     }
@@ -1499,6 +1550,9 @@ final class SessionState {
             if let data = try? Self.jsonEncoder.encode(encodedMap) {
                 defaults.set(data, forKey: DefaultsKey.customShortcuts)
             }
+            if let appToggle = shortcuts[.toggleAppEnabled], appToggle != oldValue[.toggleAppEnabled] {
+                onAppEnabledHotkeyChanged?(appToggle)
+            }
             if let toggle = shortcuts[.toggleOverlay], toggle != oldValue[.toggleOverlay] {
                 onHotkeyChanged?(toggle)
             }
@@ -1558,12 +1612,14 @@ final class SessionState {
     @ObservationIgnored var onToolOrBoardChanged: (() -> Void)?
     @ObservationIgnored var onVisualConfigChanged: (() -> Void)?
     @ObservationIgnored var onFocusConfigChanged: (() -> Void)?
+    @ObservationIgnored var onAppEnabledHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onKeystrokesHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onCameraHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onCameraCyclePositionHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onRecordingHotkeyChanged: ((HotkeyShortcut) -> Void)?
     @ObservationIgnored var onSuspendGlobalHotkeys: ((Bool) -> Void)?
+    @ObservationIgnored var onToggleAppEnabled: (() -> Void)?
     @ObservationIgnored var onToggleRecording: (() -> Void)?
     @ObservationIgnored var onDisplaySelectionChanged: (() -> Void)?
     @ObservationIgnored var onKeystrokesConfigChanged: (() -> Void)?
@@ -2516,6 +2572,10 @@ final class SessionState {
 
     func toggleCameraOverlay() {
         showCameraOverlay.toggle()
+    }
+
+    func toggleAppEnabled() {
+        onToggleAppEnabled?()
     }
 
     // MARK: - Screen Recording Helpers
