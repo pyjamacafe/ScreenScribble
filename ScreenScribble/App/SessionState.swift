@@ -457,7 +457,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable, Sendable {
     var defaultShortcut: KeyShortcut {
         switch self {
         case .toggleAppEnabled:
-            return KeyShortcut(keyCode: UInt32(kVK_F8), carbonModifiers: 0)
+            return KeyShortcut(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(controlKey | optionKey | cmdKey))
         case .toggleOverlay:
             return KeyShortcut(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(cmdKey | shiftKey))
         case .toggleKeystrokes:
@@ -805,6 +805,7 @@ final class SessionState {
         static let whiteboardSaveDirectoryPath = "whiteboardSaveDirectoryPath"
         static let globalHotkey = "globalHotkey"
         static let customShortcuts = "customShortcuts"
+        static let migratedToggleAppEnabledFromF8 = "migratedToggleAppEnabledFromF8"
         static let excludedDisplayIDs = "excludedDisplayIDs"
         static let showKeystrokes = "showKeystrokes"
         static let keystrokeMaxCount = "keystrokeMaxCount"
@@ -1868,6 +1869,17 @@ final class SessionState {
         } else if let legacyData = defaults.data(forKey: DefaultsKey.globalHotkey),
                   let legacyToggle = try? Self.jsonDecoder.decode(KeyShortcut.self, from: legacyData) {
             loadedShortcuts[.toggleOverlay] = legacyToggle
+        }
+        if !defaults.bool(forKey: DefaultsKey.migratedToggleAppEnabledFromF8) {
+            let legacyF8 = KeyShortcut(keyCode: UInt32(kVK_F8), carbonModifiers: 0)
+            if loadedShortcuts[.toggleAppEnabled] == legacyF8 {
+                loadedShortcuts[.toggleAppEnabled] = ShortcutAction.toggleAppEnabled.defaultShortcut
+                let encodedMap = Dictionary(uniqueKeysWithValues: loadedShortcuts.map { ($0.key.rawValue, $0.value) })
+                if let data = try? Self.jsonEncoder.encode(encodedMap) {
+                    defaults.set(data, forKey: DefaultsKey.customShortcuts)
+                }
+            }
+            defaults.set(true, forKey: DefaultsKey.migratedToggleAppEnabledFromF8)
         }
         self.shortcuts = loadedShortcuts
     }
