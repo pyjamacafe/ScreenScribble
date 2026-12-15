@@ -24,6 +24,7 @@ struct SettingsView: View {
         case keystrokes
         case camera
         case recording
+        case utilities
         case permissions
         case shortcuts
         case about
@@ -38,6 +39,7 @@ struct SettingsView: View {
             case .keystrokes: return "Keystrokes"
             case .camera: return "Camera"
             case .recording: return "Recording"
+            case .utilities: return "Utilities"
             case .permissions: return "Permissions"
             case .shortcuts: return "Shortcuts"
             case .about: return "About"
@@ -52,6 +54,7 @@ struct SettingsView: View {
             case .keystrokes: return "command.square"
             case .camera: return CameraDeviceInfo.featureSymbolName
             case .recording: return "record.circle"
+            case .utilities: return "wrench.and.screwdriver"
             case .permissions: return "checkmark.shield"
             case .shortcuts: return "keyboard"
             case .about: return "info.circle"
@@ -72,6 +75,8 @@ struct SettingsView: View {
                 return "Float one or more explicitly selected webcam or iPhone (Continuity Camera) feeds with tabbed per-camera setup, optional captions, shapes, corners, hover-fade, and edge tucking."
             case .recording:
                 return "Record your screen, annotations, keystrokes, camera overlays, and audio natively at crisp 2K Retina quality using Apple hardware encoding (0% CPU when idle)."
+            case .utilities:
+                return "Everyday macOS utilities that run independently of ScreenScribble's annotation and presentation tools."
             case .permissions:
                 return "Track all macOS privacy permissions, remove stale entries and cycle through re-adding them one by one, or reset app settings to factory defaults."
             case .shortcuts:
@@ -88,6 +93,7 @@ struct SettingsView: View {
     @Bindable var cameraCaptureManager: CameraCaptureManager
     @Bindable var virtualDisplayManager: VirtualDisplayManager
     @Bindable var recordingManager: ScreenRecordingManager
+    @Bindable var keyboardCleaningManager: KeyboardCleaningModeManager
     @Bindable var permissionsManager: PermissionsManager
     @Bindable var navigation: SettingsNavigationState
     var onPresentPermissionWizard: ((PermissionWizardMode) -> Void)?
@@ -100,6 +106,7 @@ struct SettingsView: View {
         cameraCaptureManager: CameraCaptureManager,
         virtualDisplayManager: VirtualDisplayManager,
         recordingManager: ScreenRecordingManager,
+        keyboardCleaningManager: KeyboardCleaningModeManager = KeyboardCleaningModeManager(),
         permissionsManager: PermissionsManager,
         navigation: SettingsNavigationState? = nil,
         onPresentPermissionWizard: ((PermissionWizardMode) -> Void)? = nil,
@@ -111,6 +118,7 @@ struct SettingsView: View {
         self.cameraCaptureManager = cameraCaptureManager
         self.virtualDisplayManager = virtualDisplayManager
         self.recordingManager = recordingManager
+        self.keyboardCleaningManager = keyboardCleaningManager
         self.permissionsManager = permissionsManager
         self.navigation = navigation ?? SettingsNavigationState()
         self.onPresentPermissionWizard = onPresentPermissionWizard
@@ -179,6 +187,8 @@ struct SettingsView: View {
         switch tab {
         case .about:
             return updateManager.availableRelease != nil ? .accentColor : nil
+        case .utilities:
+            return keyboardCleaningManager.isActive ? .orange : nil
         case .permissions:
             return permissionsManager.allGranted ? nil : .orange
         default:
@@ -362,6 +372,11 @@ struct SettingsView: View {
                     RecordingSettingsPane(
                         state: state,
                         recordingManager: recordingManager,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
+                case .utilities:
+                    UtilitiesSettingsPane(
+                        keyboardCleaningManager: keyboardCleaningManager,
                         onOpenPermissionsTab: { navigation.selectedTab = .permissions }
                     )
                 case .permissions:
@@ -3265,6 +3280,102 @@ private struct RecordingControlsHeaderView: View {
             return "\(display) · \(res) · \(recordingManager.formattedFileSize)"
         }
         return "Toggle globally with \(state.shortcut(for: .toggleRecording).displayString). Zero CPU when idle."
+    }
+}
+
+// MARK: - Utilities Pane
+
+private struct UtilitiesSettingsPane: View {
+    @Bindable var keyboardCleaningManager: KeyboardCleaningModeManager
+    var onOpenPermissionsTab: () -> Void
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { keyboardCleaningManager.isActive },
+                    set: { keyboardCleaningManager.setEnabled($0, promptIfNeeded: true) }
+                )) {
+                    SettingsRowLabel(
+                        title: "Keyboard Cleaning Mode",
+                        subtitle: "Disables all typing, modifier, and media/function keys so you can wipe your keyboard safely. Mouse and trackpad remain active.",
+                        symbol: keyboardCleaningManager.isActive ? "lock.fill" : "keyboard",
+                        color: .orange
+                    )
+                }
+
+                if keyboardCleaningManager.isActive {
+                    HStack(spacing: 10) {
+                        SettingsIconBadge(symbol: "lock.shield.fill", color: .orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Keyboard Locked")
+                                .font(.callout.weight(.semibold))
+                            Text("Use the floating Turn Off pill, the menu bar Utilities menu, or this switch to re-enable your keyboard.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Turn Off") {
+                            keyboardCleaningManager.disable()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    SettingsIconBadge(
+                        symbol: keyboardCleaningManager.hasAccessibilityPermission ? "checkmark.shield.fill" : "exclamationmark.triangle.fill",
+                        color: keyboardCleaningManager.hasAccessibilityPermission ? .green : .orange
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(keyboardCleaningManager.hasAccessibilityPermission ? "Accessibility Access Granted" : "Accessibility Access Required")
+                            .font(.callout.weight(.medium))
+                        Text(
+                            keyboardCleaningManager.hasAccessibilityPermission
+                                ? "Ready to intercept and ignore keyboard, modifier, and media key presses."
+                                : "macOS requires Accessibility permission to disable keyboard input system-wide."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !keyboardCleaningManager.hasAccessibilityPermission {
+                        Button("Open Settings…") {
+                            keyboardCleaningManager.openAccessibilitySettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button("Manage…") {
+                        onOpenPermissionsTab()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let error = keyboardCleaningManager.lastError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Keyboard Cleaning Mode")
+            } footer: {
+                Text("Utilities stay available even when ScreenScribble Tools are deactivated. Note: macOS hardware does not allow apps to block the physical Power / Touch ID button, and cleaning mode automatically turns off if ScreenScribble quits.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            keyboardCleaningManager.refreshPermissionStatus()
+        }
     }
 }
 

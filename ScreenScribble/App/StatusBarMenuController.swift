@@ -55,6 +55,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private func observeNextStatusIconChange() {
         withObservationTracking {
             _ = controller.recordingManager.isRecording
+            _ = controller.keyboardCleaningManager.isActive
             _ = controller.state.menuBarSymbolName
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -68,14 +69,29 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
         let isRecording = controller.recordingManager.isRecording
+        let isKeyboardCleaning = controller.keyboardCleaningManager.isActive
         let symbolName = controller.state.menuBarSymbolName
-        let iconKey = isRecording ? "recording" : "idle:\(symbolName)"
+        let iconKey: String
+        if isRecording {
+            iconKey = "recording"
+        } else if isKeyboardCleaning {
+            iconKey = "keyboardCleaning"
+        } else {
+            iconKey = "idle:\(symbolName)"
+        }
         guard iconKey != lastStatusIconKey else { return }
         lastStatusIconKey = iconKey
 
         if isRecording {
             let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
             if let img = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")?
+                .withSymbolConfiguration(config) {
+                img.isTemplate = false
+                button.image = img
+            }
+        } else if isKeyboardCleaning {
+            let config = NSImage.SymbolConfiguration(paletteColors: [.systemOrange])
+            if let img = NSImage(systemSymbolName: "keyboard.fill", accessibilityDescription: "Keyboard Cleaning Mode Active")?
                 .withSymbolConfiguration(config) {
                 img.isTemplate = false
                 button.image = img
@@ -102,6 +118,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return
         }
         controller.state.refreshConnectedDisplays()
+        controller.keyboardCleaningManager.refreshPermissionStatus()
         rebuildMenu(menu)
     }
 
@@ -116,6 +133,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         let recManager = controller.recordingManager
         let cameraManager = controller.windowManager.cameraCaptureManager
         let vdManager = controller.virtualDisplayManager
+        let cleaningManager = controller.keyboardCleaningManager
         let toolsEnabled = state.isAppEnabled
 
         // 1. Master power switch
@@ -176,6 +194,11 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         root.addItem(buildRecordingSubmenu(state: state, recManager: recManager, isEnabled: toolsEnabled))
         root.addItem(buildCamerasSubmenu(state: state, cameraManager: cameraManager, isEnabled: toolsEnabled))
         root.addItem(buildVirtualScreenSubmenu(state: state, vdManager: vdManager, isEnabled: toolsEnabled))
+
+        root.addItem(.separator())
+
+        // 3b. Independent Utilities (always available even when Tools are deactivated)
+        root.addItem(buildUtilitiesSubmenu(cleaningManager: cleaningManager))
 
         root.addItem(.separator())
 
@@ -983,6 +1006,52 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                         menuBar: state.virtualDisplayAutoHideMenuBar,
                         dock: newValue
                     )
+                }
+            ))
+        }
+    }
+
+    private func buildUtilitiesSubmenu(
+        cleaningManager: KeyboardCleaningModeManager
+    ) -> NSMenuItem {
+        let title = cleaningManager.isActive ? "Utilities (Keyboard Locked)" : "Utilities"
+        return makeSubmenuItem(title: title, symbol: "wrench.and.screwdriver", isEnabled: true) { submenu in
+            submenu.addItem(makeItem(
+                title: "Keyboard Cleaning Mode",
+                symbol: cleaningManager.isActive ? "lock.fill" : "keyboard",
+                isOn: cleaningManager.isActive,
+                action: { [cleaningManager] in
+                    cleaningManager.toggle(promptIfNeeded: true)
+                }
+            ))
+
+            if cleaningManager.isActive {
+                submenu.addItem(makeInfoItem(
+                    title: "Keyboard disabled — click to unlock",
+                    symbol: "info.circle"
+                ))
+            }
+
+            if let error = cleaningManager.lastError {
+                submenu.addItem(makeInfoItem(title: error, symbol: "exclamationmark.triangle"))
+                if !cleaningManager.hasAccessibilityPermission {
+                    submenu.addItem(makeItem(
+                        title: "Open Accessibility Settings…",
+                        symbol: "accessibility",
+                        action: { [cleaningManager] in
+                            cleaningManager.openAccessibilitySettings()
+                        }
+                    ))
+                }
+            }
+
+            submenu.addItem(.separator())
+
+            submenu.addItem(makeItem(
+                title: "Utilities Settings…",
+                symbol: "gearshape",
+                action: { [weak controller] in
+                    controller?.openSettingsWindow(tab: .utilities)
                 }
             ))
         }

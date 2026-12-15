@@ -58,7 +58,11 @@ final class OverlayWindowManager {
     private var menuBeginObserver: NSObjectProtocol?
     private var menuEndObserver: NSObjectProtocol?
     private var isMenuTracking: Bool = false
-    private var areGlobalHotkeysSuspended: Bool = false
+    private var isRecorderSuspendingGlobalHotkeys: Bool = false
+    private var isUtilitySuspendingGlobalHotkeys: Bool = false
+    private var areGlobalHotkeysSuspended: Bool {
+        isRecorderSuspendingGlobalHotkeys || isUtilitySuspendingGlobalHotkeys
+    }
     private var pendingCursorWorkItems: [DispatchWorkItem] = []
     private var activeBoardSceneIndex: Int = -1
     private var focusGlobalMouseMonitor: Any?
@@ -145,16 +149,10 @@ final class OverlayWindowManager {
         }
         state.onSuspendGlobalHotkeys = { [weak self] suspended in
             guard let self else { return }
-            guard self.areGlobalHotkeysSuspended != suspended else { return }
-            self.areGlobalHotkeysSuspended = suspended
-            if suspended {
-                self.hotkeyManager.unregisterAll()
-            } else {
-                self.registerAppEnabledHotkey()
-                if self.state.isAppEnabled {
-                    self.registerToolGlobalHotkeys()
-                }
-            }
+            let wasSuspended = self.areGlobalHotkeysSuspended
+            guard self.isRecorderSuspendingGlobalHotkeys != suspended else { return }
+            self.isRecorderSuspendingGlobalHotkeys = suspended
+            self.reconcileGlobalHotkeySuspension(wasSuspended: wasSuspended)
         }
         state.onAppEnabledChanged = { [weak self] enabled in
             guard let self else { return }
@@ -215,6 +213,28 @@ final class OverlayWindowManager {
             self.state.rememberCameraNames(self.cameraCaptureManager.availableDevices)
             guard self.state.showCameraOverlay else { return }
             self.syncCameraOverlay(promptIfNeeded: false)
+        }
+    }
+
+    /// Suspends or resumes Carbon global hotkeys on behalf of an independent utility (such as
+    /// Keyboard Cleaning Mode) without colliding with shortcut-recorder suspension.
+    func setUtilityGlobalHotkeysSuspended(_ suspended: Bool) {
+        let wasSuspended = areGlobalHotkeysSuspended
+        guard isUtilitySuspendingGlobalHotkeys != suspended else { return }
+        isUtilitySuspendingGlobalHotkeys = suspended
+        reconcileGlobalHotkeySuspension(wasSuspended: wasSuspended)
+    }
+
+    private func reconcileGlobalHotkeySuspension(wasSuspended: Bool) {
+        let isNowSuspended = areGlobalHotkeysSuspended
+        guard wasSuspended != isNowSuspended else { return }
+        if isNowSuspended {
+            hotkeyManager.unregisterAll()
+        } else {
+            registerAppEnabledHotkey()
+            if state.isAppEnabled {
+                registerToolGlobalHotkeys()
+            }
         }
     }
 
@@ -658,7 +678,7 @@ final class OverlayWindowManager {
             if window is CanvasPanel || window is BoardBackdropPanel || window is KeystrokeHUDPanel || window is CameraOverlayPanel || window is ToolbarPanel {
                 continue
             }
-            if (window is RecordingStatusHUDPanel || window.styleMask.contains(.titled)), window.windowNumber > 0 {
+            if (window is RecordingStatusHUDPanel || window is KeyboardCleaningHUDPanel || window.styleMask.contains(.titled)), window.windowNumber > 0 {
                 excluded.insert(CGWindowID(window.windowNumber))
             }
         }

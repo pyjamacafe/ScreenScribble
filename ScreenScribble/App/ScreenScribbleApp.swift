@@ -46,6 +46,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             cameraCaptureManager: controller.windowManager.cameraCaptureManager,
             virtualDisplayManager: controller.virtualDisplayManager,
             recordingManager: controller.recordingManager,
+            keyboardCleaningManager: controller.keyboardCleaningManager,
             permissionsManager: controller.permissionsManager,
             navigation: navigation,
             onPresentPermissionWizard: { [weak controller] mode in
@@ -95,6 +96,7 @@ final class AppController {
     let windowManager: OverlayWindowManager
     let virtualDisplayManager = VirtualDisplayManager()
     let recordingManager = ScreenRecordingManager()
+    let keyboardCleaningManager: KeyboardCleaningModeManager
     let updateManager: UpdateManager
     let permissionsManager: PermissionsManager
     let onboardingController = PermissionOnboardingWindowController()
@@ -104,9 +106,13 @@ final class AppController {
     private(set) var hasCompletedTerminationPreparation = false
     private var terminationPreparationTask: Task<Void, Never>?
 
-    init(state: SessionState = SessionState()) {
+    init(
+        state: SessionState = SessionState(),
+        keyboardCleaningManager: KeyboardCleaningModeManager = KeyboardCleaningModeManager()
+    ) {
         let session = state
         self.state = session
+        self.keyboardCleaningManager = keyboardCleaningManager
         let winManager = OverlayWindowManager(state: session)
         self.windowManager = winManager
         let updater = UpdateManager()
@@ -117,6 +123,10 @@ final class AppController {
             recordingManager: recordingManager
         )
         self.permissionsManager = perms
+
+        keyboardCleaningManager.onActiveStateChanged = { [weak winManager] active in
+            winManager?.setUtilityGlobalHotkeysSuspended(active)
+        }
 
         perms.onPrepareForPrompt = { [weak self] in
             self?.windowManager.hideOverlay(suppressAutoClear: true)
@@ -242,6 +252,7 @@ final class AppController {
     }
 
     private func performSynchronousTerminationTeardown() {
+        keyboardCleaningManager.disable()
         state.flushPendingPersistence()
         windowManager.flushWhiteboardAutoSave(rotateSession: true)
         windowManager.cameraCaptureManager.stopAll()
@@ -345,7 +356,9 @@ final class AppController {
                 configuration: snapshot,
                 virtualDisplayManager: self.virtualDisplayManager,
                 excludedWindowNumbers: { [weak self] in
-                    self?.windowManager.recordingExcludedWindowNumbers() ?? []
+                    guard let self else { return [] }
+                    return self.windowManager.recordingExcludedWindowNumbers()
+                        .union(self.keyboardCleaningManager.excludedWindowNumbers())
                 }
             )
         }

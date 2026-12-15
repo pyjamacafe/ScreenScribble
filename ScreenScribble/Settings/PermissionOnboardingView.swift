@@ -55,7 +55,7 @@ enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .camera: return "Floating Camera Overlays (PiP)"
         case .microphone: return "Voice narration during Screen Recording"
-        case .accessibility: return "Global Keystrokes HUD across all apps"
+        case .accessibility: return "Global Keystrokes HUD & Keyboard Cleaning Mode"
         case .screenRecording: return "Built-in Screen & Desktop Audio Recording"
         }
     }
@@ -67,7 +67,7 @@ enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .microphone:
             return "Captures your voice narration alongside screen video when Capture Microphone is enabled."
         case .accessibility:
-            return "Reads keys and shortcuts pressed in other apps to render the floating Keystrokes HUD. Password fields are always hidden automatically."
+            return "Reads keys in other apps for the floating Keystrokes HUD and temporarily disables keyboard input during Keyboard Cleaning Mode. Password fields are always hidden automatically."
         case .screenRecording:
             return "Captures your display (including annotations, keystrokes, and camera overlays) and desktop audio to video."
         }
@@ -80,7 +80,7 @@ enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .microphone:
             return "Screen video and system audio still record normally without microphone narration."
         case .accessibility:
-            return "Keystrokes won't appear when typing in other apps; all other tools work normally."
+            return "Global Keystrokes HUD and Keyboard Cleaning Mode won't work; all other tools work normally."
         case .screenRecording:
             return "Built-in Screen Recording cannot start; all overlay tools and OBS recording still work."
         }
