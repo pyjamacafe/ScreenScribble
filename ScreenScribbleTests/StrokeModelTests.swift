@@ -1967,4 +1967,29 @@ final class StrokeModelTests: XCTestCase {
         canvas.undo()
         XCTAssertEqual(canvas.boardFillCount, 1)
     }
+
+    func testSettingsColorPanelOriginCentersOverHostAndClampsToVisibleScreen() {
+        let screen = NSRect(x: 0, y: 40, width: 1440, height: 835)
+        let settingsFrame = NSRect(x: 330, y: 150, width: 780, height: 620)
+        let panelSize = NSSize(width: 240, height: 380)
+
+        let centered = SettingsColorPanelCoordinator.centeredPanelOrigin(
+            panelSize: panelSize,
+            over: settingsFrame,
+            visibleScreenFrame: screen
+        )
+        XCTAssertEqual(centered.x, round(settingsFrame.midX - panelSize.width * 0.5))
+        XCTAssertEqual(centered.y, round(settingsFrame.midY - panelSize.height * 0.5))
+
+        // Near bottom-left edge of the visible screen, origin clamps cleanly inside visible bounds + inset.
+        let edgeHost = NSRect(x: -40, y: 0, width: 200, height: 200)
+        let clamped = SettingsColorPanelCoordinator.centeredPanelOrigin(
+            panelSize: panelSize,
+            over: edgeHost,
+            visibleScreenFrame: screen,
+            inset: 8
+        )
+        XCTAssertGreaterThanOrEqual(clamped.x, screen.minX + 8)
+        XCTAssertGreaterThanOrEqual(clamped.y, screen.minY + 8)
+    }
 }

@@ -1149,9 +1149,173 @@ private struct AnnotationsSettingsPane: View {
 
 // MARK: - Whiteboard Pane
 
+/// Coordinates `NSColorPanel.shared` for Whiteboard / Blackboard palette swatches so the picker opens
+/// centered over the Settings window, stays synced by swatch UUID across edits, and detaches cleanly.
+@MainActor
+@Observable
+final class SettingsColorPanelCoordinator {
+    @MainActor
+    private final class TargetRelay: NSObject {
+        var onColorChanged: (@MainActor (NSColorPanel) -> Void)?
+
+        @objc func colorChanged(_ sender: NSColorPanel) {
+            onColorChanged?(sender)
+        }
+    }
+
+    private(set) var activeColorID: UUID?
+
+    @ObservationIgnored private var activeMode: BoardMode?
+    @ObservationIgnored private weak var state: SessionState?
+    @ObservationIgnored private var isAttachedToPanel: Bool = false
+    @ObservationIgnored private let targetRelay = TargetRelay()
+    @ObservationIgnored private var closeObserver: NSObjectProtocol?
+
+    init() {
+        targetRelay.onColorChanged = { [weak self] panel in
+            self?.handleColorPanelChanged(panel)
+        }
+    }
+
+    isolated deinit {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+        detach(closePanel: false)
+    }
+
+    nonisolated static func centeredPanelOrigin(
+        panelSize: NSSize,
+        over hostFrame: NSRect,
+        visibleScreenFrame: NSRect,
+        inset: CGFloat = 8
+    ) -> NSPoint {
+        let minX = visibleScreenFrame.minX + inset
+        let maxX = visibleScreenFrame.maxX - panelSize.width - inset
+        let rawX = round(hostFrame.midX - panelSize.width * 0.5)
+        let clampedX: CGFloat = maxX >= minX
+            ? min(max(rawX, minX), maxX)
+            : round(visibleScreenFrame.midX - panelSize.width * 0.5)
+
+        let minY = visibleScreenFrame.minY + inset
+        let maxY = visibleScreenFrame.maxY - panelSize.height - inset
+        let rawY = round(hostFrame.midY - panelSize.height * 0.5)
+        let clampedY: CGFloat = maxY >= minY
+            ? min(max(rawY, minY), maxY)
+            : round(visibleScreenFrame.midY - panelSize.height * 0.5)
+
+        return NSPoint(x: clampedX, y: clampedY)
+    }
+
+    func present(for entry: BoardPaletteColor, mode: BoardMode, state: SessionState) {
+        let panel = NSColorPanel.shared
+        ensureCloseObserver(for: panel)
+
+        panel.showsAlpha = false
+        panel.isContinuous = true
+
+        // Detach before syncing the initial color so NSColorPanel doesn't bounce back a redundant write.
+        panel.setTarget(nil)
+        panel.setAction(nil)
+        panel.color = entry.nsColor
+
+        self.state = state
+        self.activeMode = mode
+        self.activeColorID = entry.id
+        self.isAttachedToPanel = true
+
+        panel.setTarget(targetRelay)
+        panel.setAction(#selector(TargetRelay.colorChanged(_:)))
+
+        let hostWindow = NSApplication.shared.windows.first(where: {
+            $0.isVisible && $0.title == "ScreenScribble Settings"
+        }) ?? NSApplication.shared.keyWindow
+
+        if let hostWindow {
+            let visibleFrame = (hostWindow.screen ?? NSScreen.main)?.visibleFrame ?? hostWindow.frame
+            let initialOrigin = Self.centeredPanelOrigin(
+                panelSize: panel.frame.size,
+                over: hostWindow.frame,
+                visibleScreenFrame: visibleFrame
+            )
+            panel.setFrameOrigin(initialOrigin)
+            panel.orderFront(nil)
+
+            // Re-center once after orderFront in case AppKit resized NSColorPanel on first presentation.
+            let settledOrigin = Self.centeredPanelOrigin(
+                panelSize: panel.frame.size,
+                over: hostWindow.frame,
+                visibleScreenFrame: visibleFrame
+            )
+            if settledOrigin != panel.frame.origin {
+                panel.setFrameOrigin(settledOrigin)
+            }
+        } else {
+            panel.center()
+            panel.orderFront(nil)
+        }
+    }
+
+    func detachIfActive(colorID: UUID) {
+        guard activeColorID == colorID else { return }
+        detach(closePanel: false)
+    }
+
+    func detach(closePanel: Bool = false) {
+        let wasAttached = isAttachedToPanel
+        isAttachedToPanel = false
+        activeColorID = nil
+        activeMode = nil
+        state = nil
+
+        guard NSColorPanel.sharedColorPanelExists else { return }
+        let panel = NSColorPanel.shared
+        if wasAttached {
+            panel.setTarget(nil)
+            panel.setAction(nil)
+        }
+        if closePanel && panel.isVisible {
+            panel.close()
+        }
+    }
+
+    private func ensureCloseObserver(for panel: NSColorPanel) {
+        guard closeObserver == nil else { return }
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.detach(closePanel: false)
+            }
+        }
+    }
+
+    private func handleColorPanelChanged(_ sender: NSColorPanel) {
+        guard let colorID = activeColorID,
+              let mode = activeMode,
+              let state else {
+            return
+        }
+        let palette = state.palette(for: mode)
+        guard let index = palette.firstIndex(where: { $0.id == colorID }) else {
+            detach(closePanel: false)
+            return
+        }
+        let srgbColor = sender.color.usingColorSpace(.sRGB) ?? sender.color
+        state.updateBoardPaletteColor(at: index, color: Color(nsColor: srgbColor), for: mode)
+    }
+}
+
 private struct WhiteboardSettingsPane: View {
     @Bindable var state: SessionState
     @State private var editingPaletteMode: BoardMode = .whiteboard
+    @State private var colorPanelCoordinator = SettingsColorPanelCoordinator()
+
+    private var isDarkTray: Bool {
+        editingPaletteMode == .blackboard
+    }
 
     var body: some View {
         Form {
@@ -1217,6 +1381,7 @@ private struct WhiteboardSettingsPane: View {
                         .frame(width: 112)
 
                         Button {
+                            colorPanelCoordinator.detach(closePanel: false)
                             state.resetBoardPalette(for: editingPaletteMode)
                         } label: {
                             Label("Reset", systemImage: "arrow.counterclockwise")
@@ -1224,37 +1389,52 @@ private struct WhiteboardSettingsPane: View {
                         .controlSize(.small)
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(alignment: .top, spacing: 10) {
                         ForEach(Array(palette.enumerated()), id: \.element.id) { index, entry in
-                            VStack(spacing: 3) {
-                                ColorPicker(
-                                    "",
-                                    selection: Binding(
-                                        get: { entry.swiftUIColor },
-                                        set: { state.updateBoardPaletteColor(at: index, color: $0, for: editingPaletteMode) }
-                                    ),
-                                    supportsOpacity: false
-                                )
-                                .labelsHidden()
-                                .frame(width: 28, height: 24)
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .strokeBorder(
-                                            state.selectedBoardPaletteIndex == index ? Color.accentColor : Color.clear,
-                                            lineWidth: 2
-                                        )
-                                }
-                                .onTapGesture {
+                            let isSelectedOrEditing =
+                                state.selectedBoardPaletteIndex == index ||
+                                colorPanelCoordinator.activeColorID == entry.id
+
+                            VStack(spacing: 5) {
+                                Button {
                                     state.selectedBoardPaletteIndex = index
+                                    colorPanelCoordinator.present(for: entry, mode: editingPaletteMode, state: state)
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(entry.swiftUIColor)
+                                            .frame(width: 26, height: 26)
+                                            .overlay {
+                                                Circle()
+                                                    .strokeBorder(
+                                                        isDarkTray ? Color.white.opacity(0.30) : Color.black.opacity(0.22),
+                                                        lineWidth: 0.9
+                                                    )
+                                            }
+
+                                        if isSelectedOrEditing {
+                                            Circle()
+                                                .strokeBorder(Color.accentColor, lineWidth: 2.2)
+                                                .frame(width: 32, height: 32)
+                                        }
+                                    }
+                                    .frame(width: 32, height: 32)
                                 }
+                                .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
+                                .help("Edit \(entry.name)")
 
                                 if palette.count > 1 {
                                     Button {
+                                        colorPanelCoordinator.detachIfActive(colorID: entry.id)
                                         state.removeBoardPaletteColor(at: index, for: editingPaletteMode)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 13))
+                                            .symbolRenderingMode(.palette)
+                                            .foregroundStyle(
+                                                isDarkTray ? Color(red: 0.10, green: 0.11, blue: 0.13) : Color.white,
+                                                isDarkTray ? Color.white.opacity(0.84) : Color.black.opacity(0.55)
+                                            )
                                     }
                                     .buttonStyle(.plain)
                                     .help("Remove color")
@@ -1267,24 +1447,31 @@ private struct WhiteboardSettingsPane: View {
                                 state.addBoardPaletteColor(for: editingPaletteMode)
                             } label: {
                                 Image(systemName: "plus.circle.fill")
-                                    .font(.system(size: 18))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(
+                                        isDarkTray ? Color.white.opacity(0.85) : Color.black.opacity(0.55)
+                                    )
                             }
                             .buttonStyle(.plain)
-                            .help("Add custom color to \(editingPaletteMode == .blackboard ? "Blackboard" : "Whiteboard") palette")
+                            .frame(width: 28, height: 32)
+                            .help("Add custom color to \(isDarkTray ? "Blackboard" : "Whiteboard") palette")
                         }
                     }
-                    .padding(8)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(editingPaletteMode == .blackboard
+                            .fill(isDarkTray
                                   ? Color(red: 0.10, green: 0.11, blue: 0.13)
                                   : Color(red: 0.97, green: 0.97, blue: 0.98))
                     )
                     .overlay {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                            .strokeBorder(
+                                isDarkTray ? Color.white.opacity(0.16) : Color.black.opacity(0.12),
+                                lineWidth: 0.75
+                            )
                     }
                 }
             }
@@ -1346,6 +1533,12 @@ private struct WhiteboardSettingsPane: View {
         .formStyle(.grouped)
         .onAppear {
             editingPaletteMode = state.preferredBoardStyle == .blackboard ? .blackboard : .whiteboard
+        }
+        .onChange(of: editingPaletteMode) { _, _ in
+            colorPanelCoordinator.detach(closePanel: false)
+        }
+        .onDisappear {
+            colorPanelCoordinator.detach(closePanel: true)
         }
     }
 }
