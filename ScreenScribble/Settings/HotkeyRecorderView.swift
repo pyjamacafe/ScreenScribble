@@ -141,40 +141,50 @@ struct HotkeyRecorderView: View {
 
     @State private var isRecording: Bool = false
     @State private var captureToken: UUID?
+    @Namespace private var glassNamespace
 
     var body: some View {
-        HStack(spacing: 6) {
-            Button {
-                if isRecording {
-                    stopRecording()
-                } else {
-                    startRecording()
-                }
-            } label: {
-                Text(isRecording ? (requiresModifier ? "Press Combo…" : "Press Key…") : shortcut.displayString)
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    .monospaced()
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 4)
-                    .frame(minWidth: 74)
-                    .glassEffect(
-                        isRecording ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
-                        in: Capsule()
-                    )
-            }
-            .buttonStyle(.plain)
-
-            if shortcut != defaultShortcut {
+        GlassEffectContainer(spacing: 6) {
+            HStack(spacing: 6) {
                 Button {
-                    stopRecording()
-                    shortcut = defaultShortcut
+                    if isRecording {
+                        stopRecording()
+                    } else {
+                        startRecording()
+                    }
                 } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                    Text(isRecording ? (requiresModifier ? "Press Combo…" : "Press Key…") : shortcut.displayString)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .monospaced()
+                        .foregroundStyle(isRecording ? Color.accentColor : Color.primary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4)
+                        .frame(minWidth: 74)
+                        .glassEffect(
+                            isRecording ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
+                            in: Capsule()
+                        )
+                        .glassEffectID("recorder-pill", in: glassNamespace)
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.borderless)
-                .help("Reset to default (\(defaultShortcut.displayString))")
+                .buttonStyle(.plain)
+
+                if shortcut != defaultShortcut {
+                    Button {
+                        stopRecording()
+                        shortcut = defaultShortcut
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                            .glassEffectID("recorder-reset", in: glassNamespace)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reset to default (\(defaultShortcut.displayString))")
+                }
             }
         }
         .onDisappear {

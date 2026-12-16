@@ -1332,11 +1332,13 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
         let hostingController = NSHostingController(rootView: contentView)
         let win = NSWindow(contentViewController: hostingController)
         win.title = "Software Update"
-        win.styleMask = [.titled, .closable]
+        win.styleMask = [.titled, .closable, .fullSizeContentView]
         win.isReleasedWhenClosed = false
+        win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
         win.delegate = self
-        win.setContentSize(NSSize(width: 430, height: 212))
+        win.setContentSize(NSSize(width: 430, height: 224))
         win.center()
         win.level = .floating
 
@@ -1366,9 +1368,14 @@ struct UpdaterProgressView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                    .font(.system(size: 32, weight: .semibold))
-                    .foregroundStyle(.tint)
+                Image(systemName: headerSymbolName)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(headerSymbolColor)
+                    .frame(width: 44, height: 44)
+                    .glassEffect(
+                        headerGlassStyle,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(headerTitle)
@@ -1376,6 +1383,7 @@ struct UpdaterProgressView: View {
                     Text("Current version: v\(updateManager.currentVersionString) (build \(updateManager.currentBuildString))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
 
@@ -1383,58 +1391,98 @@ struct UpdaterProgressView: View {
 
             Spacer(minLength: 0)
 
-            HStack {
-                if case .updateAvailable(let release) = updateManager.status {
-                    Button("Skip Version") {
-                        updateManager.skipVersion(release)
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    if case .updateAvailable(let release) = updateManager.status {
+                        Button("Skip Version") {
+                            updateManager.skipVersion(release)
+                            onClose()
+                        }
+                        .buttonStyle(.glass)
+                    } else if case .readyToInstallDMG = updateManager.status {
+                        Button(copiedQuarantineCommand ? "Copied Command" : "Copy Quarantine Fix") {
+                            updateManager.copyManualQuarantineCommand()
+                            copiedQuarantineCommand = true
+                        }
+                        .buttonStyle(.glass)
+                    } else if case .failed = updateManager.status {
+                        Button("Open Releases…") {
+                            updateManager.openReleasesPage()
+                        }
+                        .buttonStyle(.glass)
+                    }
+
+                    Spacer()
+
+                    if case .updateAvailable(let release) = updateManager.status {
+                        Button(updateManager.canSelfReplaceApp ? "Install & Relaunch" : "Download Installer") {
+                            Task {
+                                await updateManager.installAndRelaunch(release)
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                    } else if case .readyToInstallDMG(_, let fileURL, _) = updateManager.status {
+                        Button("Open Installer") {
+                            updateManager.openDownloadedInstaller(fileURL)
+                        }
+                        .buttonStyle(.glassProminent)
+                    } else if case .failed = updateManager.status {
+                        Button("Try Again") {
+                            Task {
+                                await updateManager.checkForUpdates(userInitiated: true)
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                    }
+
+                    Button("Close") {
                         onClose()
                     }
-                    .buttonStyle(.bordered)
-                } else if case .readyToInstallDMG = updateManager.status {
-                    Button(copiedQuarantineCommand ? "Copied Command" : "Copy Quarantine Fix") {
-                        updateManager.copyManualQuarantineCommand()
-                        copiedQuarantineCommand = true
-                    }
-                    .buttonStyle(.bordered)
-                } else if case .failed = updateManager.status {
-                    Button("Open Releases…") {
-                        updateManager.openReleasesPage()
-                    }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
+                    .disabled(updateManager.isInstalling)
                 }
-
-                Spacer()
-
-                if case .updateAvailable(let release) = updateManager.status {
-                    Button(updateManager.canSelfReplaceApp ? "Install & Relaunch" : "Download Installer") {
-                        Task {
-                            await updateManager.installAndRelaunch(release)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else if case .readyToInstallDMG(_, let fileURL, _) = updateManager.status {
-                    Button("Open Installer") {
-                        updateManager.openDownloadedInstaller(fileURL)
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else if case .failed = updateManager.status {
-                    Button("Try Again") {
-                        Task {
-                            await updateManager.checkForUpdates(userInitiated: true)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-
-                Button("Close") {
-                    onClose()
-                }
-                .buttonStyle(.bordered)
-                .disabled(updateManager.isInstalling)
             }
         }
-        .padding(18)
-        .frame(width: 430, height: 212)
+        .padding(.horizontal, 18)
+        .padding(.top, 36)
+        .padding(.bottom, 18)
+        .frame(width: 430, height: 224)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    private var headerSymbolName: String {
+        switch updateManager.status {
+        case .upToDate, .justUpdated:
+            return "checkmark.circle.fill"
+        case .failed:
+            return "exclamationmark.triangle.fill"
+        case .updateAvailable, .readyToInstallDMG:
+            return "arrow.down.circle.fill"
+        case .checking, .installing, .idle:
+            return "arrow.triangle.2.circlepath.circle.fill"
+        }
+    }
+
+    private var headerSymbolColor: Color {
+        switch updateManager.status {
+        case .upToDate, .justUpdated:
+            return .green
+        case .failed:
+            return .orange
+        case .updateAvailable, .readyToInstallDMG, .checking, .installing, .idle:
+            return .accentColor
+        }
+    }
+
+    private var headerGlassStyle: Glass {
+        switch updateManager.status {
+        case .upToDate, .justUpdated:
+            return .regular.tint(.green)
+        case .failed:
+            return .regular.tint(.orange)
+        case .updateAvailable, .readyToInstallDMG, .checking, .installing, .idle:
+            return .regular.tint(.accentColor)
+        }
     }
 
     private var headerTitle: String {
@@ -1505,9 +1553,13 @@ struct UpdaterProgressView: View {
                     .font(.system(size: 10.5, design: .monospaced))
                     .textSelection(.enabled)
                     .lineLimit(2)
-                    .padding(6)
+                    .padding(7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    )
             }
 
         case .upToDate(let current), .justUpdated(let current):

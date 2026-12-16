@@ -132,8 +132,6 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Divider()
-                .ignoresSafeArea(.container, edges: .top)
             detailPane
         }
         .frame(width: 780, height: 620)
@@ -142,7 +140,7 @@ struct SettingsView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            // Centered App Icon + App Name header
+            // Centered App Icon + App Name header (positioned cleanly below the traffic lights)
             VStack(spacing: 7) {
                 Image(nsImage: NSApplication.shared.applicationIconImage)
                     .resizable()
@@ -155,8 +153,8 @@ struct SettingsView: View {
                     .foregroundStyle(.primary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, 12)
-            .padding(.bottom, 16)
+            .padding(.top, 36)
+            .padding(.bottom, 14)
 
             // Vertical tab list (hover state isolated per row so hovering never redraws detailPane)
             VStack(spacing: 3) {
@@ -178,9 +176,12 @@ struct SettingsView: View {
             // Bottom update action & version footer
             sidebarFooter
         }
-        .frame(width: 204)
+        .frame(width: 196)
         .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.leading, 8)
+        .padding(.vertical, 8)
+        .ignoresSafeArea(.container, edges: .top)
     }
 
     private func sidebarBadgeColor(for tab: SettingsTab) -> Color? {
@@ -199,6 +200,7 @@ struct SettingsView: View {
     private var sidebarFooter: some View {
         VStack(spacing: 8) {
             Divider()
+                .opacity(0.45)
                 .padding(.bottom, 2)
 
             sidebarUpdateButton
@@ -424,18 +426,22 @@ private struct SettingsSidebarTabButton: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6.5)
             .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
             .background {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.15))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.17))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+                        )
                 } else if isHovered {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.98))
         .onHover { isHovered = $0 }
@@ -643,6 +649,10 @@ private struct GeneralSettingsPane: View {
                         }
 
                         if isEnabled {
+                            let isPencilLocked = isDisplayPencilOnly || state.pencilOnlyMode
+                            let pillGlass: Glass = state.pencilOnlyMode
+                                ? .regular.tint(.accentColor)
+                                : (isDisplayPencilOnly ? .regular.tint(.accentColor).interactive() : .regular.interactive())
                             Button {
                                 state.setPencilOnly(!isDisplayPencilOnly, for: display.id)
                             } label: {
@@ -652,19 +662,14 @@ private struct GeneralSettingsPane: View {
                                     Text("Pencil Only")
                                         .font(.caption.weight(.medium))
                                 }
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .foregroundStyle(isDisplayPencilOnly || state.pencilOnlyMode ? Color.accentColor : .secondary)
-                                .background {
-                                    Capsule().fill(
-                                        isDisplayPencilOnly || state.pencilOnlyMode
-                                            ? Color.accentColor.opacity(0.16)
-                                            : Color.primary.opacity(0.07)
-                                    )
-                                }
+                                .foregroundStyle(isPencilLocked ? Color.accentColor : .primary)
+                                .opacity(state.pencilOnlyMode ? 0.72 : 1.0)
+                                .glassEffect(pillGlass, in: Capsule())
                                 .contentShape(Capsule())
                             }
-                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.96))
+                            .buttonStyle(.plain)
                             .disabled(state.pencilOnlyMode)
                             .help(
                                 state.pencilOnlyMode
@@ -895,7 +900,6 @@ private struct GeneralSettingsPane: View {
 private struct AnnotationsSettingsPane: View {
     @Bindable var state: SessionState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHoveringStrokePreview = false
 
     var body: some View {
         Form {
@@ -1000,17 +1004,10 @@ private struct AnnotationsSettingsPane: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .background {
-                            if isHoveringStrokePreview {
-                                Capsule().fill(Color.primary.opacity(0.08))
-                            }
-                        }
                         .glassEffect(.regular.interactive(), in: Capsule())
                         .contentShape(Capsule())
                     }
-                    .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
-                    .onHover { isHoveringStrokePreview = $0 }
-                    .animation(.easeOut(duration: 0.12), value: isHoveringStrokePreview)
+                    .buttonStyle(.plain)
                     .help("Click to cycle thickness: Fine → Medium → Bold")
                 }
             }
@@ -1526,34 +1523,37 @@ private struct KeystrokesSettingsPane: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 76), spacing: 8)],
-                        alignment: .leading,
-                        spacing: 8
-                    ) {
-                        ForEach(state.keystrokeIgnoredShortcuts, id: \.self) { shortcut in
-                            HStack(spacing: 5) {
-                                Text(shortcut.displayString)
-                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                    .monospaced()
-                                    .lineLimit(1)
+                    GlassEffectContainer(spacing: 8) {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 76), spacing: 8)],
+                            alignment: .leading,
+                            spacing: 8
+                        ) {
+                            ForEach(state.keystrokeIgnoredShortcuts, id: \.self) { shortcut in
+                                HStack(spacing: 5) {
+                                    Text(shortcut.displayString)
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .monospaced()
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
 
-                                Button {
-                                    state.removeIgnoredKeystroke(shortcut)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                                    Button {
+                                        state.removeIgnoredKeystroke(shortcut)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Stop ignoring \(shortcut.displayString)")
                                 }
-                                .buttonStyle(.plain)
-                                .help("Stop ignoring \(shortcut.displayString)")
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .glassEffect(.regular, in: Capsule())
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .glassEffect(.regular, in: Capsule())
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
 
                 HStack(spacing: 8) {
@@ -1671,6 +1671,7 @@ private struct KeystrokesSettingsPane: View {
         Text(text)
             .font(.system(size: 14, weight: .semibold, design: .rounded))
             .monospaced()
+            .foregroundStyle(.primary)
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .glassEffect(.regular, in: Capsule())
@@ -1788,6 +1789,8 @@ private enum CameraPaneTab: Hashable {
 }
 
 private struct CameraConfigTabButton: View {
+    let tabID: CameraPaneTab
+    let namespace: Namespace.ID
     let title: String
     let symbolName: String
     let statusDotColor: Color?
@@ -1795,8 +1798,6 @@ private struct CameraConfigTabButton: View {
     let isSelected: Bool
     let helpText: String
     let action: () -> Void
-
-    @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: action) {
@@ -1827,28 +1828,17 @@ private struct CameraConfigTabButton: View {
                         )
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 6)
             .frame(maxWidth: 196)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? Color.accentColor.opacity(0.14)
-                            : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
-                    )
+            .glassEffect(
+                isSelected ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
+                in: Capsule()
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.accentColor.opacity(0.42) : Color.primary.opacity(isHovered ? 0.12 : 0.0),
-                        lineWidth: 1
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .glassEffectID(tabID, in: namespace)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
         .help(helpText)
     }
 }
@@ -1881,6 +1871,7 @@ private struct CameraSettingsPane: View {
 
     @State private var activeSubTab: CameraPaneTab = .overview
     @State private var selectedOrientation: CameraOrientation = .landscape
+    @Namespace private var tabGlassNamespace
 
     private var resolvedSubTab: CameraPaneTab {
         if case .camera(let id) = activeSubTab, state.isCameraSelected(id) {
@@ -1927,7 +1918,6 @@ private struct CameraSettingsPane: View {
 
         VStack(spacing: 0) {
             cameraTabStrip(devices: devices, deviceByID: deviceByID, currentTab: currentTab)
-            Divider()
 
             Form {
                 switch currentTab {
@@ -1967,56 +1957,61 @@ private struct CameraSettingsPane: View {
         currentTab: CameraPaneTab
     ) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                CameraConfigTabButton(
-                    title: "Cameras",
-                    symbolName: CameraDeviceInfo.featureSymbolName,
-                    statusDotColor: nil,
-                    badgeText: state.selectedCameraIDs.isEmpty ? nil : "\(state.selectedCameraIDs.count)",
-                    isSelected: currentTab == .overview,
-                    helpText: "Manage active/connected and available cameras"
-                ) {
-                    activeSubTab = .overview
-                }
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    CameraConfigTabButton(
+                        tabID: .overview,
+                        namespace: tabGlassNamespace,
+                        title: "Cameras",
+                        symbolName: CameraDeviceInfo.featureSymbolName,
+                        statusDotColor: nil,
+                        badgeText: state.selectedCameraIDs.isEmpty ? nil : "\(state.selectedCameraIDs.count)",
+                        isSelected: currentTab == .overview,
+                        helpText: "Manage active/connected and available cameras"
+                    ) {
+                        activeSubTab = .overview
+                    }
 
-                if !state.selectedCameraIDs.isEmpty {
-                    Divider()
-                        .frame(height: 18)
-                        .padding(.horizontal, 2)
+                    if !state.selectedCameraIDs.isEmpty {
+                        Divider()
+                            .frame(height: 16)
+                            .padding(.horizontal, 2)
 
-                    ForEach(state.selectedCameraIDs, id: \.self) { cameraID in
-                        let live = deviceByID[cameraID]
-                        let name = state.displayName(forCameraID: cameraID, connectedDevices: devices)
-                        let symbol = live?.symbolName ?? CameraDeviceInfo.symbolName(forName: name, isExternal: false)
-                        let dotColor = statusDotColor(for: cameraID, isConnected: live != nil)
-                        let layerIndex = state.profile(for: cameraID).layerIndex
-                        let statusText: String = {
-                            guard live != nil else { return "\(name) (Offline)" }
-                            if !state.isCameraEnabled(cameraID) { return "\(name) (Hidden)" }
-                            if state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID) {
-                                return "\(name) (Live)"
+                        ForEach(state.selectedCameraIDs, id: \.self) { cameraID in
+                            let live = deviceByID[cameraID]
+                            let name = state.displayName(forCameraID: cameraID, connectedDevices: devices)
+                            let symbol = live?.symbolName ?? CameraDeviceInfo.symbolName(forName: name, isExternal: false)
+                            let dotColor = statusDotColor(for: cameraID, isConnected: live != nil)
+                            let layerIndex = state.profile(for: cameraID).layerIndex
+                            let statusText: String = {
+                                guard live != nil else { return "\(name) (Offline)" }
+                                if !state.isCameraEnabled(cameraID) { return "\(name) (Hidden)" }
+                                if state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID) {
+                                    return "\(name) (Live)"
+                                }
+                                return "\(name) (Connected)"
+                            }()
+
+                            CameraConfigTabButton(
+                                tabID: .camera(cameraID),
+                                namespace: tabGlassNamespace,
+                                title: name,
+                                symbolName: symbol,
+                                statusDotColor: dotColor,
+                                badgeText: "#\(layerIndex)",
+                                isSelected: currentTab == .camera(cameraID),
+                                helpText: "\(statusText) · Layer #\(layerIndex) (lower stays on top)"
+                            ) {
+                                state.editingCameraID = cameraID
+                                activeSubTab = .camera(cameraID)
                             }
-                            return "\(name) (Connected)"
-                        }()
-
-                        CameraConfigTabButton(
-                            title: name,
-                            symbolName: symbol,
-                            statusDotColor: dotColor,
-                            badgeText: "#\(layerIndex)",
-                            isSelected: currentTab == .camera(cameraID),
-                            helpText: "\(statusText) · Layer #\(layerIndex) (lower stays on top)"
-                        ) {
-                            state.editingCameraID = cameraID
-                            activeSubTab = .camera(cameraID)
                         }
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
         }
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
     }
 
     @ViewBuilder
@@ -2534,27 +2529,29 @@ private struct CameraSettingsPane: View {
             HStack {
                 SettingsRowLabel(title: "Style", symbol: "character.textbox", color: .purple)
                 Spacer()
-                HStack(spacing: 6) {
-                    captionFormatToggle(
-                        symbol: "bold",
-                        help: "Bold",
-                        isOn: profile.caption.isBold
-                    ) {
-                        updateProfile(for: cameraID) { $0.caption.isBold.toggle() }
-                    }
-                    captionFormatToggle(
-                        symbol: "italic",
-                        help: "Italic",
-                        isOn: profile.caption.isItalic
-                    ) {
-                        updateProfile(for: cameraID) { $0.caption.isItalic.toggle() }
-                    }
-                    captionFormatToggle(
-                        symbol: "underline",
-                        help: "Underline",
-                        isOn: profile.caption.isUnderlined
-                    ) {
-                        updateProfile(for: cameraID) { $0.caption.isUnderlined.toggle() }
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        captionFormatToggle(
+                            symbol: "bold",
+                            help: "Bold",
+                            isOn: profile.caption.isBold
+                        ) {
+                            updateProfile(for: cameraID) { $0.caption.isBold.toggle() }
+                        }
+                        captionFormatToggle(
+                            symbol: "italic",
+                            help: "Italic",
+                            isOn: profile.caption.isItalic
+                        ) {
+                            updateProfile(for: cameraID) { $0.caption.isItalic.toggle() }
+                        }
+                        captionFormatToggle(
+                            symbol: "underline",
+                            help: "Underline",
+                            isOn: profile.caption.isUnderlined
+                        ) {
+                            updateProfile(for: cameraID) { $0.caption.isUnderlined.toggle() }
+                        }
                     }
                 }
             }
@@ -2818,16 +2815,13 @@ private struct CameraSettingsPane: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isOn ? Color.white : Color.primary)
+                .foregroundStyle(isOn ? Color.accentColor : Color.primary)
                 .frame(width: 30, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isOn ? Color.accentColor : Color.primary.opacity(0.07))
+                .glassEffect(
+                    isOn ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(isOn ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: 1)
-                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(help)
@@ -3835,6 +3829,7 @@ private struct ShortcutsSettingsPane: View {
             Text(keys)
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .monospaced()
+                .foregroundStyle(.primary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
                 .glassEffect(.regular, in: Capsule())

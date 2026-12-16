@@ -564,12 +564,14 @@ final class CameraOverlayContentView: NSView {
     // Optional crisp border overlay (Clean style)
     private let borderLayer = CAShapeLayer()
 
-    // Hover blur overlay (for Fade & Blur cursor hover behavior)
+    // Hover blur overlay (for Fade & Blur cursor hover behavior).
+    // Intentionally kept as NSVisualEffectView rather than NSGlassEffectView per Liquid Glass HIG:
+    // blurring raw live camera media should use blur/vibrancy, never refractive Liquid Glass.
     private let hoverBlurView: NSVisualEffectView
     private var wantsHoverBlur = false
 
-    // PiP-style edge tuck handle (shown when tucked to the left or right screen edge)
-    private let tuckHandleView: NSVisualEffectView
+    // PiP-style edge tuck handle (interactive floating chrome shown when tucked to left/right screen edge)
+    private let tuckHandleView: NSGlassEffectView
     private let tuckChevronView: NSImageView
     private var tuckedEdge: CameraTuckEdge? = nil
 
@@ -618,21 +620,18 @@ final class CameraOverlayContentView: NSView {
         self.hoverBlurView.alphaValue = 0
         self.hoverBlurView.isHidden = true
 
-        self.tuckHandleView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
-        self.tuckHandleView.material = .hudWindow
-        self.tuckHandleView.blendingMode = .behindWindow
-        self.tuckHandleView.state = .inactive
-        self.tuckHandleView.wantsLayer = true
-        self.tuckHandleView.layer?.cornerRadius = 11
-        self.tuckHandleView.layer?.borderWidth = 1.0
-        self.tuckHandleView.layer?.borderColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.24).cgColor
+        self.tuckHandleView = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
+        self.tuckHandleView.style = .regular
+        self.tuckHandleView.cornerRadius = 11
+        self.tuckHandleView.effectIsInteractive = true
         self.tuckHandleView.isHidden = true
         self.tuckHandleView.alphaValue = 0
 
         self.tuckChevronView = NSImageView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
+        self.tuckChevronView.autoresizingMask = [.width, .height]
         self.tuckChevronView.imageScaling = .scaleNone
-        self.tuckChevronView.contentTintColor = .white
-        self.tuckHandleView.addSubview(self.tuckChevronView)
+        self.tuckChevronView.contentTintColor = .labelColor
+        self.tuckHandleView.contentView = self.tuckChevronView
 
         super.init(frame: frame)
 
@@ -676,7 +675,6 @@ final class CameraOverlayContentView: NSView {
             let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
             tuckChevronView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Show Camera")?
                 .withSymbolConfiguration(config)
-            tuckHandleView.state = .active
             tuckHandleView.isHidden = false
             layoutTuckHandle()
         }
@@ -696,7 +694,6 @@ final class CameraOverlayContentView: NSView {
                 Task { @MainActor in
                     guard let self, self.tuckedEdge == nil else { return }
                     self.tuckHandleView.isHidden = true
-                    self.tuckHandleView.state = .inactive
                 }
             })
         } else {
@@ -704,9 +701,6 @@ final class CameraOverlayContentView: NSView {
             captionPillView.alphaValue = targetVideoAlpha
             tuckHandleView.alphaValue = targetHandleAlpha
             tuckHandleView.isHidden = !isTucked
-            if !isTucked {
-                tuckHandleView.state = .inactive
-            }
         }
     }
 
@@ -719,9 +713,6 @@ final class CameraOverlayContentView: NSView {
         let x: CGFloat = (edge == .left) ? (bounds.width - handleW) : 0
         tuckHandleView.frame = NSRect(x: x, y: y, width: handleW, height: handleH)
         tuckChevronView.frame = tuckHandleView.bounds
-        tuckHandleView.layer?.maskedCorners = (edge == .left)
-            ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
-            : [.layerMinXMinYCorner, .layerMinXMaxYCorner]
     }
 
     func setFullScreen(_ fullScreen: Bool) {

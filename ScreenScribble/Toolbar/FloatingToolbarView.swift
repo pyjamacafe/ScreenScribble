@@ -28,25 +28,33 @@ struct FloatingToolbarView: View {
         return .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity)
     }
 
+    private var drawerGlassTransition: GlassEffectTransition {
+        reduceMotion ? .materialize : .matchedGeometry
+    }
+
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
+        GlassEffectContainer(spacing: 6) {
             VStack(spacing: 8) {
                 switch activeDrawer {
                 case .pen where state.activeTool == .pen:
                     penOptionsDrawer
                         .glassEffectID("pen-drawer", in: glassNamespace)
+                        .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 case .fill where state.activeTool == .fill:
                     fillOptionsDrawer
                         .glassEffectID("fill-drawer", in: glassNamespace)
+                        .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 case .sharpie where state.activeTool == .sharpie:
                     sharpieOptionsDrawer
                         .glassEffectID("sharpie-drawer", in: glassNamespace)
+                        .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 case .board:
                     boardOptionsDrawer
                         .glassEffectID("board-drawer", in: glassNamespace)
+                        .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 default:
                     EmptyView()
@@ -214,7 +222,7 @@ struct FloatingToolbarView: View {
             Image(systemName: state.boardMode.symbolName)
                 .font(.system(size: 14, weight: .semibold))
                 .frame(width: 34, height: 32)
-                .foregroundStyle(isBoardActive ? .primary : .secondary)
+                .foregroundStyle(isBoardActive ? Color.accentColor : .primary)
                 .background {
                     if isBoardActive {
                         Capsule().fill(Color.accentColor.opacity(isHovered ? 0.30 : 0.20))
@@ -262,13 +270,14 @@ struct FloatingToolbarView: View {
                     ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
                         state.penWidth = width
                     } label: { isHovered in
+                        let isSelectedWidth = (state.penWidth == width)
                         Circle()
-                            .fill(state.penWidth == width ? state.activePenSwiftUIColor : .primary.opacity(0.65))
+                            .fill(isSelectedWidth ? Color.accentColor : .primary.opacity(0.68))
                             .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
                             .frame(width: 24, height: 24)
                             .background {
-                                if state.penWidth == width {
-                                    Circle().fill(Color.primary.opacity(0.16))
+                                if isSelectedWidth {
+                                    Circle().fill(Color.accentColor.opacity(0.20))
                                 } else if isHovered {
                                     Circle().fill(Color.primary.opacity(0.10))
                                 }
@@ -492,10 +501,11 @@ struct FloatingToolbarView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
+                .foregroundStyle(state.sharpiePersistent ? Color.accentColor : .primary)
                 .background {
                     Capsule().fill(
                         state.sharpiePersistent
-                            ? state.activeSharpieSwiftUIColor.opacity(isModeHovered ? 0.28 : 0.18)
+                            ? Color.accentColor.opacity(isModeHovered ? 0.28 : 0.18)
                             : Color.primary.opacity(isModeHovered ? 0.16 : 0.08)
                     )
                 }
@@ -523,6 +533,7 @@ struct FloatingToolbarView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
+                    .foregroundStyle(state.boardMode == mode ? Color.accentColor : .primary)
                     .background {
                         if state.boardMode == mode {
                             Capsule().fill(Color.accentColor.opacity(isHovered ? 0.30 : 0.22))
@@ -544,6 +555,7 @@ struct FloatingToolbarView: View {
                         Image(systemName: pattern.symbolName)
                             .font(.system(size: 11.5, weight: .semibold))
                             .frame(width: 24, height: 24)
+                            .foregroundStyle(state.boardPattern == pattern ? Color.accentColor : .primary)
                             .background {
                                 if state.boardPattern == pattern {
                                     Circle().fill(Color.accentColor.opacity(isPatHovered ? 0.30 : 0.22))
@@ -665,12 +677,20 @@ struct FloatingToolbarView: View {
 
     private func toolAccent(for tool: AnnotationTool) -> Color {
         switch tool {
-        case .pen: return state.activePenSwiftUIColor
-        case .sharpie: return state.activeSharpieSwiftUIColor
-        case .eraser: return .pink
-        case .fill: return state.activePenSwiftUIColor
-        case .select: return .accentColor
-        case .focus: return .indigo
+        case .pen:
+            // On Whiteboard/Blackboard (or bright amber), keep selection contrast adaptive across Light & Dark glass;
+            // the 8pt color dot displays the exact stroke color.
+            return .accentColor
+        case .sharpie:
+            return .accentColor
+        case .eraser:
+            return .pink
+        case .fill:
+            return .accentColor
+        case .select:
+            return .accentColor
+        case .focus:
+            return .indigo
         }
     }
 

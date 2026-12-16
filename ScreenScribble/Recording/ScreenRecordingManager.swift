@@ -2345,20 +2345,22 @@ private struct RecordingStatusHUDView: View {
         ZStack(alignment: .center) {
             Color.clear
 
-            HStack(spacing: 9) {
-                Image(systemName: model.event.symbolName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(model.event.accentColor)
-                Text(model.event.message)
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+            GlassEffectContainer {
+                HStack(spacing: 9) {
+                    Image(systemName: model.event.symbolName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(model.event.accentColor)
+                    Text(model.event.message)
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .glassEffect(.regular, in: Capsule())
+                .padding(10)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .glassEffect(.regular, in: Capsule())
-            .padding(10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }

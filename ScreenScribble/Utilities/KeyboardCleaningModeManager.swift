@@ -159,43 +159,50 @@ final class KeyboardCleaningHUDPanel: NSPanel {
 
 private struct KeyboardCleaningHUDView: View {
     let onTurnOff: @MainActor () -> Void
+    @Namespace private var glassNamespace
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.fill")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.orange)
+        GlassEffectContainer(spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.orange)
 
-            VStack(alignment: .leading, spacing: 0.5) {
-                Text("Keyboard Cleaning Mode")
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 0.5) {
+                        Text("Keyboard Cleaning Mode")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
-                Text("Keyboard disabled • Mouse & trackpad active")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                        Text("Keyboard disabled • Mouse & trackpad active")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: Capsule())
+                .glassEffectID("cleaning-status", in: glassNamespace)
+
+                Button {
+                    onTurnOff()
+                } label: {
+                    Text("Turn Off")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 6)
+                }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .tint(.orange)
+                .controlSize(.regular)
+                .glassEffectID("cleaning-turn-off", in: glassNamespace)
             }
-
-            Button {
-                onTurnOff()
-            } label: {
-                Text("Turn Off")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .padding(.horizontal, 4)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .controlSize(.small)
+            .padding(8)
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 10)
-        .padding(.vertical, 8)
-        .glassEffect(.regular, in: Capsule())
-        .padding(8)
     }
 }
 

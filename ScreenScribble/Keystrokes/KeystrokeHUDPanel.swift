@@ -108,7 +108,7 @@ struct KeystrokeHUDView: View {
         ZStack(alignment: frameAlignment) {
             Color.clear
 
-            GlassEffectContainer(spacing: 8) {
+            GlassEffectContainer(spacing: 4) {
                 HStack(spacing: 8) {
                     ForEach(store.entries) { entry in
                         keycapPill(entry)
@@ -135,6 +135,7 @@ struct KeystrokeHUDView: View {
             .padding(.vertical, 8)
             .glassEffect(.regular, in: Capsule())
             .glassEffectID(entry.id, in: glassNamespace)
+            .glassEffectTransition(reduceMotion ? .materialize : .matchedGeometry)
             .transition(pillTransition)
     }
 }

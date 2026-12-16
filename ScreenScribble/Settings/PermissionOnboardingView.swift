@@ -823,7 +823,10 @@ struct PermissionOnboardingView: View {
                     .font(.system(size: 28, weight: .semibold))
                     .foregroundStyle(permissionsManager.allGranted ? Color.green : Color.accentColor)
                     .frame(width: 50, height: 50)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .glassEffect(
+                        permissionsManager.allGranted ? .regular.tint(.green) : .regular.tint(.accentColor),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
@@ -866,7 +869,7 @@ struct PermissionOnboardingView: View {
                             Button(permissionsManager.activeCycleIndex < permissionsManager.totalCount ? "Next →" : "Finish Cycle") {
                                 permissionsManager.advanceCycleStep(markSkipped: true)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.glassProminent)
                             .controlSize(.small)
                         }
                     }
@@ -904,7 +907,7 @@ struct PermissionOnboardingView: View {
                         )
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .controlSize(.small)
                 .disabled(permissionsManager.isBusy)
 
@@ -934,33 +937,34 @@ struct PermissionOnboardingView: View {
                 }
             }
 
-            Divider()
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button("Reveal App") {
+                        permissionsManager.revealAppInFinder()
+                    }
+                    .buttonStyle(.glass)
 
-            HStack(spacing: 10) {
-                Button("Reveal App") {
-                    permissionsManager.revealAppInFinder()
+                    Button("Restart App") {
+                        state.hasCompletedOnboarding = true
+                        state.flushPendingPersistence()
+                        permissionsManager.cancelCycle()
+                        AppRelauncher.relaunch()
+                    }
+                    .buttonStyle(.glass)
+                    .tint(permissionsManager.needsRestartAfterGrant ? .accentColor : nil)
+                    .help("macOS requires restarting ScreenScribble after granting Screen Recording.")
+
+                    Spacer()
+
+                    Button(permissionsManager.allGranted ? "Done" : (permissionsManager.isCycling ? "Skip Remaining" : "Done for Now")) {
+                        state.hasCompletedOnboarding = true
+                        permissionsManager.cancelCycle()
+                        onDismiss()
+                    }
+                    .buttonStyle(.glassProminent)
                 }
-                .buttonStyle(.bordered)
-
-                Button("Restart App") {
-                    state.hasCompletedOnboarding = true
-                    state.flushPendingPersistence()
-                    permissionsManager.cancelCycle()
-                    AppRelauncher.relaunch()
-                }
-                .buttonStyle(.bordered)
-                .tint(permissionsManager.needsRestartAfterGrant ? .accentColor : nil)
-                .help("macOS requires restarting ScreenScribble after granting Screen Recording.")
-
-                Spacer()
-
-                Button(permissionsManager.allGranted ? "Done" : (permissionsManager.isCycling ? "Skip Remaining" : "Done for Now")) {
-                    state.hasCompletedOnboarding = true
-                    permissionsManager.cancelCycle()
-                    onDismiss()
-                }
-                .buttonStyle(.borderedProminent)
             }
+            .padding(.top, 2)
         }
         .padding(20)
         .frame(width: 540)
@@ -1059,26 +1063,44 @@ struct PermissionOnboardingView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.green)
             } else if kind.requiresSystemSettingsToggle {
-                Button("Open Settings…") {
-                    permissionsManager.openSystemSettings(for: kind, triggerRegistration: true)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(isActiveStep ? .accentColor : nil)
-            } else if status == .notDetermined {
-                Button("Allow…") {
-                    Task {
-                        _ = await permissionsManager.requestPermission(kind)
+                if isActiveStep {
+                    Button("Open Settings…") {
+                        permissionsManager.openSystemSettings(for: kind, triggerRegistration: true)
                     }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                } else {
+                    Button("Open Settings…") {
+                        permissionsManager.openSystemSettings(for: kind, triggerRegistration: true)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(permissionsManager.isResetting)
+            } else if status == .notDetermined {
+                if isActiveStep {
+                    Button("Allow…") {
+                        Task {
+                            _ = await permissionsManager.requestPermission(kind)
+                        }
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                    .disabled(permissionsManager.isResetting)
+                } else {
+                    Button("Allow…") {
+                        Task {
+                            _ = await permissionsManager.requestPermission(kind)
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .disabled(permissionsManager.isResetting)
+                }
             } else {
                 Button("Open Settings…") {
                     permissionsManager.openSystemSettings(for: kind, triggerRegistration: false)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .controlSize(.small)
             }
         }
@@ -1158,6 +1180,7 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
         let win = NSWindow(contentViewController: hosting)
         win.title = mode.title
         win.styleMask = [.titled, .closable, .fullSizeContentView]
+        win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
