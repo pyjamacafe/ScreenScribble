@@ -1188,4 +1188,118 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertEqual(optionHeldLevels["overlay-1"], floating)
         XCTAssertEqual(optionHeldLevels["overlay-2"], floating)
     }
+
+    @MainActor
+    func testEightBitFeatheredMaskGenerationAndExitFullScreenCoalescing() {
+        let maskImage = CameraOverlayContentView.makeFeatheredMaskCGImage(
+            size: CGSize(width: 120, height: 120),
+            inset: 24,
+            blurRadius: 8,
+            scale: 2.0,
+            shape: .roundedRect,
+            cornerRadius: 20
+        )
+        XCTAssertNotNil(maskImage)
+        if let maskImage {
+            XCTAssertEqual(maskImage.bitsPerComponent, 8)
+            XCTAssertEqual(maskImage.bitsPerPixel, 8)
+            XCTAssertTrue(maskImage.isMask)
+            XCTAssertEqual(maskImage.width, 240)
+            XCTAssertEqual(maskImage.height, 240)
+
+            // Verify CALayer masking with the 8-bit CGImage mask yields transparent corners and opaque center.
+            let layer = CALayer()
+            layer.frame = CGRect(x: 0, y: 0, width: 120, height: 120)
+            layer.backgroundColor = CGColor(red: 1, green: 0, blue: 0, alpha: 1)
+            let maskLayer = CALayer()
+            maskLayer.frame = layer.bounds
+            maskLayer.contents = maskImage
+            layer.mask = maskLayer
+
+            let outCtx = CGContext(
+                data: nil,
+                width: 120,
+                height: 120,
+                bitsPerComponent: 8,
+                bytesPerRow: 120 * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            layer.render(in: outCtx)
+            let ptr = outCtx.data!.assumingMemoryBound(to: UInt8.self)
+            XCTAssertEqual(ptr[3], 0)
+            XCTAssertGreaterThan(ptr[(60 * 120 + 60) * 4 + 3], 240)
+        }
+
+        // Verify exiting full screen with animated=false rebuilds the feathered mask once at target size (not at full screen).
+        let session = AVCaptureSession()
+        var profile = CameraDeviceProfile.default
+        profile.edgeStyle = .feathered
+        profile.width = 240
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-feather",
+            cameraName: "Feather Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        panel.setFrame(NSRect(x: 100, y: 100, width: 240, height: 180), display: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+        let initialRebuilds = panel.overlayContentView.featheredMaskRebuildCountForTesting
+
+        panel.enterFullScreen(in: NSRect(x: 0, y: 0, width: 1440, height: 900), animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+        XCTAssertNil(panel.overlayContentView.featheredMaskImageForTesting)
+
+        panel.exitFullScreen(
+            fallbackVisibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            expectedSize: CGSize(width: 240, height: 180),
+            animated: false
+        )
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(panel.overlayContentView.featheredMaskRebuildCountForTesting, initialRebuilds + 1)
+        let restoredMask = panel.overlayContentView.featheredMaskImageForTesting
+        XCTAssertNotNil(restoredMask)
+        XCTAssertEqual(restoredMask?.bitsPerPixel, 8)
+    }
+
+    func testCaptionStyleMeasurementAndFontCacheAreConsistentAndBounded() {
+        let style = CameraCaptionStyle(
+            text: "Dr. Jane Doe — Keynote",
+            fontFamily: CameraCaptionFontPreset.systemRounded.rawValue,
+            fontSize: 16,
+            isBold: true,
+            isItalic: true,
+            isUnderlined: false
+        )
+
+        let first = style.measuredLayout(forVideoWidth: 320, edgeStyle: .clean)
+        let second = style.measuredLayout(forVideoWidth: 320, edgeStyle: .clean)
+        XCTAssertEqual(first, second)
+        XCTAssertGreaterThan(first.pillSize.width, 0)
+        XCTAssertGreaterThan(first.pillSize.height, 0)
+        XCTAssertGreaterThanOrEqual(CameraCaptionStyle.cachedFontCountForTesting, 1)
+        XCTAssertGreaterThanOrEqual(CameraCaptionStyle.cachedLayoutCountForTesting, 1)
+
+        // Drive > 150 distinct styles/widths to verify both caches stay strictly bounded.
+        for i in 0..<160 {
+            let varied = CameraCaptionStyle(
+                text: "Caption \(i)",
+                fontFamily: CameraCaptionFontPreset.system.rawValue,
+                fontSize: CGFloat(10 + (i % 38)),
+                isBold: i.isMultiple(of: 2),
+                isItalic: i.isMultiple(of: 3),
+                isUnderlined: false
+            )
+            _ = varied.measuredLayout(forVideoWidth: CGFloat(220 + i), edgeStyle: .feathered)
+        }
+        XCTAssertLessThanOrEqual(CameraCaptionStyle.cachedFontCountForTesting, 64)
+        XCTAssertLessThanOrEqual(CameraCaptionStyle.cachedLayoutCountForTesting, 128)
+    }
 }

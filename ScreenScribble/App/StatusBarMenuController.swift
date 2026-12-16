@@ -16,6 +16,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     private static var symbolImageCache: [String: NSImage] = [:]
     private static var colorSwatchCache: [String: NSImage] = [:]
+    private static var colorSwatchCacheOrder: [String] = []
     private static let maxColorSwatchCacheEntries = 128
 
     init(controller: AppController) {
@@ -97,8 +98,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 button.image = img
             }
         } else {
-            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ScreenScribble") {
-                img.isTemplate = true
+            if let img = Self.statusBarIdleSymbolImage(named: symbolName) {
                 button.image = img
             }
         }
@@ -1140,6 +1140,19 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         return state.connectedDisplays.first(where: { $0.id == state.recordingTargetDisplayID })?.name ?? "Auto"
     }
 
+    private static func statusBarIdleSymbolImage(named name: String) -> NSImage? {
+        let cacheKey = "status:\(name)"
+        if let cached = symbolImageCache[cacheKey] {
+            return cached
+        }
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: "ScreenScribble") else {
+            return nil
+        }
+        image.isTemplate = true
+        symbolImageCache[cacheKey] = image
+        return image
+    }
+
     private static func symbolImage(named name: String) -> NSImage? {
         if let cached = symbolImageCache[name] {
             return cached
@@ -1160,6 +1173,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
         let key = "\(Int((r * 255).rounded()))_\(Int((g * 255).rounded()))_\(Int((b * 255).rounded()))_\(Int((a * 255).rounded()))"
         if let cached = colorSwatchCache[key] {
+            if let idx = colorSwatchCacheOrder.firstIndex(of: key) {
+                colorSwatchCacheOrder.remove(at: idx)
+                colorSwatchCacheOrder.append(key)
+            }
             return cached
         }
 
@@ -1175,10 +1192,12 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return true
         }
         image.isTemplate = false
-        if colorSwatchCache.count >= maxColorSwatchCacheEntries {
-            colorSwatchCache.removeAll(keepingCapacity: true)
+        if colorSwatchCache.count >= maxColorSwatchCacheEntries, !colorSwatchCacheOrder.isEmpty {
+            let evictedKey = colorSwatchCacheOrder.removeFirst()
+            colorSwatchCache.removeValue(forKey: evictedKey)
         }
         colorSwatchCache[key] = image
+        colorSwatchCacheOrder.append(key)
         return image
     }
 

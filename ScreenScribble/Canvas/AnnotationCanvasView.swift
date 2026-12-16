@@ -10,14 +10,34 @@ import QuartzCore
 @MainActor
 final class AnnotationCanvasView: NSView {
     private enum UndoAction {
-        case addStroke(CommittedStroke)
-        case addFill(CommittedFill)
-        case replaceFills(removed: [(fill: CommittedFill, index: Int)], added: CommittedFill)
-        case eraseStrokes([(stroke: CommittedStroke, index: Int)])
-        case eraseFills([(fill: CommittedFill, index: Int)])
-        case eraseElements(strokes: [(stroke: CommittedStroke, index: Int)], fills: [(fill: CommittedFill, index: Int)])
+        case addStroke(StrokeSnapshot)
+        case addFill(FillSnapshot)
+        case replaceFills(removed: [(fill: FillSnapshot, index: Int)], added: FillSnapshot)
+        case eraseStrokes([(stroke: StrokeSnapshot, index: Int)])
+        case eraseFills([(fill: FillSnapshot, index: Int)])
+        case eraseElements(strokes: [(stroke: StrokeSnapshot, index: Int)], fills: [(fill: FillSnapshot, index: Int)])
         case moveElements(strokeIDs: Set<UUID>, fillIDs: Set<UUID>, delta: CGPoint)
-        case clearAll(strokes: [CommittedStroke], fills: [CommittedFill])
+        case clearAll(strokes: [StrokeSnapshot], fills: [FillSnapshot])
+    }
+
+    private final class SharpieLiveTier {
+        let groupLayer = CALayer()
+        let chunkContainer = CALayer()
+        let tailLayer = CAShapeLayer()
+        var chunkLayers: [CAShapeLayer] = []
+        let baseOpacity: Float
+        let widthMultiplier: CGFloat
+        let minWidth: CGFloat
+        let isCore: Bool
+        var strokeColor: CGColor?
+        var lineWidth: CGFloat = 0
+
+        init(opacity: Float, widthMultiplier: CGFloat, minWidth: CGFloat = 0, isCore: Bool = false) {
+            self.baseOpacity = opacity
+            self.widthMultiplier = widthMultiplier
+            self.minWidth = minWidth
+            self.isCore = isCore
+        }
     }
 
     private final class SurfaceStorage {
@@ -44,14 +64,22 @@ final class AnnotationCanvasView: NSView {
     private let boardWorldLayer = CALayer()
     private let screenSurface = SurfaceStorage()
     private let boardSurface = SurfaceStorage()
-    private let activePenLayer = CAShapeLayer()
-    private let activeSharpieLayer = SharpieStrokeLayer()
+    private let activePenLayer = CALayer()
+    private let activePenChunkContainer = CALayer()
+    private let activePenTailLayer = CAShapeLayer()
+    private let activeSharpieLayer = CALayer()
+    private let activeSharpieTiers: [SharpieLiveTier] = [
+        SharpieLiveTier(opacity: 0.14, widthMultiplier: 3.8),
+        SharpieLiveTier(opacity: 0.34, widthMultiplier: 2.3),
+        SharpieLiveTier(opacity: 0.92, widthMultiplier: 1.0),
+        SharpieLiveTier(opacity: 0.94, widthMultiplier: 0.40, minWidth: 1.8, isCore: true)
+    ]
     private let selectionOverlayLayer = CAShapeLayer()
     private let selectionMarqueeLayer = CAShapeLayer()
     private let focusSpotlightLayer = FocusSpotlightLayer()
 
     private static let maxUndoDepth: Int = 200
-    private static let activePenChunkPointLimit: Int = 128
+    private static let activeStrokeChunkPointLimit: Int = 128
     private static let penChunkLayerActions: [String: CAAction] = [
         "path": NSNull(),
         "strokeColor": NSNull(),
@@ -100,16 +128,17 @@ final class AnnotationCanvasView: NSView {
     // Active drag state
     private var strokeBuilder = IncrementalStrokeBuilder()
     private var activePenChunkLayers: [CAShapeLayer] = []
-    private var activePenChunkPath = CGMutablePath()
-    private var activePenChunkPointCount: Int = 0
-    private var activePenCanChunk: Bool = false
+    private var activePenChunkStrokeColor: CGColor?
+    private var activePenChunkLineWidth: CGFloat = 0
+    private var activeChunkPath = CGMutablePath()
+    private var activeChunkPointCount: Int = 0
     private var isDrawingPen: Bool = false
     private var isDrawingSharpie: Bool = false
     private var isErasing: Bool = false
     private var isTrackingFocus: Bool = false
     private var lastEraserPoint: CGPoint?
-    private var pendingErasedBatch: [(stroke: CommittedStroke, index: Int)] = []
-    private var pendingErasedFills: [(fill: CommittedFill, index: Int)] = []
+    private var pendingErasedBatch: [(stroke: StrokeSnapshot, index: Int)] = []
+    private var pendingErasedFills: [(fill: FillSnapshot, index: Int)] = []
     private var activeGestureSurface: SurfaceStorage?
     private var activeGestureColor: CGColor?
     private var activeGestureLineWidth: CGFloat = 0
@@ -152,6 +181,7 @@ final class AnnotationCanvasView: NSView {
     private var pendingFocusPoint: CGPoint?
     private var pendingFocusAppearanceUpdate: Bool = false
     private var pendingFocusFlushWork: DispatchWorkItem?
+    private var isCoalescingFocusScroll: Bool = false
     private static let focusMinUpdateInterval: CFTimeInterval = 1.0 / 60.0
 
     private var isDisplayPencilOnly: Bool {
@@ -192,6 +222,13 @@ final class AnnotationCanvasView: NSView {
     var isFocusSpotlightVisible: Bool { !focusSpotlightLayer.isHidden }
     var currentFocusTileFrame: CGRect { focusSpotlightLayer.currentTileFrame }
     var currentActivePenLayerFrame: CGRect { activePenLayer.frame }
+    var activePenChunkCountForTesting: Int { activePenChunkLayers.count }
+    var activePenAllowsGroupOpacityForTesting: Bool { activePenLayer.allowsGroupOpacity }
+    var activePenOpacityForTesting: Float { activePenLayer.opacity }
+    var activeSharpieChunkCountsForTesting: [Int] { activeSharpieTiers.map { $0.chunkLayers.count } }
+    var activeSharpieTierOpacitiesForTesting: [Float] { activeSharpieTiers.map { $0.groupLayer.opacity } }
+    var activeSharpieAllowsGroupOpacityForTesting: [Bool] { activeSharpieTiers.map { $0.groupLayer.allowsGroupOpacity } }
+    var activeSharpieShouldRasterizeForTesting: Bool { activeSharpieLayer.shouldRasterize }
 
     init(frame: NSRect, state: SessionState, displayPersistentID: String = "") {
         self.state = state
@@ -270,25 +307,47 @@ final class AnnotationCanvasView: NSView {
         boardWorldLayer.addSublayer(boardSurface.fadingSharpiesLayer)
         root.addSublayer(boardWorldLayer)
 
-        // 4. Active drawing layers (O(1) incremental quadratic smoothing)
-        activePenLayer.actions = [
-            "path": NSNull(),
-            "strokeColor": NSNull(),
-            "lineWidth": NSNull(),
-            "frame": NSNull(),
-            "bounds": NSNull(),
-            "position": NSNull(),
-            "sublayers": NSNull(),
-            "transform": NSNull()
-        ]
+        // 4. Active drawing layers (O(1) incremental quadratic smoothing + 128-pt chunking)
+        activePenLayer.actions = noLayerActions
+        activePenLayer.masksToBounds = false
+        activePenLayer.allowsGroupOpacity = false
+        activePenLayer.opacity = 1.0
         activePenLayer.contentsScale = initialScale
-        activePenLayer.fillColor = nil
-        activePenLayer.lineCap = .round
-        activePenLayer.lineJoin = .round
+        activePenChunkContainer.actions = noLayerActions
+        activePenChunkContainer.masksToBounds = false
+        activePenChunkContainer.contentsScale = initialScale
+        activePenTailLayer.actions = Self.penChunkLayerActions
+        activePenTailLayer.contentsScale = initialScale
+        activePenTailLayer.fillColor = nil
+        activePenTailLayer.lineCap = .round
+        activePenTailLayer.lineJoin = .round
+        activePenLayer.addSublayer(activePenChunkContainer)
+        activePenLayer.addSublayer(activePenTailLayer)
         root.addSublayer(activePenLayer)
 
         activeSharpieLayer.actions = noLayerActions
-        activeSharpieLayer.updateContentsScale(initialScale)
+        activeSharpieLayer.masksToBounds = false
+        activeSharpieLayer.shouldRasterize = false
+        activeSharpieLayer.isHidden = true
+        activeSharpieLayer.contentsScale = initialScale
+        for tier in activeSharpieTiers {
+            tier.groupLayer.actions = noLayerActions
+            tier.groupLayer.masksToBounds = false
+            tier.groupLayer.allowsGroupOpacity = true
+            tier.groupLayer.opacity = tier.baseOpacity
+            tier.groupLayer.contentsScale = initialScale
+            tier.chunkContainer.actions = noLayerActions
+            tier.chunkContainer.masksToBounds = false
+            tier.chunkContainer.contentsScale = initialScale
+            tier.tailLayer.actions = Self.penChunkLayerActions
+            tier.tailLayer.contentsScale = initialScale
+            tier.tailLayer.fillColor = nil
+            tier.tailLayer.lineCap = .round
+            tier.tailLayer.lineJoin = .round
+            tier.groupLayer.addSublayer(tier.chunkContainer)
+            tier.groupLayer.addSublayer(tier.tailLayer)
+            activeSharpieLayer.addSublayer(tier.groupLayer)
+        }
         root.addSublayer(activeSharpieLayer)
 
         // 4b. Selection bounding box & marquee layers (transformed with active surface)
@@ -325,10 +384,20 @@ final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         activePenLayer.contentsScale = scale
+        activePenChunkContainer.contentsScale = scale
+        activePenTailLayer.contentsScale = scale
         for chunk in activePenChunkLayers {
             chunk.contentsScale = scale
         }
-        activeSharpieLayer.updateContentsScale(scale)
+        activeSharpieLayer.contentsScale = scale
+        for tier in activeSharpieTiers {
+            tier.groupLayer.contentsScale = scale
+            tier.chunkContainer.contentsScale = scale
+            tier.tailLayer.contentsScale = scale
+            for chunk in tier.chunkLayers {
+                chunk.contentsScale = scale
+            }
+        }
         selectionOverlayLayer.contentsScale = scale
         selectionMarqueeLayer.contentsScale = scale
         boardGridLayer.contentsScale = scale
@@ -370,11 +439,21 @@ final class AnnotationCanvasView: NSView {
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         activePenLayer.bounds = bounds
         activePenLayer.position = center
+        activePenChunkContainer.frame = activePenLayer.bounds
+        activePenTailLayer.frame = activePenLayer.bounds
         for chunk in activePenChunkLayers {
-            chunk.frame = activePenLayer.bounds
+            chunk.frame = activePenChunkContainer.bounds
         }
         activeSharpieLayer.bounds = bounds
         activeSharpieLayer.position = center
+        for tier in activeSharpieTiers {
+            tier.groupLayer.frame = activeSharpieLayer.bounds
+            tier.chunkContainer.frame = tier.groupLayer.bounds
+            tier.tailLayer.frame = tier.groupLayer.bounds
+            for chunk in tier.chunkLayers {
+                chunk.frame = tier.chunkContainer.bounds
+            }
+        }
         selectionOverlayLayer.bounds = bounds
         selectionOverlayLayer.position = center
         selectionMarqueeLayer.bounds = bounds
@@ -595,6 +674,7 @@ final class AnnotationCanvasView: NSView {
     /// Lightweight 60Hz-coalesced Focus radius/opacity update path that avoids cursor invalidation
     /// and board palette re-evaluation during rapid 120Hz scroll adjustments.
     func syncFocusAppearanceOnly() {
+        guard !isCoalescingFocusScroll else { return }
         guard state.isOverlayVisible, state.activeTool == .focus, !focusSpotlightLayer.isHidden else { return }
         scheduleCoalescedFocusAppearanceUpdate()
     }
@@ -603,7 +683,7 @@ final class AnnotationCanvasView: NSView {
         if isDrawingActive {
             finishActiveGestureIfNeeded()
         }
-        if state.isOverlayVisible, state.activeTool == .focus, !focusSpotlightLayer.isHidden {
+        if !isCoalescingFocusScroll, state.isOverlayVisible, state.activeTool == .focus, !focusSpotlightLayer.isHidden {
             scheduleCoalescedFocusAppearanceUpdate()
         }
         if isBoardSurfaceActive {
@@ -688,9 +768,8 @@ final class AnnotationCanvasView: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        clearActivePenChunkLayers()
-        activePenLayer.path = nil
-        activeSharpieLayer.setPath(nil)
+        clearActivePenLayers()
+        clearActiveSharpieLayers()
         removeAllFadingSharpies(in: screenSurface)
         removeAllFadingSharpies(in: boardSurface)
         CATransaction.commit()
@@ -764,7 +843,13 @@ final class AnnotationCanvasView: NSView {
         let hasHistory = !surface.undoStack.isEmpty || !surface.redoStack.isEmpty
         guard hasContent || (!recordUndo && hasHistory) else { return }
         if recordUndo && (!surface.strokes.isEmpty || !surface.fills.isEmpty) {
-            pushUndo(.clearAll(strokes: surface.strokes, fills: surface.fills), in: surface)
+            pushUndo(
+                .clearAll(
+                    strokes: surface.strokes.map(\.snapshot),
+                    fills: surface.fills.map(\.snapshot)
+                ),
+                in: surface
+            )
             surface.redoStack.removeAll()
         } else if !recordUndo {
             surface.undoStack.removeAll()
@@ -782,9 +867,8 @@ final class AnnotationCanvasView: NSView {
         }
         surface.strokes.removeAll(keepingCapacity: true)
         removeAllFadingSharpies(in: surface)
-        clearActivePenChunkLayers()
-        activePenLayer.path = nil
-        activeSharpieLayer.setPath(nil)
+        clearActivePenLayers()
+        clearActiveSharpieLayers()
         if surface === activeSurface {
             clearSelection()
         }
@@ -811,8 +895,8 @@ final class AnnotationCanvasView: NSView {
         }
         guard hasSelection else { return false }
         let surface = activeSurface
-        var removedStrokes: [(stroke: CommittedStroke, index: Int)] = []
-        var removedFills: [(fill: CommittedFill, index: Int)] = []
+        var removedStrokes: [(stroke: StrokeSnapshot, index: Int)] = []
+        var removedFills: [(fill: FillSnapshot, index: Int)] = []
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -821,7 +905,7 @@ final class AnnotationCanvasView: NSView {
             if selectedStrokeIDs.contains(stroke.id) {
                 surface.strokes.remove(at: idx)
                 stroke.layer.removeFromSuperlayer()
-                removedStrokes.append((stroke: stroke, index: idx))
+                removedStrokes.append((stroke: stroke.snapshot, index: idx))
             }
         }
         for idx in surface.fills.indices.reversed() {
@@ -829,7 +913,7 @@ final class AnnotationCanvasView: NSView {
             if selectedFillIDs.contains(fill.id) {
                 surface.fills.remove(at: idx)
                 fill.layer.removeFromSuperlayer()
-                removedFills.append((fill: fill, index: idx))
+                removedFills.append((fill: fill.snapshot, index: idx))
             }
         }
         CATransaction.commit()
@@ -907,56 +991,61 @@ final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         switch action {
-        case .addStroke(let stroke):
-            stroke.layer.removeFromSuperlayer()
-            if let idx = surface.strokes.lastIndex(where: { $0.id == stroke.id }) {
-                surface.strokes.remove(at: idx)
+        case .addStroke(let strokeSnap):
+            if let idx = surface.strokes.lastIndex(where: { $0.id == strokeSnap.id }) {
+                let removed = surface.strokes.remove(at: idx)
+                removed.layer.removeFromSuperlayer()
             }
-            selectedStrokeIDs.remove(stroke.id)
-        case .addFill(let fill):
-            fill.layer.removeFromSuperlayer()
-            if let idx = surface.fills.lastIndex(where: { $0.id == fill.id }) {
-                surface.fills.remove(at: idx)
+            selectedStrokeIDs.remove(strokeSnap.id)
+        case .addFill(let fillSnap):
+            if let idx = surface.fills.lastIndex(where: { $0.id == fillSnap.id }) {
+                let removed = surface.fills.remove(at: idx)
+                removed.layer.removeFromSuperlayer()
             }
-            selectedFillIDs.remove(fill.id)
-        case .replaceFills(let removed, let added):
-            added.layer.removeFromSuperlayer()
-            if let idx = surface.fills.lastIndex(where: { $0.id == added.id }) {
-                surface.fills.remove(at: idx)
+            selectedFillIDs.remove(fillSnap.id)
+        case .replaceFills(let removed, let addedSnap):
+            if let idx = surface.fills.lastIndex(where: { $0.id == addedSnap.id }) {
+                let removedFill = surface.fills.remove(at: idx)
+                removedFill.layer.removeFromSuperlayer()
             }
-            selectedFillIDs.remove(added.id)
+            selectedFillIDs.remove(addedSnap.id)
             for item in removed.reversed() {
-                resolveBoardColorIfNeeded(for: item.fill, in: surface)
+                let fill = CommittedFill(snapshot: item.fill, contentsScale: scale)
+                resolveBoardColorIfNeeded(for: fill, in: surface)
                 let insertIdx = min(item.index, surface.fills.count)
-                surface.fills.insert(item.fill, at: insertIdx)
-                surface.committedFillsLayer.insertSublayer(item.fill.layer, at: UInt32(insertIdx))
+                surface.fills.insert(fill, at: insertIdx)
+                surface.committedFillsLayer.insertSublayer(fill.layer, at: UInt32(insertIdx))
             }
         case .eraseStrokes(let items):
             for item in items.reversed() {
-                resolveBoardColorIfNeeded(for: item.stroke, in: surface, contentsScale: scale)
+                let stroke = CommittedStroke(snapshot: item.stroke, contentsScale: scale)
+                resolveBoardColorIfNeeded(for: stroke, in: surface, contentsScale: scale)
                 let insertIdx = min(item.index, surface.strokes.count)
-                surface.strokes.insert(item.stroke, at: insertIdx)
-                surface.committedStrokesLayer.insertSublayer(item.stroke.layer, at: UInt32(insertIdx))
+                surface.strokes.insert(stroke, at: insertIdx)
+                surface.committedStrokesLayer.insertSublayer(stroke.layer, at: UInt32(insertIdx))
             }
         case .eraseFills(let items):
             for item in items.reversed() {
-                resolveBoardColorIfNeeded(for: item.fill, in: surface)
+                let fill = CommittedFill(snapshot: item.fill, contentsScale: scale)
+                resolveBoardColorIfNeeded(for: fill, in: surface)
                 let insertIdx = min(item.index, surface.fills.count)
-                surface.fills.insert(item.fill, at: insertIdx)
-                surface.committedFillsLayer.insertSublayer(item.fill.layer, at: UInt32(insertIdx))
+                surface.fills.insert(fill, at: insertIdx)
+                surface.committedFillsLayer.insertSublayer(fill.layer, at: UInt32(insertIdx))
             }
         case .eraseElements(let strokes, let fills):
             for item in fills.reversed() {
-                resolveBoardColorIfNeeded(for: item.fill, in: surface)
+                let fill = CommittedFill(snapshot: item.fill, contentsScale: scale)
+                resolveBoardColorIfNeeded(for: fill, in: surface)
                 let insertIdx = min(item.index, surface.fills.count)
-                surface.fills.insert(item.fill, at: insertIdx)
-                surface.committedFillsLayer.insertSublayer(item.fill.layer, at: UInt32(insertIdx))
+                surface.fills.insert(fill, at: insertIdx)
+                surface.committedFillsLayer.insertSublayer(fill.layer, at: UInt32(insertIdx))
             }
             for item in strokes.reversed() {
-                resolveBoardColorIfNeeded(for: item.stroke, in: surface, contentsScale: scale)
+                let stroke = CommittedStroke(snapshot: item.stroke, contentsScale: scale)
+                resolveBoardColorIfNeeded(for: stroke, in: surface, contentsScale: scale)
                 let insertIdx = min(item.index, surface.strokes.count)
-                surface.strokes.insert(item.stroke, at: insertIdx)
-                surface.committedStrokesLayer.insertSublayer(item.stroke.layer, at: UInt32(insertIdx))
+                surface.strokes.insert(stroke, at: insertIdx)
+                surface.committedStrokesLayer.insertSublayer(stroke.layer, at: UInt32(insertIdx))
             }
         case .moveElements(let strokeIDs, let fillIDs, let delta):
             let reverse = CGPoint(x: -delta.x, y: -delta.y)
@@ -967,12 +1056,14 @@ final class AnnotationCanvasView: NSView {
                 fill.translate(by: reverse)
             }
         case .clearAll(let previousStrokes, let previousFills):
-            for fill in previousFills {
+            for fillSnap in previousFills {
+                let fill = CommittedFill(snapshot: fillSnap, contentsScale: scale)
                 resolveBoardColorIfNeeded(for: fill, in: surface)
                 surface.fills.append(fill)
                 surface.committedFillsLayer.addSublayer(fill.layer)
             }
-            for stroke in previousStrokes {
+            for strokeSnap in previousStrokes {
+                let stroke = CommittedStroke(snapshot: strokeSnap, contentsScale: scale)
                 resolveBoardColorIfNeeded(for: stroke, in: surface, contentsScale: scale)
                 surface.strokes.append(stroke)
                 surface.committedStrokesLayer.addSublayer(stroke.layer)
@@ -994,64 +1085,72 @@ final class AnnotationCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         switch action {
-        case .addStroke(let stroke):
+        case .addStroke(let strokeSnap):
+            let stroke = CommittedStroke(snapshot: strokeSnap, contentsScale: scale)
             resolveBoardColorIfNeeded(for: stroke, in: surface, contentsScale: scale)
             surface.strokes.append(stroke)
             surface.committedStrokesLayer.addSublayer(stroke.layer)
-        case .addFill(let fill):
+        case .addFill(let fillSnap):
+            let fill = CommittedFill(snapshot: fillSnap, contentsScale: scale)
             resolveBoardColorIfNeeded(for: fill, in: surface)
             surface.fills.append(fill)
             surface.committedFillsLayer.addSublayer(fill.layer)
-        case .replaceFills(let removed, let added):
+        case .replaceFills(let removed, let addedSnap):
             for item in removed {
-                item.fill.layer.removeFromSuperlayer()
                 selectedFillIDs.remove(item.fill.id)
                 if surface.fills.indices.contains(item.index), surface.fills[item.index].id == item.fill.id {
-                    surface.fills.remove(at: item.index)
+                    let removedFill = surface.fills.remove(at: item.index)
+                    removedFill.layer.removeFromSuperlayer()
                 } else if let idx = surface.fills.firstIndex(where: { $0.id == item.fill.id }) {
-                    surface.fills.remove(at: idx)
+                    let removedFill = surface.fills.remove(at: idx)
+                    removedFill.layer.removeFromSuperlayer()
                 }
             }
+            let added = CommittedFill(snapshot: addedSnap, contentsScale: scale)
             resolveBoardColorIfNeeded(for: added, in: surface)
             surface.fills.append(added)
             surface.committedFillsLayer.addSublayer(added.layer)
         case .eraseStrokes(let items):
             for item in items {
-                item.stroke.layer.removeFromSuperlayer()
                 selectedStrokeIDs.remove(item.stroke.id)
                 if surface.strokes.indices.contains(item.index), surface.strokes[item.index].id == item.stroke.id {
-                    surface.strokes.remove(at: item.index)
+                    let removed = surface.strokes.remove(at: item.index)
+                    removed.layer.removeFromSuperlayer()
                 } else if let idx = surface.strokes.firstIndex(where: { $0.id == item.stroke.id }) {
-                    surface.strokes.remove(at: idx)
+                    let removed = surface.strokes.remove(at: idx)
+                    removed.layer.removeFromSuperlayer()
                 }
             }
         case .eraseFills(let items):
             for item in items {
-                item.fill.layer.removeFromSuperlayer()
                 selectedFillIDs.remove(item.fill.id)
                 if surface.fills.indices.contains(item.index), surface.fills[item.index].id == item.fill.id {
-                    surface.fills.remove(at: item.index)
+                    let removed = surface.fills.remove(at: item.index)
+                    removed.layer.removeFromSuperlayer()
                 } else if let idx = surface.fills.firstIndex(where: { $0.id == item.fill.id }) {
-                    surface.fills.remove(at: idx)
+                    let removed = surface.fills.remove(at: idx)
+                    removed.layer.removeFromSuperlayer()
                 }
             }
         case .eraseElements(let strokes, let fills):
             for item in strokes {
-                item.stroke.layer.removeFromSuperlayer()
                 selectedStrokeIDs.remove(item.stroke.id)
                 if surface.strokes.indices.contains(item.index), surface.strokes[item.index].id == item.stroke.id {
-                    surface.strokes.remove(at: item.index)
+                    let removed = surface.strokes.remove(at: item.index)
+                    removed.layer.removeFromSuperlayer()
                 } else if let idx = surface.strokes.firstIndex(where: { $0.id == item.stroke.id }) {
-                    surface.strokes.remove(at: idx)
+                    let removed = surface.strokes.remove(at: idx)
+                    removed.layer.removeFromSuperlayer()
                 }
             }
             for item in fills {
-                item.fill.layer.removeFromSuperlayer()
                 selectedFillIDs.remove(item.fill.id)
                 if surface.fills.indices.contains(item.index), surface.fills[item.index].id == item.fill.id {
-                    surface.fills.remove(at: item.index)
+                    let removed = surface.fills.remove(at: item.index)
+                    removed.layer.removeFromSuperlayer()
                 } else if let idx = surface.fills.firstIndex(where: { $0.id == item.fill.id }) {
-                    surface.fills.remove(at: idx)
+                    let removed = surface.fills.remove(at: idx)
+                    removed.layer.removeFromSuperlayer()
                 }
             }
         case .moveElements(let strokeIDs, let fillIDs, let delta):
@@ -1134,8 +1233,7 @@ final class AnnotationCanvasView: NSView {
             guard !strokeBuilder.points.isEmpty else {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                clearActivePenChunkLayers()
-                activePenLayer.path = nil
+                clearActivePenLayers()
                 CATransaction.commit()
                 return
             }
@@ -1158,10 +1256,9 @@ final class AnnotationCanvasView: NSView {
             CATransaction.setDisableActions(true)
             surface.strokes.append(committed)
             surface.committedStrokesLayer.addSublayer(committed.layer)
-            clearActivePenChunkLayers()
-            activePenLayer.path = nil
+            clearActivePenLayers()
             CATransaction.commit()
-            pushUndo(.addStroke(committed), in: surface)
+            pushUndo(.addStroke(committed.snapshot), in: surface)
             surface.redoStack.removeAll()
             onHistoryStateChanged?()
         } else if isDrawingSharpie {
@@ -1170,7 +1267,7 @@ final class AnnotationCanvasView: NSView {
             guard !strokeBuilder.points.isEmpty else {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                activeSharpieLayer.setPath(nil)
+                clearActiveSharpieLayers()
                 CATransaction.commit()
                 return
             }
@@ -1196,9 +1293,9 @@ final class AnnotationCanvasView: NSView {
                 CATransaction.setDisableActions(true)
                 surface.strokes.append(committed)
                 surface.committedStrokesLayer.addSublayer(committed.layer)
-                activeSharpieLayer.setPath(nil)
+                clearActiveSharpieLayers()
                 CATransaction.commit()
-                pushUndo(.addStroke(committed), in: surface)
+                pushUndo(.addStroke(committed.snapshot), in: surface)
                 surface.redoStack.removeAll()
                 onHistoryStateChanged?()
             } else {
@@ -1207,7 +1304,7 @@ final class AnnotationCanvasView: NSView {
                 CATransaction.setDisableActions(true)
                 surface.fadingSharpies.append(committed)
                 surface.fadingSharpiesLayer.addSublayer(committed.layer)
-                activeSharpieLayer.setPath(nil)
+                clearActiveSharpieLayers()
                 CATransaction.commit()
                 animateAndExpireFadingSharpie(committed, in: surface, duration: fadeDuration)
                 onHistoryStateChanged?()
@@ -1644,32 +1741,11 @@ final class AnnotationCanvasView: NSView {
             }
             let worldPt = canvasPoint(from: pt)
             guard worldPt.x.isFinite, worldPt.y.isFinite else { return }
-            let prevCount = strokeBuilder.points.count
-            let prevLast = strokeBuilder.points.last
-            if strokeBuilder.append(worldPt) {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                if activePenCanChunk, let prev = prevLast {
-                    if prevCount == 1 {
-                        let mid = StrokeGeometry.midpoint(prev, worldPt)
-                        activePenChunkPath = CGMutablePath()
-                        activePenChunkPath.move(to: prev)
-                        activePenChunkPath.addLine(to: mid)
-                        activePenChunkPointCount = 2
-                    } else {
-                        let mid = StrokeGeometry.midpoint(prev, worldPt)
-                        activePenChunkPath.addQuadCurve(to: mid, control: prev)
-                        activePenChunkPointCount += 1
-                        if activePenChunkPointCount >= Self.activePenChunkPointLimit {
-                            bakeCurrentActivePenChunk(continuingFrom: mid)
-                        }
-                    }
-                    activePenLayer.path = activePenChunkPath
-                } else {
-                    activePenLayer.path = strokeBuilder.path
-                }
-                CATransaction.commit()
-            }
+            appendPointToActiveChunks(
+                worldPt,
+                bakeChunk: { bakeCurrentActivePenChunk(path: $0) },
+                setTailPath: { activePenTailLayer.path = $0 }
+            )
             armDroppedMouseUpWatchdogIfNeeded()
 
         case .sharpie:
@@ -1679,12 +1755,15 @@ final class AnnotationCanvasView: NSView {
             }
             let worldPt = canvasPoint(from: pt)
             guard worldPt.x.isFinite, worldPt.y.isFinite else { return }
-            if strokeBuilder.append(worldPt) {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                activeSharpieLayer.setPath(strokeBuilder.path)
-                CATransaction.commit()
-            }
+            appendPointToActiveChunks(
+                worldPt,
+                bakeChunk: { bakeCurrentActiveSharpieChunk(path: $0) },
+                setTailPath: { tailPath in
+                    for tier in activeSharpieTiers {
+                        tier.tailLayer.path = tailPath
+                    }
+                }
+            )
             armDroppedMouseUpWatchdogIfNeeded()
 
         case .fill:
@@ -1832,28 +1911,37 @@ final class AnnotationCanvasView: NSView {
             let color = state.activePenCGColor
             let lineWidth = state.penWidth.points
             let presetIndex = isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1
+            let alpha = color.alpha
+            let isTranslucent = alpha < 0.999
+            let chunkStrokeColor = isTranslucent ? (color.copy(alpha: 1.0) ?? color) : color
             activeGestureSurface = surface
             activeGestureColor = color
             activeGestureLineWidth = lineWidth
             activeGesturePresetIndex = presetIndex
-            activePenCanChunk = color.alpha >= 0.999
             isDrawingPen = true
             strokeBuilder.begin(at: worldPt)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            clearActivePenChunkLayers()
+            clearActivePenLayers()
+            activePenChunkStrokeColor = chunkStrokeColor
+            activePenChunkLineWidth = lineWidth
             activePenLayer.contentsScale = scale
-            activePenLayer.strokeColor = color
-            activePenLayer.lineWidth = lineWidth
-            if activePenCanChunk {
-                activePenChunkPath = CGMutablePath()
-                activePenChunkPath.move(to: worldPt)
-                activePenChunkPath.addLine(to: worldPt)
-                activePenChunkPointCount = 1
-                activePenLayer.path = activePenChunkPath
+            activePenChunkContainer.contentsScale = scale
+            activePenTailLayer.contentsScale = scale
+            activePenTailLayer.strokeColor = chunkStrokeColor
+            activePenTailLayer.lineWidth = lineWidth
+            if isTranslucent {
+                activePenLayer.allowsGroupOpacity = true
+                activePenLayer.opacity = Float(max(0, min(1, alpha)))
             } else {
-                activePenLayer.path = strokeBuilder.path
+                activePenLayer.allowsGroupOpacity = false
+                activePenLayer.opacity = 1.0
             }
+            activeChunkPath = CGMutablePath()
+            activeChunkPath.move(to: worldPt)
+            activeChunkPath.addLine(to: worldPt)
+            activeChunkPointCount = 1
+            activePenTailLayer.path = activeChunkPath
             CATransaction.commit()
 
         case .sharpie:
@@ -1863,6 +1951,8 @@ final class AnnotationCanvasView: NSView {
             let color = state.activeSharpieCGColor
             let lineWidth = SharpieStrokeLayer.baseLineWidth
             let presetIndex = isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1
+            let opaqueColor = color.copy(alpha: 1.0) ?? color
+            let opaqueWhite = CGColor(red: 1, green: 1, blue: 1, alpha: 1.0)
             activeGestureSurface = surface
             activeGestureColor = color
             activeGestureLineWidth = lineWidth
@@ -1873,12 +1963,25 @@ final class AnnotationCanvasView: NSView {
             strokeBuilder.begin(at: worldPt)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            activeSharpieLayer.configure(
-                color: color,
-                lineWidth: lineWidth,
-                contentsScale: scale
-            )
-            activeSharpieLayer.setPath(strokeBuilder.path)
+            clearActiveSharpieLayers()
+            activeSharpieLayer.isHidden = false
+            activeSharpieLayer.contentsScale = scale
+            activeChunkPath = CGMutablePath()
+            activeChunkPath.move(to: worldPt)
+            activeChunkPath.addLine(to: worldPt)
+            activeChunkPointCount = 1
+            for tier in activeSharpieTiers {
+                let tierColor = tier.isCore ? opaqueWhite : opaqueColor
+                let tierWidth = max(tier.minWidth, lineWidth * tier.widthMultiplier)
+                tier.strokeColor = tierColor
+                tier.lineWidth = tierWidth
+                tier.groupLayer.contentsScale = scale
+                tier.chunkContainer.contentsScale = scale
+                tier.tailLayer.contentsScale = scale
+                tier.tailLayer.strokeColor = tierColor
+                tier.tailLayer.lineWidth = tierWidth
+                tier.tailLayer.path = activeChunkPath
+            }
             CATransaction.commit()
 
         case .fill:
@@ -2066,8 +2169,10 @@ final class AnnotationCanvasView: NSView {
             let delta = event.scrollingDeltaY
             guard abs(delta) > 0.01 else { return }
             let step = event.hasPreciseScrollingDeltas ? delta * 0.65 : delta * 8.0
-            state.adjustFocusRadius(by: step)
             let pt = convert(event.locationInWindow, from: nil)
+            isCoalescingFocusScroll = true
+            state.adjustFocusRadius(by: step)
+            isCoalescingFocusScroll = false
             updateFocus(at: pt)
             return
         }
@@ -2133,33 +2238,115 @@ final class AnnotationCanvasView: NSView {
         surface.fadingSharpies.removeAll(keepingCapacity: true)
     }
 
-    private func clearActivePenChunkLayers() {
+    private func clearActivePenLayers() {
         for chunk in activePenChunkLayers {
             chunk.removeFromSuperlayer()
         }
         activePenChunkLayers.removeAll(keepingCapacity: true)
-        activePenChunkPath = CGMutablePath()
-        activePenChunkPointCount = 0
+        activePenTailLayer.path = nil
+        activePenLayer.allowsGroupOpacity = false
+        activePenLayer.opacity = 1.0
+        activePenChunkStrokeColor = nil
+        activePenChunkLineWidth = 0
+        activeChunkPath = CGMutablePath()
+        activeChunkPointCount = 0
     }
 
-    private func bakeCurrentActivePenChunk(continuingFrom midpoint: CGPoint) {
+    private func clearActiveSharpieLayers() {
+        for tier in activeSharpieTiers {
+            for chunk in tier.chunkLayers {
+                chunk.removeFromSuperlayer()
+            }
+            tier.chunkLayers.removeAll(keepingCapacity: true)
+            tier.tailLayer.path = nil
+            tier.strokeColor = nil
+            tier.lineWidth = 0
+        }
+        activeSharpieLayer.isHidden = true
+        activeChunkPath = CGMutablePath()
+        activeChunkPointCount = 0
+    }
+
+    private func appendPointToActiveChunks(
+        _ worldPt: CGPoint,
+        bakeChunk: (CGPath) -> Void,
+        setTailPath: (CGPath) -> Void
+    ) {
+        let prevCount = strokeBuilder.points.count
+        let prevLast = strokeBuilder.points.last
+        guard strokeBuilder.append(worldPt) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let prev = prevLast {
+            if prevCount == 1 {
+                let mid = StrokeGeometry.midpoint(prev, worldPt)
+                activeChunkPath = CGMutablePath()
+                activeChunkPath.move(to: prev)
+                activeChunkPath.addLine(to: mid)
+                activeChunkPointCount = 2
+            } else {
+                let mid = StrokeGeometry.midpoint(prev, worldPt)
+                activeChunkPath.addQuadCurve(to: mid, control: prev)
+                activeChunkPointCount += 1
+                if activeChunkPointCount >= Self.activeStrokeChunkPointLimit {
+                    bakeChunk(activeChunkPath)
+                    let nextPath = CGMutablePath()
+                    nextPath.move(to: mid)
+                    activeChunkPath = nextPath
+                    activeChunkPointCount = 1
+                }
+            }
+            setTailPath(activeChunkPath)
+        }
+        CATransaction.commit()
+    }
+
+    private func makeChunkShapeLayer(
+        path: CGPath,
+        frame: CGRect,
+        contentsScale: CGFloat,
+        strokeColor: CGColor?,
+        lineWidth: CGFloat
+    ) -> CAShapeLayer {
         let chunk = CAShapeLayer()
         chunk.actions = Self.penChunkLayerActions
-        chunk.frame = activePenLayer.bounds
-        chunk.contentsScale = activePenLayer.contentsScale
+        chunk.frame = frame
+        chunk.contentsScale = contentsScale
         chunk.fillColor = nil
-        chunk.strokeColor = activePenLayer.strokeColor
-        chunk.lineWidth = activePenLayer.lineWidth
+        chunk.strokeColor = strokeColor
+        chunk.lineWidth = lineWidth
         chunk.lineCap = .round
         chunk.lineJoin = .round
-        chunk.path = activePenChunkPath
-        activePenLayer.addSublayer(chunk)
-        activePenChunkLayers.append(chunk)
+        chunk.path = path
+        return chunk
+    }
 
-        let nextPath = CGMutablePath()
-        nextPath.move(to: midpoint)
-        activePenChunkPath = nextPath
-        activePenChunkPointCount = 1
+    private func bakeCurrentActivePenChunk(path: CGPath) {
+        let frozenPath = path.copy() ?? path
+        let chunk = makeChunkShapeLayer(
+            path: frozenPath,
+            frame: activePenChunkContainer.bounds,
+            contentsScale: activePenTailLayer.contentsScale,
+            strokeColor: activePenChunkStrokeColor,
+            lineWidth: activePenChunkLineWidth
+        )
+        activePenChunkContainer.addSublayer(chunk)
+        activePenChunkLayers.append(chunk)
+    }
+
+    private func bakeCurrentActiveSharpieChunk(path: CGPath) {
+        let frozenPath = path.copy() ?? path
+        for tier in activeSharpieTiers {
+            let chunk = makeChunkShapeLayer(
+                path: frozenPath,
+                frame: tier.chunkContainer.bounds,
+                contentsScale: tier.tailLayer.contentsScale,
+                strokeColor: tier.strokeColor,
+                lineWidth: tier.lineWidth
+            )
+            tier.chunkContainer.addSublayer(chunk)
+            tier.chunkLayers.append(chunk)
+        }
     }
 
     private func cancelPendingFocusFlush() {
@@ -2335,7 +2522,7 @@ final class AnnotationCanvasView: NSView {
                 contentsScale: self.window?.backingScaleFactor ?? contentsScale
             )
 
-            var replacedFills: [(fill: CommittedFill, index: Int)] = []
+            var replacedFills: [(fill: FillSnapshot, index: Int)] = []
             if overlapMode == .replace {
                 let newBox = fill.boundingBox
                 let expandedNewBox = newBox.insetBy(dx: -8, dy: -8)
@@ -2354,7 +2541,7 @@ final class AnnotationCanvasView: NSView {
                         shouldReplace = unionArea > 0 && (interArea / unionArea) > 0.7
                     }
                     if shouldReplace {
-                        replacedFills.append((fill: existing, index: idx))
+                        replacedFills.append((fill: existing.snapshot, index: idx))
                     }
                 }
             }
@@ -2362,8 +2549,8 @@ final class AnnotationCanvasView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             for item in replacedFills {
-                surface.fills.remove(at: item.index)
-                item.fill.layer.removeFromSuperlayer()
+                let removed = surface.fills.remove(at: item.index)
+                removed.layer.removeFromSuperlayer()
                 self.selectedFillIDs.remove(item.fill.id)
             }
             surface.fills.append(fill)
@@ -2371,9 +2558,9 @@ final class AnnotationCanvasView: NSView {
             CATransaction.commit()
 
             if replacedFills.isEmpty {
-                self.pushUndo(.addFill(fill), in: surface)
+                self.pushUndo(.addFill(fill.snapshot), in: surface)
             } else {
-                self.pushUndo(.replaceFills(removed: replacedFills, added: fill), in: surface)
+                self.pushUndo(.replaceFills(removed: replacedFills, added: fill.snapshot), in: surface)
             }
             surface.redoStack.removeAll()
             self.onHistoryStateChanged?()
@@ -2389,8 +2576,7 @@ final class AnnotationCanvasView: NSView {
             width: max(abs(end.x - start.x), 0.001),
             height: max(abs(end.y - start.y), 0.001)
         )
-        let dist = hypot(end.x - start.x, end.y - start.y)
-        let steps = (dist.isFinite && dist > 0.01) ? min(32, max(2, Int(ceil(dist / 8.0)))) : 0
+        let isSegment = hypot(end.x - start.x, end.y - start.y) > 0.0001
 
         for idx in fills.indices.reversed() {
             let fill = fills[idx]
@@ -2398,19 +2584,9 @@ final class AnnotationCanvasView: NSView {
             if fill.contains(worldPoint: end) {
                 return idx
             }
-            if steps > 0 {
-                if fill.contains(worldPoint: start) {
+            if isSegment {
+                if fill.contains(worldPoint: start) || fill.intersectsContourEdge(from: start, to: end) {
                     return idx
-                }
-                for s in 1..<steps {
-                    let t = CGFloat(s) / CGFloat(steps)
-                    let sample = CGPoint(
-                        x: start.x + (end.x - start.x) * t,
-                        y: start.y + (end.y - start.y) * t
-                    )
-                    if fill.contains(worldPoint: sample) {
-                        return idx
-                    }
                 }
             }
         }
@@ -2464,7 +2640,7 @@ final class AnnotationCanvasView: NSView {
                 removedFill.layer.removeFromSuperlayer()
                 selectedFillIDs.remove(removedFill.id)
                 CATransaction.commit()
-                pendingErasedFills.append((fill: removedFill, index: fillIdx))
+                pendingErasedFills.append((fill: removedFill.snapshot, index: fillIdx))
                 onPassiveStateChanged?()
             }
             return
@@ -2476,7 +2652,7 @@ final class AnnotationCanvasView: NSView {
             let removed = surface.strokes.remove(at: idx)
             removed.layer.removeFromSuperlayer()
             selectedStrokeIDs.remove(removed.id)
-            pendingErasedBatch.append((stroke: removed, index: idx))
+            pendingErasedBatch.append((stroke: removed.snapshot, index: idx))
         }
         for idx in fadingHitIndices.reversed() {
             let removed = surface.fadingSharpies.remove(at: idx)

@@ -19,16 +19,19 @@ final class KeystrokeMonitor {
     @ObservationIgnored private var globalMonitor: Any?
     @ObservationIgnored private var localMonitor: Any?
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
+    @ObservationIgnored private var workspaceActiveAppObserver: NSObjectProtocol?
     @ObservationIgnored private var onKeystroke: (@MainActor (String) -> Void)?
     @ObservationIgnored private var lastEventTimestamp: TimeInterval = -1
     @ObservationIgnored private var lastEventKeyCode: UInt16?
     @ObservationIgnored private var lowercasedIgnoredBundleIDs: Set<String> = []
     @ObservationIgnored private var normalizedIgnoredBundlePaths: [(exact: String, prefix: String)] = []
+    @ObservationIgnored private(set) var isFrontmostAppIgnored: Bool = false
 
     @ObservationIgnored var ignoredBundleIdentifiers: Set<String> = [] {
         didSet {
             guard ignoredBundleIdentifiers != oldValue else { return }
             lowercasedIgnoredBundleIDs = Set(ignoredBundleIdentifiers.map { $0.lowercased() })
+            refreshFrontmostAppIgnoredState()
         }
     }
     @ObservationIgnored var ignoredBundlePaths: Set<String> = [] {
@@ -39,6 +42,7 @@ final class KeystrokeMonitor {
                 let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
                 return (exact: trimmed, prefix: trimmed + "/")
             }
+            refreshFrontmostAppIgnoredState()
         }
     }
     @ObservationIgnored var shouldIgnoreEvent: (@MainActor (NSEvent) -> Bool)?
@@ -152,7 +156,10 @@ final class KeystrokeMonitor {
     }
 
     func refreshPermissionStatus() {
-        hasAccessibility = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        if hasAccessibility != trusted {
+            hasAccessibility = trusted
+        }
 
         if !hasAccessibility {
             if let gm = globalMonitor {
@@ -264,6 +271,19 @@ final class KeystrokeMonitor {
                 self?.refreshPermissionStatus()
             }
         }
+
+        // Cache whether the frontmost app is ignored on app switches instead of querying NSWorkspace per keystroke.
+        refreshFrontmostAppIgnoredState()
+        workspaceActiveAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                self?.updateFrontmostAppIgnoredState(for: app ?? NSWorkspace.shared.frontmostApplication)
+            }
+        }
     }
 
     func stop() {
@@ -272,6 +292,11 @@ final class KeystrokeMonitor {
             NotificationCenter.default.removeObserver(appActiveObserver)
             self.appActiveObserver = nil
         }
+        if let workspaceActiveAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActiveAppObserver)
+            self.workspaceActiveAppObserver = nil
+        }
+        isFrontmostAppIgnored = false
         if let localMonitor {
             NSEvent.removeMonitor(localMonitor)
             self.localMonitor = nil
@@ -304,20 +329,43 @@ final class KeystrokeMonitor {
 
     // MARK: - Event Processing
 
+    func updateFrontmostAppIgnoredState(bundleID: String?, bundlePath: String?) {
+        if let bundleID, !lowercasedIgnoredBundleIDs.isEmpty,
+           lowercasedIgnoredBundleIDs.contains(bundleID.lowercased()) {
+            isFrontmostAppIgnored = true
+            return
+        }
+        if let bundlePath, !normalizedIgnoredBundlePaths.isEmpty,
+           normalizedIgnoredBundlePaths.contains(where: { bundlePath == $0.exact || bundlePath.hasPrefix($0.prefix) }) {
+            isFrontmostAppIgnored = true
+            return
+        }
+        isFrontmostAppIgnored = false
+    }
+
+    private func refreshFrontmostAppIgnoredState() {
+        guard !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty else {
+            isFrontmostAppIgnored = false
+            return
+        }
+        updateFrontmostAppIgnoredState(for: NSWorkspace.shared.frontmostApplication)
+    }
+
+    private func updateFrontmostAppIgnoredState(for app: NSRunningApplication?) {
+        guard !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty else {
+            isFrontmostAppIgnored = false
+            return
+        }
+        updateFrontmostAppIgnoredState(
+            bundleID: app?.bundleIdentifier,
+            bundlePath: app?.bundleURL?.path
+        )
+    }
+
     private func processNSEvent(_ event: NSEvent) {
         guard !IsSecureEventInputEnabled() else { return }
-        if !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty {
-            let frontApp = NSWorkspace.shared.frontmostApplication
-            if let bundleID = frontApp?.bundleIdentifier,
-               !lowercasedIgnoredBundleIDs.isEmpty,
-               lowercasedIgnoredBundleIDs.contains(bundleID.lowercased()) {
-                return
-            }
-            if let bundlePath = frontApp?.bundleURL?.path,
-               !normalizedIgnoredBundlePaths.isEmpty,
-               normalizedIgnoredBundlePaths.contains(where: { bundlePath == $0.exact || bundlePath.hasPrefix($0.prefix) }) {
-                return
-            }
+        if isFrontmostAppIgnored {
+            return
         }
         if shouldIgnoreEvent?(event) == true {
             return

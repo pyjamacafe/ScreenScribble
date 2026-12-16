@@ -69,7 +69,8 @@ final class FocusGeometryTests: XCTestCase {
 
         // Must never trigger full-screen offscreen FBO rendering (OBS ScreenCaptureKit bottleneck)
         XCTAssertFalse(spotlight.allowsGroupOpacity)
-        XCTAssertEqual(spotlight.opacity, 1.0, accuracy: 0.0001)
+        XCTAssertTrue((spotlight.sublayers ?? []).isEmpty)
+        XCTAssertEqual(spotlight.opacity, Float(0.62), accuracy: 0.0001)
         XCTAssertFalse(spotlight.isHidden)
         XCTAssertEqual(spotlight.currentTileFrame.width, (120 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
 
@@ -88,14 +89,23 @@ final class FocusGeometryTests: XCTestCase {
         XCTAssertLessThan(jumpDirtyArea, area(bounds) * 0.20)
         spotlight.displayIfNeeded()
 
-        // Resizing while stationary expands cutout cleanly
+        // Resizing while stationary expands cutout cleanly and updates GPU opacity
         spotlight.updateAppearance(radius: 180, dimOpacity: 0.50, scale: 2.0)
         XCTAssertEqual(spotlight.currentTileFrame.width, (180 + FocusSpotlightLayer.solidRimPadding) * 2, accuracy: 0.01)
         XCTAssertFalse(spotlight.allowsGroupOpacity)
-        XCTAssertEqual(spotlight.opacity, 1.0, accuracy: 0.0001)
+        XCTAssertTrue((spotlight.sublayers ?? []).isEmpty)
+        XCTAssertEqual(spotlight.opacity, Float(0.50), accuracy: 0.0001)
+        spotlight.displayIfNeeded()
+
+        // Changing ONLY dimOpacity modulates GPU layer.opacity with zero CPU backing-store invalidation
+        spotlight.updateAppearance(radius: 180, dimOpacity: 0.85, scale: 2.0)
+        XCTAssertFalse(spotlight.allowsGroupOpacity)
+        XCTAssertTrue((spotlight.sublayers ?? []).isEmpty)
+        XCTAssertEqual(spotlight.opacity, Float(0.85), accuracy: 0.0001)
+        XCTAssertTrue(spotlight.lastInvalidatedRects.isEmpty)
 
         // Deactivating releases backing-store VRAM cleanly
-        spotlight.setActive(false, center: .zero, radius: 180, dimOpacity: 0.50, scale: 2.0)
+        spotlight.setActive(false, center: .zero, radius: 180, dimOpacity: 0.85, scale: 2.0)
         XCTAssertTrue(spotlight.isHidden)
         XCTAssertNil(spotlight.contents)
     }

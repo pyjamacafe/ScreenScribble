@@ -1657,11 +1657,13 @@ private struct KeystrokesSettingsPane: View {
         .onDisappear {
             stopRecordingIgnoredKeystroke()
         }
-        .task {
+        .task(id: keystrokeMonitor.hasPermission) {
+            guard !keystrokeMonitor.hasPermission else { return }
             // While this Settings tab is open and awaiting permission, re-check every 1.5s
             // so the badge flips to granted automatically (cancelled on disappear -> 0% idle CPU).
             while !Task.isCancelled && !keystrokeMonitor.hasPermission {
                 try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled, !keystrokeMonitor.hasPermission else { break }
                 keystrokeMonitor.refreshPermissionStatus()
             }
         }
@@ -1845,45 +1847,30 @@ private struct CameraConfigTabButton: View {
 
 private struct CameraCaptionPillPreview: NSViewRepresentable {
     let style: CameraCaptionStyle
-    let videoWidth: CGFloat
-    let edgeStyle: CameraEdgeStyle
+    let previewLayout: CameraCaptionLayout
 
     func makeNSView(context: Context) -> CameraCaptionPillView {
         CameraCaptionPillView(frame: .zero)
     }
 
     func updateNSView(_ nsView: CameraCaptionPillView, context: Context) {
-        let layout = style.measuredLayout(forVideoWidth: videoWidth, edgeStyle: edgeStyle)
-        nsView.update(style: style, layout: layout)
+        nsView.update(style: style, layout: previewLayout)
     }
 }
 
 private struct CameraSettingsPane: View {
-    private static let installedFontFamilies: [String] = {
-        NSFontManager.shared.availableFontFamilies
-            .filter { !$0.isEmpty && !$0.hasPrefix(".") }
-            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }()
-
     @Bindable var state: SessionState
     @Bindable var cameraCaptureManager: CameraCaptureManager
     var onOpenPermissionsTab: () -> Void = {}
 
     @State private var activeSubTab: CameraPaneTab = .overview
     @State private var selectedOrientation: CameraOrientation = .landscape
-    @Namespace private var tabGlassNamespace
 
     private var resolvedSubTab: CameraPaneTab {
         if case .camera(let id) = activeSubTab, state.isCameraSelected(id) {
             return .camera(id)
         }
         return .overview
-    }
-
-    private func updateProfile(for id: String, _ mutate: (inout CameraDeviceProfile) -> Void) {
-        var updated = state.profile(for: id)
-        mutate(&updated)
-        state.setProfile(updated, for: id)
     }
 
     private func disconnectCamera(_ cameraID: String) {
@@ -1902,32 +1889,42 @@ private struct CameraSettingsPane: View {
         }
     }
 
-    private func statusDotColor(for cameraID: String, isConnected: Bool) -> Color {
-        guard isConnected else { return .secondary.opacity(0.45) }
-        guard state.isCameraEnabled(cameraID) else { return .orange }
-        if state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID) {
-            return .green
-        }
-        return .teal
-    }
-
     var body: some View {
-        let devices = cameraCaptureManager.availableDevices
-        let deviceByID = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
         let currentTab = resolvedSubTab
 
         VStack(spacing: 0) {
-            cameraTabStrip(devices: devices, deviceByID: deviceByID, currentTab: currentTab)
+            CameraTabStripView(
+                state: state,
+                cameraCaptureManager: cameraCaptureManager,
+                currentTab: currentTab,
+                onSelectTab: { tab in
+                    if case .camera(let cameraID) = tab {
+                        state.editingCameraID = cameraID
+                    }
+                    activeSubTab = tab
+                }
+            )
 
             Form {
                 switch currentTab {
                 case .overview:
-                    overviewSections(devices: devices, deviceByID: deviceByID)
+                    CameraOverviewSectionsView(
+                        state: state,
+                        cameraCaptureManager: cameraCaptureManager,
+                        onOpenPermissionsTab: onOpenPermissionsTab,
+                        onConfigureCamera: { cameraID in
+                            state.editingCameraID = cameraID
+                            activeSubTab = .camera(cameraID)
+                        },
+                        onDisconnectCamera: disconnectCamera
+                    )
                 case .camera(let cameraID):
-                    cameraConfigSections(
+                    CameraConfigSectionsView(
+                        state: state,
+                        cameraCaptureManager: cameraCaptureManager,
                         cameraID: cameraID,
-                        liveDevice: deviceByID[cameraID],
-                        connectedDevices: devices
+                        selectedOrientation: $selectedOrientation,
+                        onDisconnectCamera: disconnectCamera
                     )
                 }
             }
@@ -1950,12 +1947,28 @@ private struct CameraSettingsPane: View {
             }
         }
     }
+}
 
-    private func cameraTabStrip(
-        devices: [CameraDeviceInfo],
-        deviceByID: [String: CameraDeviceInfo],
-        currentTab: CameraPaneTab
-    ) -> some View {
+private struct CameraTabStripView: View {
+    @Bindable var state: SessionState
+    @Bindable var cameraCaptureManager: CameraCaptureManager
+    let currentTab: CameraPaneTab
+    let onSelectTab: (CameraPaneTab) -> Void
+    @Namespace private var tabGlassNamespace
+
+    private func statusDotColor(for cameraID: String, isConnected: Bool) -> Color {
+        guard isConnected else { return .secondary.opacity(0.45) }
+        guard state.isCameraEnabled(cameraID) else { return .orange }
+        if state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID) {
+            return .green
+        }
+        return .teal
+    }
+
+    var body: some View {
+        let devices = cameraCaptureManager.availableDevices
+        let deviceByID = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
+
         ScrollView(.horizontal, showsIndicators: false) {
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 6) {
@@ -1969,7 +1982,7 @@ private struct CameraSettingsPane: View {
                         isSelected: currentTab == .overview,
                         helpText: "Manage active/connected and available cameras"
                     ) {
-                        activeSubTab = .overview
+                        onSelectTab(.overview)
                     }
 
                     if !state.selectedCameraIDs.isEmpty {
@@ -2002,8 +2015,7 @@ private struct CameraSettingsPane: View {
                                 isSelected: currentTab == .camera(cameraID),
                                 helpText: "\(statusText) · Layer #\(layerIndex) (lower stays on top)"
                             ) {
-                                state.editingCameraID = cameraID
-                                activeSubTab = .camera(cameraID)
+                                onSelectTab(.camera(cameraID))
                             }
                         }
                     }
@@ -2013,12 +2025,24 @@ private struct CameraSettingsPane: View {
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func overviewSections(
-        devices: [CameraDeviceInfo],
-        deviceByID: [String: CameraDeviceInfo]
-    ) -> some View {
+private struct CameraOverviewSectionsView: View {
+    @Bindable var state: SessionState
+    @Bindable var cameraCaptureManager: CameraCaptureManager
+    let onOpenPermissionsTab: () -> Void
+    let onConfigureCamera: (String) -> Void
+    let onDisconnectCamera: (String) -> Void
+
+    private func updateProfile(for id: String, _ mutate: (inout CameraDeviceProfile) -> Void) {
+        var updated = state.profile(for: id)
+        mutate(&updated)
+        state.setProfile(updated, for: id)
+    }
+
+    var body: some View {
+        let devices = cameraCaptureManager.availableDevices
+        let deviceByID = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
         let selectedIDs = state.selectedCameraIDs
         let unselectedDevices = devices.filter { !state.isCameraSelected($0.id) }
 
@@ -2150,14 +2174,14 @@ private struct CameraSettingsPane: View {
                                         .fontWeight(.medium)
                                         .lineLimit(1)
                                     if live?.isExternal == true {
-                                        cameraStatusPill("External", tint: .secondary)
+                                        CameraStatusPill(text: "External", tint: .secondary)
                                     }
                                     if !isConnected {
-                                        cameraStatusPill("Offline", tint: .secondary)
+                                        CameraStatusPill(text: "Offline", tint: .secondary)
                                     } else if isLiveCapturing {
-                                        cameraStatusPill("Live", tint: .green)
+                                        CameraStatusPill(text: "Live", tint: .green)
                                     } else if !isEnabled {
-                                        cameraStatusPill("Hidden", tint: .orange)
+                                        CameraStatusPill(text: "Hidden", tint: .orange)
                                     }
                                 }
                                 let captionNote = deviceProfile.caption.hasVisibleText ? " · “\(deviceProfile.caption.trimmedText)”" : ""
@@ -2202,14 +2226,13 @@ private struct CameraSettingsPane: View {
                         .help(isEnabled ? "Hide overlay (stays in menu bar & tabs)" : "Show overlay when Camera Overlays are active")
 
                         Button("Configure") {
-                            state.editingCameraID = cameraID
-                            activeSubTab = .camera(cameraID)
+                            onConfigureCamera(cameraID)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
                         Button {
-                            disconnectCamera(cameraID)
+                            onDisconnectCamera(cameraID)
                         } label: {
                             Image(systemName: "minus.circle")
                                 .font(.system(size: 14))
@@ -2244,7 +2267,7 @@ private struct CameraSettingsPane: View {
                                 Text(device.name)
                                     .lineLimit(1)
                                 if device.isExternal {
-                                    cameraStatusPill("External", tint: .secondary)
+                                    CameraStatusPill(text: "External", tint: .secondary)
                                 }
                             }
                             Text("Available — not connected and hidden from menu bar")
@@ -2283,13 +2306,42 @@ private struct CameraSettingsPane: View {
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func cameraConfigSections(
-        cameraID: String,
-        liveDevice: CameraDeviceInfo?,
-        connectedDevices: [CameraDeviceInfo]
-    ) -> some View {
+private struct CameraConfigSectionsView: View {
+    @Bindable var state: SessionState
+    @Bindable var cameraCaptureManager: CameraCaptureManager
+    let cameraID: String
+    @Binding var selectedOrientation: CameraOrientation
+    let onDisconnectCamera: (String) -> Void
+
+    var body: some View {
+        CameraHeaderSettingsSection(
+            state: state,
+            cameraCaptureManager: cameraCaptureManager,
+            cameraID: cameraID,
+            onDisconnectCamera: onDisconnectCamera
+        )
+        CameraFramingSettingsSection(
+            state: state,
+            cameraID: cameraID,
+            selectedOrientation: $selectedOrientation
+        )
+        CameraCaptionSettingsSection(state: state, cameraID: cameraID)
+        CameraEdgeStyleSettingsSection(state: state, cameraID: cameraID)
+        CameraPositionHoverSettingsSection(state: state, cameraID: cameraID)
+    }
+}
+
+private struct CameraHeaderSettingsSection: View {
+    @Bindable var state: SessionState
+    @Bindable var cameraCaptureManager: CameraCaptureManager
+    let cameraID: String
+    let onDisconnectCamera: (String) -> Void
+
+    var body: some View {
+        let connectedDevices = cameraCaptureManager.availableDevices
+        let liveDevice = connectedDevices.first(where: { $0.id == cameraID })
         let profile = state.profile(for: cameraID)
         let cameraName = state.displayName(forCameraID: cameraID, connectedDevices: connectedDevices)
         let isConnected = (liveDevice != nil)
@@ -2297,9 +2349,6 @@ private struct CameraSettingsPane: View {
         let isLiveCapturing = isConnected && isEnabled && state.showCameraOverlay && cameraCaptureManager.activeDeviceIDs.contains(cameraID)
         let symbol = liveDevice?.symbolName ?? CameraDeviceInfo.symbolName(forName: cameraName, isExternal: false)
         let badgeColor: Color = !isConnected ? .secondary : (isLiveCapturing ? .green : (isEnabled ? .teal : .orange))
-        let orientation: CameraOrientation = profile.aspectRatio == .ratio1x1
-            ? selectedOrientation
-            : profile.aspectRatio.orientation
         let videoSize = profile.videoSize
         let totalSize = profile.overlaySize
         let statusLine: String = {
@@ -2326,12 +2375,12 @@ private struct CameraSettingsPane: View {
                             .font(.system(size: 13.5, weight: .semibold))
                             .lineLimit(1)
                         if liveDevice?.isExternal == true {
-                            cameraStatusPill("External", tint: .secondary)
+                            CameraStatusPill(text: "External", tint: .secondary)
                         }
                         if !isConnected {
-                            cameraStatusPill("Offline", tint: .secondary)
+                            CameraStatusPill(text: "Offline", tint: .secondary)
                         } else if isLiveCapturing {
-                            cameraStatusPill("Live", tint: .green)
+                            CameraStatusPill(text: "Live", tint: .green)
                         }
                     }
                     Text(statusLine)
@@ -2362,7 +2411,7 @@ private struct CameraSettingsPane: View {
                 .help("Reset framing, caption, edge style, and position to defaults")
 
                 Button(role: .destructive) {
-                    disconnectCamera(cameraID)
+                    onDisconnectCamera(cameraID)
                 } label: {
                     Label("Disconnect", systemImage: "minus.circle")
                 }
@@ -2371,13 +2420,32 @@ private struct CameraSettingsPane: View {
                 .help("Disconnect and move back to Available Cameras")
             }
         }
+    }
+}
+
+private struct CameraFramingSettingsSection: View {
+    @Bindable var state: SessionState
+    let cameraID: String
+    @Binding var selectedOrientation: CameraOrientation
+
+    private func updateProfile(_ mutate: (inout CameraDeviceProfile) -> Void) {
+        var updated = state.profile(for: cameraID)
+        mutate(&updated)
+        state.setProfile(updated, for: cameraID)
+    }
+
+    var body: some View {
+        let profile = state.profile(for: cameraID)
+        let orientation: CameraOrientation = profile.aspectRatio == .ratio1x1
+            ? selectedOrientation
+            : profile.aspectRatio.orientation
 
         Section("Framing & Shape") {
             Picker(selection: Binding(
                 get: { orientation },
                 set: { newOrientation in
                     selectedOrientation = newOrientation
-                    updateProfile(for: cameraID) { updated in
+                    updateProfile { updated in
                         updated.aspectRatio = updated.aspectRatio.flipped(to: newOrientation)
                     }
                 }
@@ -2397,7 +2465,7 @@ private struct CameraSettingsPane: View {
                     if newValue != .ratio1x1 {
                         selectedOrientation = newValue.orientation
                     }
-                    updateProfile(for: cameraID) { $0.aspectRatio = newValue }
+                    updateProfile { $0.aspectRatio = newValue }
                 }
             )) {
                 ForEach(CameraAspectRatio.cases(for: orientation)) { ratio in
@@ -2411,7 +2479,7 @@ private struct CameraSettingsPane: View {
 
             Picker(selection: Binding(
                 get: { profile.shape },
-                set: { newValue in updateProfile(for: cameraID) { $0.shape = newValue } }
+                set: { newValue in updateProfile { $0.shape = newValue } }
             )) {
                 ForEach(CameraShape.allCases) { shape in
                     Text(shape.title).tag(shape)
@@ -2426,7 +2494,7 @@ private struct CameraSettingsPane: View {
                 Slider(
                     value: Binding(
                         get: { Double(profile.width) },
-                        set: { newValue in updateProfile(for: cameraID) { $0.width = CGFloat(newValue) } }
+                        set: { newValue in updateProfile { $0.width = CGFloat(newValue) } }
                     ),
                     in: Double(CameraDeviceProfile.widthRange.lowerBound)...Double(CameraDeviceProfile.widthRange.upperBound),
                     step: 4
@@ -2442,7 +2510,7 @@ private struct CameraSettingsPane: View {
                 Slider(
                     value: Binding(
                         get: { profile.zoom },
-                        set: { newValue in updateProfile(for: cameraID) { $0.zoom = newValue } }
+                        set: { newValue in updateProfile { $0.zoom = newValue } }
                     ),
                     in: CameraDeviceProfile.zoomRange,
                     step: 0.05
@@ -2455,7 +2523,7 @@ private struct CameraSettingsPane: View {
 
             Toggle(isOn: Binding(
                 get: { profile.isMirrored },
-                set: { newValue in updateProfile(for: cameraID) { $0.isMirrored = newValue } }
+                set: { newValue in updateProfile { $0.isMirrored = newValue } }
             )) {
                 SettingsRowLabel(
                     title: "Mirror Horizontally",
@@ -2465,6 +2533,21 @@ private struct CameraSettingsPane: View {
                 )
             }
         }
+    }
+}
+
+private struct CameraCaptionSettingsSection: View {
+    @Bindable var state: SessionState
+    let cameraID: String
+
+    private func updateProfile(_ mutate: (inout CameraDeviceProfile) -> Void) {
+        var updated = state.profile(for: cameraID)
+        mutate(&updated)
+        state.setProfile(updated, for: cameraID)
+    }
+
+    var body: some View {
+        let profile = state.profile(for: cameraID)
 
         Section("Caption Text") {
             HStack(spacing: 8) {
@@ -2483,7 +2566,7 @@ private struct CameraSettingsPane: View {
                                 let bounded = newValue.count > CameraCaptionStyle.maxTextLength
                                     ? String(newValue.prefix(CameraCaptionStyle.maxTextLength))
                                     : newValue
-                                updateProfile(for: cameraID) { $0.caption.text = bounded }
+                                updateProfile { $0.caption.text = bounded }
                             }
                         )
                     )
@@ -2492,7 +2575,7 @@ private struct CameraSettingsPane: View {
 
                     if !profile.caption.text.isEmpty {
                         Button {
-                            updateProfile(for: cameraID) { $0.caption.text = "" }
+                            updateProfile { $0.caption.text = "" }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -2503,54 +2586,38 @@ private struct CameraSettingsPane: View {
                 }
             }
 
-            Picker(selection: Binding(
-                get: { profile.caption.fontFamily },
-                set: { newFamily in updateProfile(for: cameraID) { $0.caption.fontFamily = newFamily } }
-            )) {
-                ForEach(CameraCaptionFontPreset.allCases) { preset in
-                    Text(preset.title).tag(preset.rawValue)
+            CameraCaptionFontPicker(
+                selectedFontFamily: profile.caption.fontFamily,
+                onSelectFontFamily: { newFamily in
+                    updateProfile { $0.caption.fontFamily = newFamily }
                 }
-                if !Self.installedFontFamilies.isEmpty {
-                    Divider()
-                    ForEach(Self.installedFontFamilies, id: \.self) { family in
-                        Text(family).tag(family)
-                    }
-                }
-                if !profile.caption.fontFamily.isEmpty,
-                   CameraCaptionFontPreset(rawValue: profile.caption.fontFamily) == nil,
-                   !Self.installedFontFamilies.contains(profile.caption.fontFamily) {
-                    Divider()
-                    Text(profile.caption.fontFamily).tag(profile.caption.fontFamily)
-                }
-            } label: {
-                SettingsRowLabel(title: "Font", symbol: "textformat", color: .indigo)
-            }
+            )
 
             HStack {
                 SettingsRowLabel(title: "Style", symbol: "character.textbox", color: .purple)
                 Spacer()
                 GlassEffectContainer(spacing: 6) {
                     HStack(spacing: 6) {
-                        captionFormatToggle(
+                        CameraCaptionFormatToggle(
                             symbol: "bold",
                             help: "Bold",
                             isOn: profile.caption.isBold
                         ) {
-                            updateProfile(for: cameraID) { $0.caption.isBold.toggle() }
+                            updateProfile { $0.caption.isBold.toggle() }
                         }
-                        captionFormatToggle(
+                        CameraCaptionFormatToggle(
                             symbol: "italic",
                             help: "Italic",
                             isOn: profile.caption.isItalic
                         ) {
-                            updateProfile(for: cameraID) { $0.caption.isItalic.toggle() }
+                            updateProfile { $0.caption.isItalic.toggle() }
                         }
-                        captionFormatToggle(
+                        CameraCaptionFormatToggle(
                             symbol: "underline",
                             help: "Underline",
                             isOn: profile.caption.isUnderlined
                         ) {
-                            updateProfile(for: cameraID) { $0.caption.isUnderlined.toggle() }
+                            updateProfile { $0.caption.isUnderlined.toggle() }
                         }
                     }
                 }
@@ -2561,7 +2628,7 @@ private struct CameraSettingsPane: View {
                 Slider(
                     value: Binding(
                         get: { Double(profile.caption.fontSize) },
-                        set: { newSize in updateProfile(for: cameraID) { $0.caption.fontSize = CGFloat(newSize) } }
+                        set: { newSize in updateProfile { $0.caption.fontSize = CGFloat(newSize) } }
                     ),
                     in: Double(CameraCaptionStyle.fontSizeRange.lowerBound)...Double(CameraCaptionStyle.fontSizeRange.upperBound),
                     step: 1
@@ -2590,8 +2657,7 @@ private struct CameraSettingsPane: View {
                             )
                         CameraCaptionPillPreview(
                             style: profile.caption,
-                            videoWidth: previewMaxWidth,
-                            edgeStyle: profile.edgeStyle
+                            previewLayout: previewLayout
                         )
                         .frame(width: previewLayout.pillSize.width, height: previewLayout.pillSize.height)
                         .padding(.vertical, 10)
@@ -2605,11 +2671,62 @@ private struct CameraSettingsPane: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+private struct CameraCaptionFontPicker: View {
+    private static let installedFontFamilies: [String] = {
+        NSFontManager.shared.availableFontFamilies
+            .filter { !$0.isEmpty && !$0.hasPrefix(".") }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }()
+
+    let selectedFontFamily: String
+    let onSelectFontFamily: (String) -> Void
+
+    var body: some View {
+        Picker(selection: Binding(
+            get: { selectedFontFamily },
+            set: { onSelectFontFamily($0) }
+        )) {
+            ForEach(CameraCaptionFontPreset.allCases) { preset in
+                Text(preset.title).tag(preset.rawValue)
+            }
+            if !Self.installedFontFamilies.isEmpty {
+                Divider()
+                ForEach(Self.installedFontFamilies, id: \.self) { family in
+                    Text(family).tag(family)
+                }
+            }
+            if !selectedFontFamily.isEmpty,
+               CameraCaptionFontPreset(rawValue: selectedFontFamily) == nil,
+               !Self.installedFontFamilies.contains(selectedFontFamily) {
+                Divider()
+                Text(selectedFontFamily).tag(selectedFontFamily)
+            }
+        } label: {
+            SettingsRowLabel(title: "Font", symbol: "textformat", color: .indigo)
+        }
+    }
+}
+
+private struct CameraEdgeStyleSettingsSection: View {
+    @Bindable var state: SessionState
+    let cameraID: String
+
+    private func updateProfile(_ mutate: (inout CameraDeviceProfile) -> Void) {
+        var updated = state.profile(for: cameraID)
+        mutate(&updated)
+        state.setProfile(updated, for: cameraID)
+    }
+
+    var body: some View {
+        let profile = state.profile(for: cameraID)
 
         Section("Edge Style") {
             Picker(selection: Binding(
                 get: { profile.edgeStyle },
-                set: { newValue in updateProfile(for: cameraID) { $0.edgeStyle = newValue } }
+                set: { newValue in updateProfile { $0.edgeStyle = newValue } }
             )) {
                 ForEach(CameraEdgeStyle.allCases) { style in
                     Text(style.title).tag(style)
@@ -2629,7 +2746,7 @@ private struct CameraSettingsPane: View {
                     Slider(
                         value: Binding(
                             get: { profile.edgeFeatherAmount },
-                            set: { newValue in updateProfile(for: cameraID) { $0.edgeFeatherAmount = newValue } }
+                            set: { newValue in updateProfile { $0.edgeFeatherAmount = newValue } }
                         ),
                         in: CameraDeviceProfile.edgeFeatherRange,
                         step: 0.01
@@ -2647,7 +2764,7 @@ private struct CameraSettingsPane: View {
                     Slider(
                         value: Binding(
                             get: { Double(profile.cornerRadius) },
-                            set: { newValue in updateProfile(for: cameraID) { $0.cornerRadius = CGFloat(newValue) } }
+                            set: { newValue in updateProfile { $0.cornerRadius = CGFloat(newValue) } }
                         ),
                         in: Double(CameraDeviceProfile.cornerRadiusRange.lowerBound)...Double(CameraDeviceProfile.cornerRadiusRange.upperBound),
                         step: 2
@@ -2665,7 +2782,7 @@ private struct CameraSettingsPane: View {
                     Slider(
                         value: Binding(
                             get: { Double(profile.borderWidth) },
-                            set: { newValue in updateProfile(for: cameraID) { $0.borderWidth = CGFloat(newValue) } }
+                            set: { newValue in updateProfile { $0.borderWidth = CGFloat(newValue) } }
                         ),
                         in: Double(CameraDeviceProfile.borderWidthRange.lowerBound)...Double(CameraDeviceProfile.borderWidthRange.upperBound),
                         step: 0.5
@@ -2677,6 +2794,21 @@ private struct CameraSettingsPane: View {
                 }
             }
         }
+    }
+}
+
+private struct CameraPositionHoverSettingsSection: View {
+    @Bindable var state: SessionState
+    let cameraID: String
+
+    private func updateProfile(_ mutate: (inout CameraDeviceProfile) -> Void) {
+        var updated = state.profile(for: cameraID)
+        mutate(&updated)
+        state.setProfile(updated, for: cameraID)
+    }
+
+    var body: some View {
+        let profile = state.profile(for: cameraID)
 
         Section("Position & Cursor Hover") {
             HStack {
@@ -2702,7 +2834,7 @@ private struct CameraSettingsPane: View {
             Stepper(
                 value: Binding(
                     get: { profile.layerIndex },
-                    set: { newValue in updateProfile(for: cameraID) { $0.layerIndex = newValue } }
+                    set: { newValue in updateProfile { $0.layerIndex = newValue } }
                 ),
                 in: CameraDeviceProfile.layerIndexRange
             ) {
@@ -2723,7 +2855,7 @@ private struct CameraSettingsPane: View {
 
             Toggle(isOn: Binding(
                 get: { profile.startTucked },
-                set: { newValue in updateProfile(for: cameraID) { $0.startTucked = newValue } }
+                set: { newValue in updateProfile { $0.startTucked = newValue } }
             )) {
                 SettingsRowLabel(
                     title: "Start Tucked to Edge",
@@ -2735,7 +2867,7 @@ private struct CameraSettingsPane: View {
 
             Toggle(isOn: Binding(
                 get: { profile.optionDoubleClickFullScreen },
-                set: { newValue in updateProfile(for: cameraID) { $0.optionDoubleClickFullScreen = newValue } }
+                set: { newValue in updateProfile { $0.optionDoubleClickFullScreen = newValue } }
             )) {
                 SettingsRowLabel(
                     title: "Option + Double-Click for Full Screen",
@@ -2747,7 +2879,7 @@ private struct CameraSettingsPane: View {
 
             Toggle(isOn: Binding(
                 get: { profile.shiftOptionClickToTuck },
-                set: { newValue in updateProfile(for: cameraID) { $0.shiftOptionClickToTuck = newValue } }
+                set: { newValue in updateProfile { $0.shiftOptionClickToTuck = newValue } }
             )) {
                 SettingsRowLabel(
                     title: "Shift + Option + Click to Tuck",
@@ -2763,7 +2895,7 @@ private struct CameraSettingsPane: View {
 
             Picker(selection: Binding(
                 get: { profile.hoverBehavior },
-                set: { newValue in updateProfile(for: cameraID) { $0.hoverBehavior = newValue } }
+                set: { newValue in updateProfile { $0.hoverBehavior = newValue } }
             )) {
                 ForEach(CameraHoverBehavior.allCases) { behavior in
                     Text(behavior.title).tag(behavior)
@@ -2783,7 +2915,7 @@ private struct CameraSettingsPane: View {
                     Slider(
                         value: Binding(
                             get: { profile.hoverOpacity },
-                            set: { newValue in updateProfile(for: cameraID) { $0.hoverOpacity = newValue } }
+                            set: { newValue in updateProfile { $0.hoverOpacity = newValue } }
                         ),
                         in: CameraDeviceProfile.hoverOpacityRange,
                         step: 0.01
@@ -2796,8 +2928,13 @@ private struct CameraSettingsPane: View {
             }
         }
     }
+}
 
-    private func cameraStatusPill(_ text: String, tint: Color) -> some View {
+private struct CameraStatusPill: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
         Text(text)
             .font(.caption2.weight(.medium))
             .foregroundStyle(tint)
@@ -2805,13 +2942,15 @@ private struct CameraSettingsPane: View {
             .padding(.vertical, 1)
             .background(tint.opacity(0.14), in: Capsule())
     }
+}
 
-    private func captionFormatToggle(
-        symbol: String,
-        help: String,
-        isOn: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
+private struct CameraCaptionFormatToggle: View {
+    let symbol: String
+    let help: String
+    let isOn: Bool
+    let action: () -> Void
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))

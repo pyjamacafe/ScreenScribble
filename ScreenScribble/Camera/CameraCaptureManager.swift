@@ -153,6 +153,11 @@ private final class CaptureSessionController: @unchecked Sendable {
 
     private static func resolveDevice(id: String) -> AVCaptureDevice? {
         guard !id.isEmpty else { return nil }
+        if let direct = AVCaptureDevice(uniqueID: id),
+           direct.hasMediaType(.video),
+           direct.isConnected {
+            return direct
+        }
         return discoverVideoDevices().first(where: { $0.uniqueID == id })
     }
 
@@ -284,12 +289,16 @@ final class CameraCaptureManager {
     }
 
     func refreshAuthorizationStatus() {
-        authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        guard authorizationStatus != status else { return }
+        authorizationStatus = status
     }
 
     func refreshDevices() {
         let snapshot = CaptureSessionController.discoverVideoDeviceSnapshot()
-        availableDevices = snapshot.devices
+        if availableDevices != snapshot.devices {
+            availableDevices = snapshot.devices
+        }
         cachedDefaultDeviceID = snapshot.defaultID
     }
 
@@ -300,7 +309,9 @@ final class CameraCaptureManager {
                 CaptureSessionController.discoverVideoDeviceSnapshot()
             }.value
             guard !Task.isCancelled, let self else { return }
-            self.availableDevices = snapshot.devices
+            if self.availableDevices != snapshot.devices {
+                self.availableDevices = snapshot.devices
+            }
             self.cachedDefaultDeviceID = snapshot.defaultID
             if reconcileOnCompletion, !self.isSystemSleeping, !self.desiredDeviceIDs.isEmpty {
                 self.refreshAuthorizationStatus()
@@ -375,7 +386,7 @@ final class CameraCaptureManager {
 
         refreshAuthorizationStatus()
         if refreshDeviceList {
-            refreshDevices()
+            refreshDevicesAsync(notify: false)
         }
 
         let desiredSet = Set(desiredDeviceIDs)

@@ -901,16 +901,88 @@ final class VirtualDisplayManager {
 
     // MARK: - CoreGraphics Mode & Display Helpers
 
+    private struct ObserverBox: @unchecked Sendable {
+        let token: NSObjectProtocol
+    }
+
     private func waitForDisplayOnline(_ displayID: CGDirectDisplayID, timeout: Duration) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if Self.onlineDisplayIDs().contains(displayID) {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(100))
-            if Task.isCancelled { return false }
+        await Self.waitForDisplayOnline(displayID, timeout: timeout)
+    }
+
+    nonisolated static func waitForDisplayOnline(
+        _ displayID: CGDirectDisplayID,
+        timeout: Duration,
+        onlineIDsProvider: @escaping @Sendable () -> [CGDirectDisplayID] = { VirtualDisplayManager.onlineDisplayIDs() }
+    ) async -> Bool {
+        if onlineIDsProvider().contains(displayID) {
+            return true
         }
-        return Self.onlineDisplayIDs().contains(displayID)
+
+        final class WaitState: @unchecked Sendable {
+            var continuation: CheckedContinuation<Bool, Never>?
+            var observer: ObserverBox?
+            var timeoutTask: Task<Void, Never>?
+            var finished = false
+        }
+        let stateLock = OSAllocatedUnfairLock(initialState: WaitState())
+
+        let finish: @Sendable (Bool) -> Void = { result in
+            let cleanup = stateLock.withLock { st -> (CheckedContinuation<Bool, Never>?, ObserverBox?, Task<Void, Never>?) in
+                guard !st.finished else { return (nil, nil, nil) }
+                st.finished = true
+                let cont = st.continuation
+                let obs = st.observer
+                let task = st.timeoutTask
+                st.continuation = nil
+                st.observer = nil
+                st.timeoutTask = nil
+                return (cont, obs, task)
+            }
+            if let obs = cleanup.1 {
+                NotificationCenter.default.removeObserver(obs.token)
+            }
+            cleanup.2?.cancel()
+            cleanup.0?.resume(returning: result)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let obsBox = ObserverBox(token: NotificationCenter.default.addObserver(
+                    forName: NSApplication.didChangeScreenParametersNotification,
+                    object: nil,
+                    queue: nil
+                ) { _ in
+                    if onlineIDsProvider().contains(displayID) {
+                        finish(true)
+                    }
+                })
+
+                let timeoutTask = Task {
+                    try? await Task.sleep(for: timeout)
+                    finish(onlineIDsProvider().contains(displayID))
+                }
+
+                let shouldResolveImmediately = stateLock.withLock { st -> Bool in
+                    if st.finished || Task.isCancelled {
+                        return true
+                    }
+                    st.continuation = continuation
+                    st.observer = obsBox
+                    st.timeoutTask = timeoutTask
+                    return false
+                }
+
+                if shouldResolveImmediately {
+                    NotificationCenter.default.removeObserver(obsBox.token)
+                    timeoutTask.cancel()
+                    continuation.resume(returning: !Task.isCancelled && onlineIDsProvider().contains(displayID))
+                } else if onlineIDsProvider().contains(displayID) {
+                    finish(true)
+                }
+            }
+        } onCancel: {
+            finish(false)
+        }
     }
 
     private func applyHiDPIModeAsync(

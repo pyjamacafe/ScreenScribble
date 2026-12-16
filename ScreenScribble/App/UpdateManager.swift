@@ -445,8 +445,8 @@ final class UpdateManager {
 
         let currentVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
         let currentBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
-        let resolvedAdHoc = isAdHocSigned ?? Self.isBundleAdHocSigned()
-        let resolvedCDHash = currentCDHash ?? Self.currentBundleCDHashHex()
+        let resolvedAdHoc = isAdHocSigned ?? Self.cachedBundleSigningIdentity.isAdHocSigned
+        let resolvedCDHash = currentCDHash ?? Self.cachedBundleSigningIdentity.cdHashHex
         let previousVersion = defaults.string(forKey: DefaultsKey.lastLaunchedVersion)
         let previousBuild = defaults.string(forKey: DefaultsKey.lastLaunchedBuild)
         let previousCDHash = defaults.string(forKey: DefaultsKey.lastLaunchedCDHash)
@@ -1050,35 +1050,47 @@ final class UpdateManager {
         return values?.isDirectory == true && values?.isSymbolicLink != true
     }
 
-    nonisolated static func currentBundleCDHashHex(bundleURL: URL = Bundle.main.bundleURL) -> String? {
+    struct BundleSigningIdentity: Equatable, Sendable {
+        let isAdHocSigned: Bool
+        let cdHashHex: String?
+    }
+
+    nonisolated static let cachedBundleSigningIdentity: BundleSigningIdentity = bundleSigningIdentity()
+
+    nonisolated static func bundleSigningIdentity(bundleURL: URL = Bundle.main.bundleURL) -> BundleSigningIdentity {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
               let staticCode else {
-            return nil
+            return BundleSigningIdentity(isAdHocSigned: false, cdHashHex: nil)
         }
         var infoCF: CFDictionary?
         guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-              let info = infoCF as? [String: Any],
-              let unique = info[kSecCodeInfoUnique as String] as? Data,
-              !unique.isEmpty else {
-            return nil
+              let info = infoCF as? [String: Any] else {
+            return BundleSigningIdentity(isAdHocSigned: false, cdHashHex: nil)
         }
-        return unique.map { String(format: "%02x", $0) }.joined()
+        let flagsRaw = (info[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+        let isAdHoc = (flagsRaw & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        let cdHashHex: String?
+        if let unique = info[kSecCodeInfoUnique as String] as? Data, !unique.isEmpty {
+            cdHashHex = unique.map { String(format: "%02x", $0) }.joined()
+        } else {
+            cdHashHex = nil
+        }
+        return BundleSigningIdentity(isAdHocSigned: isAdHoc, cdHashHex: cdHashHex)
+    }
+
+    nonisolated static func currentBundleCDHashHex(bundleURL: URL = Bundle.main.bundleURL) -> String? {
+        if bundleURL == Bundle.main.bundleURL {
+            return cachedBundleSigningIdentity.cdHashHex
+        }
+        return bundleSigningIdentity(bundleURL: bundleURL).cdHashHex
     }
 
     nonisolated static func isBundleAdHocSigned(bundleURL: URL = Bundle.main.bundleURL) -> Bool {
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
-              let staticCode else {
-            return false
+        if bundleURL == Bundle.main.bundleURL {
+            return cachedBundleSigningIdentity.isAdHocSigned
         }
-        var infoCF: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-              let info = infoCF as? [String: Any],
-              let flagsRaw = info[kSecCodeInfoFlags as String] as? UInt32 else {
-            return false
-        }
-        return (flagsRaw & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        return bundleSigningIdentity(bundleURL: bundleURL).isAdHocSigned
     }
 
     private nonisolated static func runProcess(_ executablePath: String, arguments: [String]) async throws {

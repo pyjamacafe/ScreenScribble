@@ -68,20 +68,17 @@ final class FocusSpotlightLayer: CALayer {
 
     private struct CutoutCacheKey: Equatable {
         let radius: CGFloat
-        let alphaByte: Int
         let scale: CGFloat
     }
 
     private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let opaqueDimColor = CGColor(srgbRed: 0.02, green: 0.03, blue: 0.05, alpha: 1.0)
     private static var sharedCutoutKey: CutoutCacheKey?
     private static var sharedCutoutImage: CGImage?
-    private static var sharedDimColor: CGColor?
 
     private var cachedCutoutImage: CGImage?
-    private var cachedDimColor: CGColor?
     private var cachedRadius: CGFloat = 0
     private var cachedScale: CGFloat = 0
-    private var cachedDimAlphaByte: Int = -1
 
     private var appliedCenter: CGPoint = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     private var appliedRadius: CGFloat = 0
@@ -127,13 +124,10 @@ final class FocusSpotlightLayer: CALayer {
     /// Releases the pre-rendered Retina cutout tile from both this layer and the shared multi-display cache.
     func releaseCachedCutoutImage() {
         cachedCutoutImage = nil
-        cachedDimColor = nil
         cachedRadius = 0
         cachedScale = 0
-        cachedDimAlphaByte = -1
         Self.sharedCutoutKey = nil
         Self.sharedCutoutImage = nil
-        Self.sharedDimColor = nil
     }
 
     func setActive(_ active: Bool, center: CGPoint, radius: CGFloat, dimOpacity: Double, scale: CGFloat) {
@@ -149,15 +143,16 @@ final class FocusSpotlightLayer: CALayer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if active {
-            let safeDimOpacity = dimOpacity.isFinite ? dimOpacity : currentDimOpacity
+            let safeDimOpacity = Self.clampedOpacity(dimOpacity.isFinite ? dimOpacity : currentDimOpacity)
             let snappedCenter = CGPoint(x: round(center.x), y: round(center.y))
             let snappedRadius = max(1, round(radius))
             let effectiveScale = max(1, scale)
             currentCenter = center
             currentRadius = radius
             currentDimOpacity = safeDimOpacity
+            opacity = Float(safeDimOpacity)
             contentsScale = effectiveScale
-            rebuildAppearanceIfNeeded(radius: snappedRadius, dimOpacity: safeDimOpacity, scale: effectiveScale)
+            rebuildAppearanceIfNeeded(radius: snappedRadius, scale: effectiveScale)
             appliedCenter = snappedCenter
             appliedRadius = snappedRadius
             appliedBounds = bounds
@@ -177,33 +172,38 @@ final class FocusSpotlightLayer: CALayer {
 
     func updateCursor(to center: CGPoint, radius: CGFloat, dimOpacity: Double, scale: CGFloat) {
         guard isActive, center.x.isFinite, center.y.isFinite, radius.isFinite, scale.isFinite else { return }
-        let safeDimOpacity = dimOpacity.isFinite ? dimOpacity : currentDimOpacity
+        let safeDimOpacity = Self.clampedOpacity(dimOpacity.isFinite ? dimOpacity : currentDimOpacity)
+        let newOpacity = Float(safeDimOpacity)
         let snappedCenter = CGPoint(x: round(center.x), y: round(center.y))
         let snappedRadius = max(1, round(radius))
-        let alphaByte = Self.quantizedAlphaByte(safeDimOpacity)
         let effectiveScale = max(1, scale)
-
-        // Skip redundant commits when nothing visually changed.
-        if !needsFullRedraw,
-           cachedCutoutImage != nil,
-           snappedCenter == appliedCenter,
-           snappedRadius == appliedRadius,
-           bounds == appliedBounds,
-           alphaByte == cachedDimAlphaByte,
-           effectiveScale == cachedScale {
-            return
-        }
 
         let prevCenter = appliedCenter
         let prevRadius = appliedRadius
         let appearanceRequiresFullRedraw = needsFullRedraw
             || cachedCutoutImage == nil
-            || alphaByte != cachedDimAlphaByte
             || effectiveScale != cachedScale
             || bounds != appliedBounds
             || !prevCenter.x.isFinite
             || !prevCenter.y.isFinite
             || prevRadius <= 0
+
+        // Modulate dimOpacity strictly on the GPU via `CALayer.opacity` with zero CPU backing-store redraw.
+        if !appearanceRequiresFullRedraw,
+           snappedCenter == appliedCenter,
+           snappedRadius == appliedRadius {
+            currentCenter = center
+            currentRadius = radius
+            currentDimOpacity = safeDimOpacity
+            if opacity != newOpacity {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                opacity = newOpacity
+                CATransaction.commit()
+            }
+            lastInvalidatedRects = []
+            return
+        }
 
         currentCenter = center
         currentRadius = radius
@@ -211,10 +211,13 @@ final class FocusSpotlightLayer: CALayer {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if opacity != newOpacity {
+            opacity = newOpacity
+        }
         if contentsScale != effectiveScale {
             contentsScale = effectiveScale
         }
-        rebuildAppearanceIfNeeded(radius: snappedRadius, dimOpacity: safeDimOpacity, scale: effectiveScale)
+        rebuildAppearanceIfNeeded(radius: snappedRadius, scale: effectiveScale)
         appliedCenter = snappedCenter
         appliedRadius = snappedRadius
         appliedBounds = bounds
@@ -263,8 +266,7 @@ final class FocusSpotlightLayer: CALayer {
 
         ctx.saveGState()
         ctx.setBlendMode(.copy)
-        let dimColor = cachedDimColor ?? CGColor(srgbRed: 0.02, green: 0.03, blue: 0.05, alpha: 0.62)
-        ctx.setFillColor(dimColor)
+        ctx.setFillColor(Self.opaqueDimColor)
         ctx.fill(dirty)
 
         let tileRect = currentTileFrame
@@ -318,40 +320,34 @@ final class FocusSpotlightLayer: CALayer {
         )
     }
 
-    private static func quantizedAlphaByte(_ dimOpacity: Double) -> Int {
+    private static func clampedOpacity(_ dimOpacity: Double) -> Double {
         let sanitized = dimOpacity.isFinite ? dimOpacity : 0.62
-        return Int((min(max(sanitized, 0.0), 1.0) * 255.0).rounded())
+        return min(max(sanitized, 0.0), 1.0)
     }
 
-    /// Rebuilds the cached cutout `CGImage` & dim color ONLY when radius, dimOpacity, or backing scale changes
-    /// (never during cursor movement). Quantizes alpha to an exact 8-bit byte so background and tile match bit-for-bit.
-    private func rebuildAppearanceIfNeeded(radius: CGFloat, dimOpacity: Double, scale: CGFloat) {
+    /// Rebuilds the cached cutout `CGImage` ONLY when radius or backing scale changes
+    /// (never during cursor movement or `dimOpacity` slider changes).
+    /// Bakes the tile and backing store at alpha `1.0` so `dimOpacity` modulates strictly via `CALayer.opacity`.
+    private func rebuildAppearanceIfNeeded(radius: CGFloat, scale: CGFloat) {
         guard radius.isFinite, scale.isFinite else { return }
         let snappedRadius = max(1, round(radius))
         let effectiveScale = max(1, scale)
-        let alphaByte = Self.quantizedAlphaByte(dimOpacity)
         guard snappedRadius != cachedRadius
             || effectiveScale != cachedScale
-            || alphaByte != cachedDimAlphaByte
             || cachedCutoutImage == nil else {
             return
         }
 
-        let cacheKey = CutoutCacheKey(radius: snappedRadius, alphaByte: alphaByte, scale: effectiveScale)
+        let cacheKey = CutoutCacheKey(radius: snappedRadius, scale: effectiveScale)
         if Self.sharedCutoutKey == cacheKey,
-           let sharedImage = Self.sharedCutoutImage,
-           let sharedDim = Self.sharedDimColor {
+           let sharedImage = Self.sharedCutoutImage {
             cachedCutoutImage = sharedImage
-            cachedDimColor = sharedDim
             cachedRadius = snappedRadius
             cachedScale = effectiveScale
-            cachedDimAlphaByte = alphaByte
             return
         }
 
-        let alpha = CGFloat(alphaByte) / 255.0
-        let dimColor = CGColor(srgbRed: 0.02, green: 0.03, blue: 0.05, alpha: alpha)
-        cachedDimColor = dimColor
+        let dimColor = Self.opaqueDimColor
 
         let tileHalf = snappedRadius + Self.solidRimPadding
         let tileSidePt = tileHalf * 2
@@ -360,7 +356,6 @@ final class FocusSpotlightLayer: CALayer {
             cachedCutoutImage = nil
             cachedRadius = 0
             cachedScale = 0
-            cachedDimAlphaByte = -1
             return
         }
         let pixelSide = max(2, Int(rawPixelSide))
@@ -377,7 +372,6 @@ final class FocusSpotlightLayer: CALayer {
             cachedCutoutImage = nil
             cachedRadius = 0
             cachedScale = 0
-            cachedDimAlphaByte = -1
             return
         }
 
@@ -385,13 +379,13 @@ final class FocusSpotlightLayer: CALayer {
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
 
-        // Draw a borderless, softly feathered cutout from alpha 0.0 -> `alpha` in sRGB,
-        // leaving a 4pt uniform outer rim that matches `cachedDimColor` bit-for-bit.
+        // Draw a borderless, softly feathered cutout from alpha 0.0 -> 1.0 in sRGB,
+        // leaving a 4pt uniform outer rim that matches `opaqueDimColor` bit-for-bit.
         let center = CGPoint(x: tileHalf, y: tileHalf)
         let featherWidth = min(14.0, max(4.0, snappedRadius * 0.12))
         let innerStop = max(0.0, (snappedRadius - featherWidth) / snappedRadius)
         let clearColor = CGColor(srgbRed: 0.02, green: 0.03, blue: 0.05, alpha: 0.0)
-        let midColor = CGColor(srgbRed: 0.02, green: 0.03, blue: 0.05, alpha: alpha * 0.5)
+        let midColor = CGColor(srgbRed: 0.02, green: 0.03, blue: 0.05, alpha: 0.5)
         let midStop = (innerStop + 1.0) * 0.5
 
         if let gradient = CGGradient(
@@ -420,17 +414,14 @@ final class FocusSpotlightLayer: CALayer {
             cachedCutoutImage = nil
             cachedRadius = 0
             cachedScale = 0
-            cachedDimAlphaByte = -1
             return
         }
 
         cachedCutoutImage = image
         cachedRadius = snappedRadius
         cachedScale = effectiveScale
-        cachedDimAlphaByte = alphaByte
         Self.sharedCutoutKey = cacheKey
         Self.sharedCutoutImage = image
-        Self.sharedDimColor = dimColor
     }
 
     nonisolated(unsafe) private static let noActions: [String: CAAction] = [

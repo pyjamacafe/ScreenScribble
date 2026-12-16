@@ -301,4 +301,32 @@ struct VirtualDisplayTests {
         #expect(!recTitles.contains("Auto-Hide Menu Bar"))
         #expect(!recTitles.contains("Auto-Hide Dock"))
     }
+
+    @Test func `waitForDisplayOnline resolves via screen parameter notification and times out cleanly`() async {
+        let targetID: CGDirectDisplayID = 777_001
+        let isOnline = OSAllocatedUnfairLock(initialState: false)
+
+        let waitTask = Task {
+            await VirtualDisplayManager.waitForDisplayOnline(
+                targetID,
+                timeout: .seconds(2),
+                onlineIDsProvider: {
+                    isOnline.withLock { $0 ? [targetID] : [] }
+                }
+            )
+        }
+
+        try? await Task.sleep(for: .milliseconds(30))
+        isOnline.withLock { $0 = true }
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let resolved = await waitTask.value
+        #expect(resolved == true)
+
+        let timedOut = await VirtualDisplayManager.waitForDisplayOnline(
+            targetID,
+            timeout: .milliseconds(40),
+            onlineIDsProvider: { [] }
+        )
+        #expect(timedOut == false)
+    }
 }

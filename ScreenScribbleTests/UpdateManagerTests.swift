@@ -714,4 +714,29 @@ final class UpdateManagerTests: XCTestCase {
         let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
         XCTAssertEqual(mode, 0o755)
     }
+
+    @MainActor
+    func testCachedBundleSigningIdentityMatchesDirectQueryAndPermissionsManager() {
+        let cached = UpdateManager.cachedBundleSigningIdentity
+        let direct = UpdateManager.bundleSigningIdentity(bundleURL: Bundle.main.bundleURL)
+        XCTAssertEqual(cached, direct)
+        XCTAssertEqual(UpdateManager.isBundleAdHocSigned(), cached.isAdHocSigned)
+        XCTAssertEqual(UpdateManager.currentBundleCDHashHex(), cached.cdHashHex)
+
+        let suiteName = "com.screenscribble.tests.signingCache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let permissions = PermissionsManager(
+            defaults: defaults,
+            statusReader: { _ in .granted }
+        )
+        XCTAssertEqual(permissions.isAdHocSigned, cached.isAdHocSigned)
+
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NonExistent-\(UUID().uuidString).app", isDirectory: true)
+        let missingIdentity = UpdateManager.bundleSigningIdentity(bundleURL: missingURL)
+        XCTAssertFalse(missingIdentity.isAdHocSigned)
+        XCTAssertNil(missingIdentity.cdHashHex)
+    }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import QuartzCore
 import SwiftUI
 import XCTest
 @testable import ScreenScribble
@@ -1702,5 +1703,268 @@ final class StrokeModelTests: XCTestCase {
             6,
             "No runaway mouseExited storm on CanvasPanel across 40 cursor updates: \(hideExitedCounts)"
         )
+    }
+
+    @MainActor
+    func testSharpieVectorGlowSublayersAndCommittedRasterization() {
+        let baseColor = CGColor(srgbRed: 1.0, green: 0.15, blue: 0.22, alpha: 1.0)
+        let points = [CGPoint(x: 50, y: 50), CGPoint(x: 150, y: 80)]
+        let lineWidth: CGFloat = 6.0
+
+        let sharpie = CommittedStroke(
+            kind: .sharpie,
+            points: points,
+            lineWidth: lineWidth,
+            color: baseColor,
+            presetIndex: 1,
+            contentsScale: 2.0
+        )
+        let sharpieLayer = sharpie.layer as? SharpieStrokeLayer
+        XCTAssertNotNil(sharpieLayer)
+        XCTAssertTrue(sharpie.layer.shouldRasterize)
+        XCTAssertEqual(sharpie.layer.rasterizationScale, 2.0, accuracy: 0.001)
+
+        let sublayers = (sharpieLayer?.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
+        XCTAssertEqual(sublayers.count, 4)
+        for sub in sublayers {
+            XCTAssertEqual(sub.shadowOpacity, 0, accuracy: 0.0001)
+        }
+        XCTAssertEqual(sublayers[0].lineWidth, lineWidth * 3.8, accuracy: 0.01)
+        XCTAssertEqual(sublayers[0].strokeColor?.alpha ?? 0, 0.14, accuracy: 0.01)
+        XCTAssertEqual(sublayers[1].lineWidth, lineWidth * 2.3, accuracy: 0.01)
+        XCTAssertEqual(sublayers[1].strokeColor?.alpha ?? 0, 0.34, accuracy: 0.01)
+        XCTAssertEqual(sublayers[2].lineWidth, lineWidth, accuracy: 0.01)
+        XCTAssertEqual(sublayers[2].strokeColor?.alpha ?? 0, 0.92, accuracy: 0.01)
+        XCTAssertEqual(sublayers[3].lineWidth, max(1.8, lineWidth * 0.40), accuracy: 0.01)
+        XCTAssertEqual(sublayers[3].strokeColor?.alpha ?? 0, 0.94, accuracy: 0.01)
+
+        sharpie.updateContentsScale(3.0)
+        XCTAssertEqual(sharpie.layer.contentsScale, 3.0, accuracy: 0.001)
+        XCTAssertEqual(sharpie.layer.rasterizationScale, 3.0, accuracy: 0.001)
+
+        let pen = CommittedStroke(
+            kind: .pen,
+            points: points,
+            lineWidth: 2.0,
+            color: baseColor,
+            contentsScale: 2.0
+        )
+        XCTAssertFalse(pen.layer.shouldRasterize)
+    }
+
+    @MainActor
+    func testSharpieAndTranslucentPen128PointChunkingAndCommit() {
+        let suiteName = "com.screenscribble.tests.chunking.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+        state.sharpiePersistent = true
+        state.updateBoardPaletteColor(at: 0, color: Color(.sRGB, red: 0.2, green: 0.5, blue: 0.9, opacity: 0.45), for: .whiteboard)
+        state.selectedBoardPaletteIndex = 0
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1400, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // 1. Translucent Pen (> 260 points -> 2 baked chunks + live tail, group opacity = 0.45)
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 20, y: 100), isStylus: false, timestamp: 1.0)
+        for i in 1...270 {
+            canvas.handlePointerDragged(at: CGPoint(x: 20 + CGFloat(i) * 4, y: 100 + CGFloat(i % 7)), isStylus: false, timestamp: 1.0 + Double(i) * 0.008)
+        }
+        XCTAssertEqual(canvas.activePenChunkCountForTesting, 2)
+        XCTAssertTrue(canvas.activePenAllowsGroupOpacityForTesting)
+        XCTAssertEqual(canvas.activePenOpacityForTesting, Float(0.45), accuracy: 0.02)
+
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.0)
+        XCTAssertEqual(canvas.activePenChunkCountForTesting, 0)
+        XCTAssertFalse(canvas.activePenAllowsGroupOpacityForTesting)
+        XCTAssertEqual(canvas.activePenOpacityForTesting, 1.0, accuracy: 0.001)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+        XCTAssertEqual(canvas.boardStrokes[0].points.count, 271)
+
+        // 2. Opaque Pen (> 260 points -> 2 baked chunks, allowsGroupOpacity = false, opacity = 1.0)
+        state.selectedBoardPaletteIndex = 1
+        canvas.handlePointerDown(at: CGPoint(x: 20, y: 220), isStylus: false, timestamp: 5.0)
+        for i in 1...270 {
+            canvas.handlePointerDragged(at: CGPoint(x: 20 + CGFloat(i) * 4, y: 220), isStylus: false, timestamp: 5.0 + Double(i) * 0.008)
+        }
+        XCTAssertEqual(canvas.activePenChunkCountForTesting, 2)
+        XCTAssertFalse(canvas.activePenAllowsGroupOpacityForTesting)
+        XCTAssertEqual(canvas.activePenOpacityForTesting, 1.0, accuracy: 0.001)
+        canvas.handlePointerUp(isStylus: false, timestamp: 8.0)
+        XCTAssertEqual(canvas.activePenChunkCountForTesting, 0)
+        XCTAssertEqual(canvas.boardStrokeCount, 2)
+
+        // 3. Sharpie (> 260 points -> 4 tier groups with group opacity, NOT rasterized while live, rasterized on commit)
+        state.selectTool(.sharpie)
+        canvas.handlePointerDown(at: CGPoint(x: 20, y: 340), isStylus: false, timestamp: 9.0)
+        for i in 1...270 {
+            canvas.handlePointerDragged(at: CGPoint(x: 20 + CGFloat(i) * 4, y: 340), isStylus: false, timestamp: 9.0 + Double(i) * 0.008)
+        }
+        XCTAssertFalse(canvas.activeSharpieShouldRasterizeForTesting)
+        XCTAssertEqual(canvas.activeSharpieAllowsGroupOpacityForTesting, [true, true, true, true])
+        XCTAssertEqual(canvas.activeSharpieChunkCountsForTesting, [2, 2, 2, 2])
+        let tierOpacities = canvas.activeSharpieTierOpacitiesForTesting
+        XCTAssertEqual(tierOpacities.count, 4)
+        XCTAssertEqual(tierOpacities[0], 0.14, accuracy: 0.001)
+        XCTAssertEqual(tierOpacities[1], 0.34, accuracy: 0.001)
+        XCTAssertEqual(tierOpacities[2], 0.92, accuracy: 0.001)
+        XCTAssertEqual(tierOpacities[3], 0.94, accuracy: 0.001)
+
+        canvas.handlePointerUp(isStylus: false, timestamp: 12.0)
+        XCTAssertEqual(canvas.activeSharpieChunkCountsForTesting, [0, 0, 0, 0])
+        XCTAssertEqual(canvas.boardStrokeCount, 3)
+        XCTAssertTrue(canvas.boardStrokes[2].layer.shouldRasterize)
+
+        // 4. prepareForHide cleanly discards any in-flight chunks after committing
+        canvas.handlePointerDown(at: CGPoint(x: 20, y: 460), isStylus: false, timestamp: 13.0)
+        for i in 1...140 {
+            canvas.handlePointerDragged(at: CGPoint(x: 20 + CGFloat(i) * 4, y: 460), isStylus: false, timestamp: 13.0 + Double(i) * 0.008)
+        }
+        XCTAssertEqual(canvas.activeSharpieChunkCountsForTesting, [1, 1, 1, 1])
+        canvas.prepareForHide(autoClear: false)
+        XCTAssertEqual(canvas.activeSharpieChunkCountsForTesting, [0, 0, 0, 0])
+        XCTAssertEqual(canvas.boardStrokeCount, 4)
+    }
+
+    @MainActor
+    func testUndoRedoPreservesStrokeAndFillIDsPresetIndicesAndZOrderAfterEraseAndClear() async {
+        let suiteName = "com.screenscribble.tests.snapshotundo.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+        state.sharpiePersistent = true
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Stroke 0: closed square Pen (preset 0)
+        state.selectTool(.pen)
+        state.selectedBoardPaletteIndex = 0
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 200), isStylus: false, timestamp: 1.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 340), isStylus: false, timestamp: 1.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 340), isStylus: false, timestamp: 1.15)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 200), isStylus: false, timestamp: 1.20)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.25)
+
+        // Fill 0 inside square (preset 2)
+        state.selectTool(.fill)
+        state.selectedBoardPaletteIndex = 2
+        canvas.handlePointerDown(at: CGPoint(x: 270, y: 270), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        await canvas.flushPendingFloodFills()
+
+        // Stroke 1: Sharpie (preset 3)
+        state.selectTool(.sharpie)
+        state.selectedBoardPaletteIndex = 3
+        canvas.handlePointerDown(at: CGPoint(x: 500, y: 200), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 500, y: 340), isStylus: false, timestamp: 3.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.2)
+
+        // Stroke 2: Pen (preset 4)
+        state.selectTool(.pen)
+        state.selectedBoardPaletteIndex = 4
+        canvas.handlePointerDown(at: CGPoint(x: 700, y: 200), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 700, y: 340), isStylus: false, timestamp: 4.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.2)
+
+        let originalStrokeIDs = canvas.boardStrokes.map(\.id)
+        let originalStrokePresets = canvas.boardStrokes.map(\.presetIndex)
+        let originalFillIDs = canvas.boardFills.map(\.id)
+        let originalFillPresets = canvas.boardFills.map(\.presetIndex)
+        XCTAssertEqual(originalStrokeIDs.count, 3)
+        XCTAssertEqual(originalStrokePresets, [0, 3, 4])
+        XCTAssertEqual(originalFillIDs.count, 1)
+        XCTAssertEqual(originalFillPresets, [2])
+
+        // Erase Stroke 0 and Stroke 2 (leaving Stroke 1)
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 270), isStylus: false, timestamp: 5.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.1)
+        canvas.handlePointerDown(at: CGPoint(x: 700, y: 270), isStylus: false, timestamp: 5.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.3)
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), [originalStrokeIDs[1]])
+
+        // Undo both erasures -> exact IDs, presetIndex, and Z-order restored
+        canvas.undo()
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), originalStrokeIDs)
+        XCTAssertEqual(canvas.boardStrokes.map(\.presetIndex), originalStrokePresets)
+
+        // Redo + Undo again preserves reconstructed IDs
+        canvas.redo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), [originalStrokeIDs[1], originalStrokeIDs[2]])
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), originalStrokeIDs)
+
+        // Clear All + Undo -> reconstructs all strokes and fills with exact IDs, presets, and Z-order
+        canvas.clearAll(recordUndo: true)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.boardFillCount, 0)
+
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), originalStrokeIDs)
+        XCTAssertEqual(canvas.boardStrokes.map(\.presetIndex), originalStrokePresets)
+        XCTAssertEqual(canvas.boardFills.map(\.id), originalFillIDs)
+        XCTAssertEqual(canvas.boardFills.map(\.presetIndex), originalFillPresets)
+
+        canvas.redo()
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.boardFillCount, 0)
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokes.map(\.id), originalStrokeIDs)
+        XCTAssertEqual(canvas.boardFills.map(\.id), originalFillIDs)
+    }
+
+    @MainActor
+    func testFastEraserSweepRemovesFillOnInteriorSegmentCrossings() async {
+        let suiteName = "com.screenscribble.tests.fastfillerase.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .whiteboard
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1600, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        // Draw a narrow closed rectangle (24pt wide: x=300...324, y=200...360)
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 200), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 324, y: 200), isStylus: false, timestamp: 1.05)
+        canvas.handlePointerDragged(at: CGPoint(x: 324, y: 360), isStylus: false, timestamp: 1.10)
+        canvas.handlePointerDragged(at: CGPoint(x: 300, y: 360), isStylus: false, timestamp: 1.15)
+        canvas.handlePointerDragged(at: CGPoint(x: 300, y: 200), isStylus: false, timestamp: 1.20)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.25)
+
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 312, y: 280), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.05)
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        // Remove border stroke first so the fill stands alone
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 200), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.05)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        // Single huge eraser sweep from x=100 to x=1400 (both endpoints far outside the 24pt fill)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 280), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 1400, y: 280), isStylus: false, timestamp: 4.05)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.10)
+        XCTAssertEqual(canvas.boardFillCount, 0, "Segment-vs-contour intersection must erase narrow fills on fast sweeps")
+
+        canvas.undo()
+        XCTAssertEqual(canvas.boardFillCount, 1)
     }
 }

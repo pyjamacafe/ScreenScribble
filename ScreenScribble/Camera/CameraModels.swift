@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 
 // MARK: - Camera Appearance & Behavior Enums
 
@@ -200,12 +201,70 @@ struct CameraCaptionLayout: Equatable, Sendable {
 
 /// Optional text caption rendered centered underneath a floating camera overlay.
 /// When `text` is empty or whitespace-only, nothing is rendered and overlay height is unchanged.
-struct CameraCaptionStyle: Codable, Equatable, Sendable {
+struct CameraCaptionStyle: Codable, Hashable, Sendable {
     static let fontSizeRange: ClosedRange<CGFloat> = 10...48
     static let defaultFontSize: CGFloat = 14
     static let maxTextLength: Int = 120
     static let maxLines: Int = 3
     static let systemFontFamily: String = CameraCaptionFontPreset.system.rawValue
+
+    private static let maxFontCacheEntries: Int = 64
+    private static let maxLayoutCacheEntries: Int = 128
+
+    private struct ResolvedFontKey: Hashable, Sendable {
+        let fontFamily: String
+        let size: CGFloat
+        let isBold: Bool
+        let isItalic: Bool
+    }
+
+    private struct ResolvedFontEntry: @unchecked Sendable {
+        let font: NSFont
+        let needsSyntheticBold: Bool
+        let needsSyntheticItalic: Bool
+    }
+
+    private struct LayoutCacheKey: Hashable, Sendable {
+        let style: CameraCaptionStyle
+        let videoWidth: CGFloat
+        let edgeStyle: CameraEdgeStyle
+    }
+
+    private struct BoundedCache<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+        let capacity: Int
+        var storage: [Key: Value] = [:]
+        var insertionOrder: [Key] = []
+
+        mutating func get(_ key: Key) -> Value? {
+            storage[key]
+        }
+
+        mutating func set(_ value: Value, for key: Key) {
+            if storage[key] == nil {
+                if insertionOrder.count >= capacity, let evicted = insertionOrder.first {
+                    insertionOrder.removeFirst()
+                    storage.removeValue(forKey: evicted)
+                }
+                insertionOrder.append(key)
+            }
+            storage[key] = value
+        }
+    }
+
+    private static let fontCache = OSAllocatedUnfairLock(
+        initialState: BoundedCache<ResolvedFontKey, ResolvedFontEntry>(capacity: maxFontCacheEntries)
+    )
+    private static let layoutCache = OSAllocatedUnfairLock(
+        initialState: BoundedCache<LayoutCacheKey, CameraCaptionLayout>(capacity: maxLayoutCacheEntries)
+    )
+
+    static var cachedFontCountForTesting: Int {
+        fontCache.withLock { $0.storage.count }
+    }
+
+    static var cachedLayoutCountForTesting: Int {
+        layoutCache.withLock { $0.storage.count }
+    }
 
     var text: String
     /// Installed macOS font family name, or one of `CameraCaptionFontPreset.rawValue` (`""` = System).
@@ -279,6 +338,11 @@ struct CameraCaptionStyle: Codable, Equatable, Sendable {
     func resolvedFontInfo() -> (font: NSFont, needsSyntheticBold: Bool, needsSyntheticItalic: Bool) {
         let safeSize = fontSize.isFinite ? fontSize : Self.defaultFontSize
         let size = min(max(safeSize, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
+        let cacheKey = ResolvedFontKey(fontFamily: fontFamily, size: size, isBold: isBold, isItalic: isItalic)
+        if let cached = Self.fontCache.withLock({ $0.get(cacheKey) }) {
+            return (cached.font, cached.needsSyntheticBold, cached.needsSyntheticItalic)
+        }
+
         let weight: NSFont.Weight = isBold ? .bold : .regular
 
         let base: NSFont
@@ -339,6 +403,12 @@ struct CameraCaptionStyle: Codable, Equatable, Sendable {
         let finalTraits = resolved.fontDescriptor.symbolicTraits
         let needsSyntheticBold = isBold && !finalTraits.contains(.bold)
         let needsSyntheticItalic = isItalic && !finalTraits.contains(.italic)
+        let entry = ResolvedFontEntry(
+            font: resolved,
+            needsSyntheticBold: needsSyntheticBold,
+            needsSyntheticItalic: needsSyntheticItalic
+        )
+        Self.fontCache.withLock { $0.set(entry, for: cacheKey) }
         return (resolved, needsSyntheticBold, needsSyntheticItalic)
     }
 
@@ -355,10 +425,17 @@ struct CameraCaptionStyle: Codable, Equatable, Sendable {
     func attributedString(
         textColor: NSColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98)
     ) -> NSAttributedString {
+        attributedString(textColor: textColor, resolvedFont: resolvedFontInfo())
+    }
+
+    private func attributedString(
+        textColor: NSColor,
+        resolvedFont: (font: NSFont, needsSyntheticBold: Bool, needsSyntheticItalic: Bool)
+    ) -> NSAttributedString {
         let displayText = trimmedText
         guard !displayText.isEmpty else { return NSAttributedString() }
 
-        let (font, needsSyntheticBold, needsSyntheticItalic) = resolvedFontInfo()
+        let (font, needsSyntheticBold, needsSyntheticItalic) = resolvedFont
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         paragraph.lineBreakMode = .byWordWrapping
@@ -388,10 +465,19 @@ struct CameraCaptionStyle: Codable, Equatable, Sendable {
     }
 
     func measuredLayout(forVideoWidth videoWidth: CGFloat, edgeStyle: CameraEdgeStyle) -> CameraCaptionLayout {
-        guard hasVisibleText, videoWidth > 0 else { return .empty }
+        guard hasVisibleText, videoWidth.isFinite, videoWidth > 0 else { return .empty }
         let clampedSelf = clamped()
-        let attr = clampedSelf.attributedString()
-        let (font, _, needsSyntheticItalic) = clampedSelf.resolvedFontInfo()
+        let cacheKey = LayoutCacheKey(style: clampedSelf, videoWidth: videoWidth, edgeStyle: edgeStyle)
+        if let cached = Self.layoutCache.withLock({ $0.get(cacheKey) }) {
+            return cached
+        }
+
+        let fontInfo = clampedSelf.resolvedFontInfo()
+        let attr = clampedSelf.attributedString(
+            textColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98),
+            resolvedFont: fontInfo
+        )
+        let (font, _, needsSyntheticItalic) = fontInfo
 
         let hPad = max(10, round(clampedSelf.fontSize * 0.65))
         let vPad = max(4, round(clampedSelf.fontSize * 0.28))
@@ -410,13 +496,15 @@ struct CameraCaptionStyle: Codable, Equatable, Sendable {
         let pillW = min(round(videoWidth), max(36, textW + hPad * 2))
         let pillH = textH + vPad * 2
         let gap: CGFloat = (edgeStyle == .feathered) ? 4 : 8
-        return CameraCaptionLayout(
+        let layout = CameraCaptionLayout(
             pillSize: CGSize(width: round(pillW), height: round(pillH)),
             textSize: CGSize(width: round(textW), height: round(textH)),
             gap: gap,
             horizontalPadding: hPad,
             verticalPadding: vPad
         )
+        Self.layoutCache.withLock { $0.set(layout, for: cacheKey) }
+        return layout
     }
 }
 

@@ -459,6 +459,9 @@ final class DiagnosticLogger {
 
     private func recordLocalNSEvent(_ event: NSEvent) {
         guard isEnabled else { return }
+        if Self.isIgnoredTrackingNoiseEventType(event.type) {
+            return
+        }
 
         let isContinuous = Self.isContinuousEventType(event.type)
         let subtypeRaw: Int16? = Self.supportsSubtype(event.type) ? event.subtype.rawValue : nil
@@ -512,6 +515,15 @@ final class DiagnosticLogger {
 
     private func resetThrottleState() {
         continuousThrottleState.removeAll()
+    }
+
+    private static func isIgnoredTrackingNoiseEventType(_ type: NSEvent.EventType) -> Bool {
+        switch type {
+        case .cursorUpdate, .mouseEntered, .mouseExited, .periodic, .appKitDefined:
+            return true
+        default:
+            return false
+        }
     }
 
     private static func isContinuousEventType(_ type: NSEvent.EventType) -> Bool {

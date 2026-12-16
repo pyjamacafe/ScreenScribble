@@ -235,13 +235,6 @@ final class CameraOverlayPanel: NSPanel {
         let savedFrame = preFullScreenFrame
         isFullScreen = false
         preFullScreenFrame = nil
-        overlayContentView.setFullScreen(false)
-
-        let wantsShadow = !isTucked && overlayContentView.wantsWindowShadow
-        if hasShadow != wantsShadow {
-            hasShadow = wantsShadow
-        }
-
         let targetSize = expectedSize ?? savedFrame?.size ?? overlayContentView.currentProfile.overlaySize
         let visibleFrame = fallbackVisibleFrame
             ?? screen?.visibleFrame
@@ -253,6 +246,21 @@ final class CameraOverlayPanel: NSPanel {
             in: visibleFrame,
             fallbackPosition: overlayContentView.currentProfile.position
         )
+
+        if frame != targetFrame {
+            if animated {
+                _ = overlayContentView.beginAnimatedFrameTransition()
+            }
+            overlayContentView.setFullScreen(false, deferMaskRebuild: true)
+        } else {
+            overlayContentView.setFullScreen(false)
+        }
+
+        let wantsShadow = !isTucked && overlayContentView.wantsWindowShadow
+        if hasShadow != wantsShadow {
+            hasShadow = wantsShadow
+        }
+
         updateFrame(targetFrame, animated: animated)
         invalidateShadowIfNeeded()
     }
@@ -341,14 +349,22 @@ final class CameraOverlayPanel: NSPanel {
         guard frame != targetFrame else { return }
         let sizeChanged = frame.size != targetFrame.size
         if animated {
+            let animGeneration: UInt64? = (sizeChanged || overlayContentView.isAnimatingFrameTransition)
+                ? overlayContentView.beginAnimatedFrameTransition()
+                : nil
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.20
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 self.animator().setFrame(targetFrame, display: true)
             }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, sizeChanged else { return }
-                    self.invalidateShadowIfNeeded()
+                    guard let self else { return }
+                    if let animGeneration {
+                        self.overlayContentView.endAnimatedFrameTransition(generation: animGeneration)
+                    }
+                    if sizeChanged {
+                        self.invalidateShadowIfNeeded()
+                    }
                 }
             })
         } else {
@@ -526,6 +542,7 @@ final class CameraOverlayContentView: NSView {
         .useSoftwareRenderer: false,
         .cacheIntermediates: false
     ])
+    private static let featheredMaskDecode: [CGFloat] = [1, 0]
 
     private struct MaskSignature: Equatable {
         let width: Int
@@ -537,6 +554,15 @@ final class CameraOverlayContentView: NSView {
         let featherX1000: Int
         let borderWidthX10: Int
         let isFullScreen: Bool
+
+        func hasSameStyleAndScale(as other: MaskSignature) -> Bool {
+            scaleX100 == other.scaleX100
+                && shape == other.shape
+                && edgeStyle == other.edgeStyle
+                && cornerRadiusX10 == other.cornerRadiusX10
+                && featherX1000 == other.featherX1000
+                && borderWidthX10 == other.borderWidthX10
+        }
     }
 
     private let cameraName: String
@@ -585,6 +611,15 @@ final class CameraOverlayContentView: NSView {
 
     // Cached mask signature to avoid redundant CGImage regeneration
     private var lastMaskSignature: MaskSignature?
+    private(set) var isAnimatingFrameTransition: Bool = false
+    private var frameAnimationGeneration: UInt64 = 0
+    private(set) var featheredMaskRebuildCountForTesting: Int = 0
+    var featheredMaskImageForTesting: CGImage? {
+        guard let contents = featheredMaskLayer.contents else { return nil }
+        let ref = contents as CFTypeRef
+        guard CFGetTypeID(ref) == CGImage.typeID else { return nil }
+        return (ref as! CGImage)
+    }
 
     var wantsWindowShadow: Bool {
         profile.edgeStyle == .clean
@@ -715,10 +750,25 @@ final class CameraOverlayContentView: NSView {
         tuckChevronView.frame = tuckHandleView.bounds
     }
 
-    func setFullScreen(_ fullScreen: Bool) {
+    func setFullScreen(_ fullScreen: Bool, deferMaskRebuild: Bool = false) {
         guard isFullScreen != fullScreen else { return }
         isFullScreen = fullScreen
-        layoutLayersAndMasks(forceMaskUpdate: true)
+        if !deferMaskRebuild {
+            layoutLayersAndMasks(forceMaskUpdate: true)
+        }
+    }
+
+    @discardableResult
+    func beginAnimatedFrameTransition() -> UInt64 {
+        frameAnimationGeneration &+= 1
+        isAnimatingFrameTransition = true
+        return frameAnimationGeneration
+    }
+
+    func endAnimatedFrameTransition(generation: UInt64) {
+        guard generation == frameAnimationGeneration else { return }
+        isAnimatingFrameTransition = false
+        layoutLayersAndMasks(forceMaskUpdate: false)
     }
 
     func apply(profile: CameraDeviceProfile) {
@@ -854,7 +904,30 @@ final class CameraOverlayContentView: NSView {
             isFullScreen: isFullScreen
         )
 
-        if forceMaskUpdate || maskSignature != lastMaskSignature {
+        let canDeferFeatheredMask = isAnimatingFrameTransition
+            && !isFullScreen
+            && profile.edgeStyle == .feathered
+            && !forceMaskUpdate
+            && (lastMaskSignature?.hasSameStyleAndScale(as: maskSignature) ?? true)
+
+        if canDeferFeatheredMask {
+            let localBounds = CGRect(origin: .zero, size: videoRect.size)
+            hoverMaskLayer.frame = localBounds
+            hoverMaskLayer.path = Self.shapePath(in: localBounds, shape: profile.shape, cornerRadius: profile.cornerRadius)
+            if hoverBlurView.layer?.mask !== hoverMaskLayer {
+                hoverBlurView.layer?.mask = hoverMaskLayer
+            }
+            if featheredMaskLayer.contents != nil {
+                featheredMaskLayer.frame = localBounds
+                if sharpVideoHostView.layer?.mask !== featheredMaskLayer {
+                    sharpVideoHostView.layer?.mask = featheredMaskLayer
+                }
+            } else {
+                sharpVideoHostView.layer?.mask = nil
+                sharpVideoHostView.layer?.cornerRadius = 0
+                sharpVideoHostView.layer?.masksToBounds = true
+            }
+        } else if forceMaskUpdate || maskSignature != lastMaskSignature {
             lastMaskSignature = maskSignature
             rebuildMasksAndBorders(videoRect: videoRect, scale: scale)
         } else if borderLayer.frame != videoRect {
@@ -973,7 +1046,11 @@ final class CameraOverlayContentView: NSView {
     }
 
     private func shapePath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath {
-        switch profile.shape {
+        Self.shapePath(in: rect, shape: profile.shape, cornerRadius: cornerRadius)
+    }
+
+    nonisolated static func shapePath(in rect: CGRect, shape: CameraShape, cornerRadius: CGFloat) -> CGPath {
+        switch shape {
         case .circle:
             return CGPath(ellipseIn: rect, transform: nil)
         case .squircle:
@@ -986,17 +1063,39 @@ final class CameraOverlayContentView: NSView {
         }
     }
 
-    /// Pre-renders a smooth alpha-feathered silhouette mask at full Retina `scale` as a cached `CGImage`
-    /// on GPU via `CIContext`, reusing `featheredMaskLayer` across rebuilds.
+    /// Pre-renders a smooth 8-bit grayscale alpha-feathered silhouette mask at full Retina `scale`
+    /// as a cached 1-byte/pixel `CGImage` mask on GPU via `CIContext`, reusing `featheredMaskLayer`.
     private func updatedFeatheredMaskLayer(bounds: CGRect, inset: CGFloat, blurRadius: CGFloat, scale: CGFloat) -> CALayer {
         let maskLayer = featheredMaskLayer
         maskLayer.frame = bounds
         maskLayer.contentsScale = scale
 
-        let pixelW = max(2, Int(ceil(bounds.width * scale)))
-        let pixelH = max(2, Int(ceil(bounds.height * scale)))
+        if let maskImage = Self.makeFeatheredMaskCGImage(
+            size: bounds.size,
+            inset: inset,
+            blurRadius: blurRadius,
+            scale: scale,
+            shape: profile.shape,
+            cornerRadius: profile.cornerRadius
+        ) {
+            maskLayer.contents = maskImage
+            featheredMaskRebuildCountForTesting += 1
+        }
+        return maskLayer
+    }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+    static func makeFeatheredMaskCGImage(
+        size: CGSize,
+        inset: CGFloat,
+        blurRadius: CGFloat,
+        scale: CGFloat,
+        shape: CameraShape,
+        cornerRadius: CGFloat
+    ) -> CGImage? {
+        let pixelW = max(2, Int(ceil(size.width * scale)))
+        let pixelH = max(2, Int(ceil(size.height * scale)))
+
+        let colorSpace = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(
             data: nil,
             width: pixelW,
@@ -1004,25 +1103,26 @@ final class CameraOverlayContentView: NSView {
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else {
-            return maskLayer
+            return nil
         }
 
         ctx.scaleBy(x: scale, y: scale)
-        ctx.clear(CGRect(origin: .zero, size: bounds.size))
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        ctx.fill(CGRect(origin: .zero, size: size))
 
-        let clampedInset = min(inset, min(bounds.width, bounds.height) * 0.42)
-        let innerRect = CGRect(origin: .zero, size: bounds.size).insetBy(dx: clampedInset, dy: clampedInset)
-        let innerRadius = max(0, profile.cornerRadius - clampedInset)
-        let path = shapePath(in: innerRect, cornerRadius: innerRadius)
+        let clampedInset = min(inset, min(size.width, size.height) * 0.42)
+        let innerRect = CGRect(origin: .zero, size: size).insetBy(dx: clampedInset, dy: clampedInset)
+        let innerRadius = max(0, cornerRadius - clampedInset)
+        let path = shapePath(in: innerRect, shape: shape, cornerRadius: innerRadius)
 
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.addPath(path)
         ctx.fillPath()
 
         guard let sharpCGImage = ctx.makeImage() else {
-            return maskLayer
+            return nil
         }
 
         let inputImage = CIImage(cgImage: sharpCGImage)
@@ -1032,13 +1132,26 @@ final class CameraOverlayContentView: NSView {
             .applyingGaussianBlur(sigma: Double(blurRadius * scale * 0.5))
             .cropped(to: extent)
 
-        if let featheredCGImage = Self.ciContext.createCGImage(blurredImage, from: extent) {
-            maskLayer.contents = featheredCGImage
-        } else {
-            maskLayer.contents = sharpCGImage
-        }
+        let maskSourceImage = Self.ciContext.createCGImage(
+            blurredImage,
+            from: extent,
+            format: .L8,
+            colorSpace: colorSpace
+        ) ?? sharpCGImage
 
-        return maskLayer
+        guard let provider = maskSourceImage.dataProvider else {
+            return nil
+        }
+        return CGImage(
+            maskWidth: maskSourceImage.width,
+            height: maskSourceImage.height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 8,
+            bytesPerRow: maskSourceImage.bytesPerRow,
+            provider: provider,
+            decode: Self.featheredMaskDecode,
+            shouldInterpolate: true
+        )
     }
 
     // MARK: - Free Drag, PiP Edge Tuck, Option + Double-Click Full Screen & Magnetic Corner Snap

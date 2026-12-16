@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import os
 import XCTest
 @testable import ScreenScribble
 
@@ -447,5 +448,133 @@ final class KeystrokeAndDisplayTests: XCTestCase {
         let migrated = SessionState(defaults: legacyDefaults)
         XCTAssertEqual(migrated.shortcut(for: .toggleAppEnabled), defaultShortcut)
         XCTAssertEqual(migrated.shortcut(for: .pen), KeyShortcut(keyCode: UInt32(kVK_ANSI_B), carbonModifiers: 0))
+    }
+
+    @MainActor
+    func testRefreshConnectedDisplaysIsNoOpWhenUnchanged() {
+        let suiteName = "com.screenscribble.tests.displayNoOp.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        let didMutateDisplays = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = state.connectedDisplays
+        } onChange: {
+            didMutateDisplays.withLock { $0 = true }
+        }
+
+        state.refreshConnectedDisplays()
+        XCTAssertFalse(didMutateDisplays.withLock { $0 })
+    }
+
+    @MainActor
+    func testResetAllSettingsToDefaultsSuppressesIntermediateWritesAndFiresSummaryCallbacks() {
+        let suiteName = "com.screenscribble.tests.resetDefaults.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        state.penColor = .blue
+        state.penWidth = .thick
+        state.boardPattern = .grid
+        state.excludedDisplayIDs = ["ext-1"]
+        state.pencilOnlyDisplayIDs = ["ipad-1"]
+        state.showKeystrokes = true
+        state.diagnosticLoggingEnabled = true
+        state.isAppEnabled = false
+        state.setShortcut(KeyShortcut(keyCode: UInt32(kVK_ANSI_Z), carbonModifiers: UInt32(cmdKey | shiftKey)), for: .toggleOverlay)
+        state.addIgnoredKeystrokeApp(IgnoredKeystrokeApp(bundleIdentifier: "com.1password.1password", name: "1Password", bundlePath: nil))
+
+        var visualCount = 0
+        var focusCount = 0
+        var displayCount = 0
+        var keystrokesCount = 0
+        var cameraCount = 0
+        var toolOrBoardCount = 0
+        var diagValues: [Bool] = []
+        var appEnabledValues: [Bool] = []
+        var overlayHotkeys: [KeyShortcut] = []
+
+        state.onVisualConfigChanged = { visualCount += 1 }
+        state.onFocusConfigChanged = { focusCount += 1 }
+        state.onDisplaySelectionChanged = { displayCount += 1 }
+        state.onKeystrokesConfigChanged = { keystrokesCount += 1 }
+        state.onCameraConfigChanged = { cameraCount += 1 }
+        state.onToolOrBoardChanged = { toolOrBoardCount += 1 }
+        state.onDiagnosticLoggingChanged = { diagValues.append($0) }
+        state.onAppEnabledChanged = { appEnabledValues.append($0) }
+        state.onHotkeyChanged = { overlayHotkeys.append($0) }
+
+        state.resetAllSettingsToDefaults()
+
+        XCTAssertEqual(state.penColor, .red)
+        XCTAssertEqual(state.penWidth, .medium)
+        XCTAssertEqual(state.boardPattern, .dots)
+        XCTAssertTrue(state.excludedDisplayIDs.isEmpty)
+        XCTAssertTrue(state.pencilOnlyDisplayIDs.isEmpty)
+        XCTAssertFalse(state.showKeystrokes)
+        XCTAssertFalse(state.diagnosticLoggingEnabled)
+        XCTAssertTrue(state.isAppEnabled)
+        XCTAssertTrue(state.hasCompletedOnboarding)
+        XCTAssertEqual(state.shortcut(for: .toggleOverlay), ShortcutAction.toggleOverlay.defaultShortcut)
+
+        // Persisted keys were cleared cleanly (not re-written by intermediate property didSets).
+        XCTAssertNil(defaults.object(forKey: "penColor"))
+        XCTAssertNil(defaults.object(forKey: "penWidth"))
+        XCTAssertNil(defaults.object(forKey: "customShortcuts"))
+        XCTAssertNil(defaults.object(forKey: "keystrokeIgnoredApps"))
+        XCTAssertTrue(defaults.bool(forKey: "hasCompletedOnboarding"))
+
+        XCTAssertEqual(visualCount, 1)
+        XCTAssertEqual(focusCount, 1)
+        XCTAssertEqual(displayCount, 1)
+        XCTAssertEqual(keystrokesCount, 1)
+        XCTAssertEqual(cameraCount, 1)
+        XCTAssertEqual(toolOrBoardCount, 1)
+        XCTAssertEqual(diagValues, [false])
+        XCTAssertEqual(appEnabledValues, [true])
+        XCTAssertEqual(overlayHotkeys, [ShortcutAction.toggleOverlay.defaultShortcut])
+
+        // Equality guards skip redundant work on no-op writes.
+        visualCount = 0
+        displayCount = 0
+        toolOrBoardCount = 0
+        state.penColor = .red
+        state.penWidth = .medium
+        state.boardPattern = .dots
+        state.excludedDisplayIDs = []
+        state.pencilOnlyDisplayIDs = []
+        state.activeTool = .pen
+        state.boardMode = .transparent
+        XCTAssertEqual(visualCount, 0)
+        XCTAssertEqual(displayCount, 0)
+        XCTAssertEqual(toolOrBoardCount, 0)
+    }
+
+    @MainActor
+    func testKeystrokeMonitorCachedFrontmostAppFiltering() {
+        let monitor = KeystrokeMonitor()
+        monitor.ignoredBundleIdentifiers = ["com.1password.1password"]
+        monitor.ignoredBundlePaths = ["/Applications/Utilities/Keychain Access.app"]
+
+        monitor.updateFrontmostAppIgnoredState(bundleID: "COM.1PASSWORD.1PASSWORD", bundlePath: nil)
+        XCTAssertTrue(monitor.isFrontmostAppIgnored)
+
+        monitor.updateFrontmostAppIgnoredState(
+            bundleID: "com.apple.Terminal",
+            bundlePath: "/System/Applications/Utilities/Terminal.app"
+        )
+        XCTAssertFalse(monitor.isFrontmostAppIgnored)
+
+        monitor.updateFrontmostAppIgnoredState(
+            bundleID: "com.apple.keychainaccess",
+            bundlePath: "/Applications/Utilities/Keychain Access.app/Contents/MacOS/Keychain Access"
+        )
+        XCTAssertTrue(monitor.isFrontmostAppIgnored)
+
+        monitor.ignoredBundleIdentifiers = []
+        monitor.ignoredBundlePaths = []
+        XCTAssertFalse(monitor.isFrontmostAppIgnored)
     }
 }

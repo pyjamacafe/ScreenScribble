@@ -302,7 +302,7 @@ final class PermissionsManager {
     }
 
     var isAdHocSigned: Bool {
-        ScreenRecordingManager.isBundleAdHocSigned()
+        UpdateManager.cachedBundleSigningIdentity.isAdHocSigned
     }
 
     init(
@@ -347,7 +347,9 @@ final class PermissionsManager {
         for kind in AppPermissionKind.cycleOrder {
             updated[kind] = readStatus(for: kind)
         }
-        statuses = updated
+        if statuses != updated {
+            statuses = updated
+        }
 
         // Auto-advance the active manual System Settings step the instant the user grants it.
         if isCycling, let active = activeCycleKind,
@@ -994,9 +996,11 @@ struct PermissionOnboardingView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissionsManager.refreshAllStatuses()
         }
-        .task {
+        .task(id: permissionsManager.allGranted) {
+            guard !permissionsManager.allGranted else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(900))
+                guard !Task.isCancelled, !permissionsManager.allGranted else { break }
                 permissionsManager.refreshAllStatuses()
             }
         }

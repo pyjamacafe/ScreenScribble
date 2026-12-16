@@ -67,6 +67,46 @@ enum StrokeGeometry {
         return min(min(da, db), min(dc, dd))
     }
 
+    /// Exact 2D segment-segment intersection test (handles proper crossings, endpoint touches, and collinear overlaps).
+    static func segmentsIntersect(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> Bool {
+        guard a.x.isFinite, a.y.isFinite,
+              b.x.isFinite, b.y.isFinite,
+              c.x.isFinite, c.y.isFinite,
+              d.x.isFinite, d.y.isFinite else {
+            return false
+        }
+        if max(a.x, b.x) < min(c.x, d.x) || max(c.x, d.x) < min(a.x, b.x) ||
+           max(a.y, b.y) < min(c.y, d.y) || max(c.y, d.y) < min(a.y, b.y) {
+            return false
+        }
+        let abx = b.x - a.x
+        let aby = b.y - a.y
+        let cdx = d.x - c.x
+        let cdy = d.y - c.y
+
+        let d1 = cdx * (a.y - c.y) - cdy * (a.x - c.x)
+        let d2 = cdx * (b.y - c.y) - cdy * (b.x - c.x)
+        let d3 = abx * (c.y - a.y) - aby * (c.x - a.x)
+        let d4 = abx * (d.y - a.y) - aby * (d.x - a.x)
+
+        if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+           ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+            return true
+        }
+
+        @inline(__always)
+        func onBox(_ p: CGPoint, _ s: CGPoint, _ e: CGPoint) -> Bool {
+            p.x >= min(s.x, e.x) && p.x <= max(s.x, e.x) &&
+            p.y >= min(s.y, e.y) && p.y <= max(s.y, e.y)
+        }
+
+        if d1 == 0 && onBox(a, c, d) { return true }
+        if d2 == 0 && onBox(b, c, d) { return true }
+        if d3 == 0 && onBox(c, a, b) { return true }
+        if d4 == 0 && onBox(d, a, b) { return true }
+        return false
+    }
+
     /// Computes a tight bounding box around points, padded for stroke width, rounded caps, and optional glow/shadow.
     static func boundingBox(for points: [CGPoint], lineWidth: CGFloat, extraPadding: CGFloat = 0) -> CGRect {
         var minX = CGFloat.infinity
@@ -270,14 +310,15 @@ struct IncrementalStrokeBuilder {
     }
 }
 
-/// Shared 3-layer glowing Sharpie visual (outer halo + shadow, vibrant mid beam, bright white-hot core).
-/// Uses pure Core Animation CAShapeLayers over the exact same smooth quadratic CGPath as Pen.
+/// Shared 4-layer vector-glow Sharpie visual (outer glow, mid halo, vibrant mid beam, bright white-hot core).
+/// Uses pure Core Animation CAShapeLayers over the exact same smooth quadratic CGPath as Pen with zero Gaussian shadow blur.
 @MainActor
 final class SharpieStrokeLayer: CALayer {
     nonisolated static let baseLineWidth: CGFloat = 6.0
     nonisolated static let glowPadding: CGFloat = 18.0
 
-    private let haloLayer = CAShapeLayer()
+    private let outerGlowLayer = CAShapeLayer()
+    private let midHaloLayer = CAShapeLayer()
     private let beamLayer = CAShapeLayer()
     private let coreLayer = CAShapeLayer()
 
@@ -301,28 +342,27 @@ final class SharpieStrokeLayer: CALayer {
         actions = Self.noActions
         masksToBounds = false
 
-        for sub in [haloLayer, beamLayer, coreLayer] {
+        for sub in [outerGlowLayer, midHaloLayer, beamLayer, coreLayer] {
             sub.actions = Self.noActions
             sub.fillColor = nil
             sub.lineCap = .round
             sub.lineJoin = .round
             addSublayer(sub)
         }
-
-        haloLayer.shadowOffset = .zero
-        haloLayer.shadowRadius = 7.5
-        haloLayer.shadowOpacity = 0.78
     }
 
     func configure(color: CGColor, lineWidth: CGFloat = SharpieStrokeLayer.baseLineWidth, contentsScale: CGFloat) {
         self.contentsScale = contentsScale
-        for sub in [haloLayer, beamLayer, coreLayer] {
+        self.rasterizationScale = contentsScale
+        for sub in [outerGlowLayer, midHaloLayer, beamLayer, coreLayer] {
             sub.contentsScale = contentsScale
         }
 
-        haloLayer.strokeColor = color.copy(alpha: 0.42) ?? color
-        haloLayer.lineWidth = lineWidth * 2.2
-        haloLayer.shadowColor = color
+        outerGlowLayer.strokeColor = color.copy(alpha: 0.14) ?? color
+        outerGlowLayer.lineWidth = lineWidth * 3.8
+
+        midHaloLayer.strokeColor = color.copy(alpha: 0.34) ?? color
+        midHaloLayer.lineWidth = lineWidth * 2.3
 
         beamLayer.strokeColor = color.copy(alpha: 0.92) ?? color
         beamLayer.lineWidth = lineWidth
@@ -333,13 +373,16 @@ final class SharpieStrokeLayer: CALayer {
 
     func updateContentsScale(_ scale: CGFloat) {
         self.contentsScale = scale
-        haloLayer.contentsScale = scale
+        self.rasterizationScale = scale
+        outerGlowLayer.contentsScale = scale
+        midHaloLayer.contentsScale = scale
         beamLayer.contentsScale = scale
         coreLayer.contentsScale = scale
     }
 
     func setPath(_ path: CGPath?) {
-        haloLayer.path = path
+        outerGlowLayer.path = path
+        midHaloLayer.path = path
         beamLayer.path = path
         coreLayer.path = path
     }
@@ -353,8 +396,20 @@ final class SharpieStrokeLayer: CALayer {
         "opacity": NSNull(),
         "strokeColor": NSNull(),
         "lineWidth": NSNull(),
-        "shadowColor": NSNull()
+        "shouldRasterize": NSNull(),
+        "rasterizationScale": NSNull()
     ]
+}
+
+/// Lightweight value snapshot of a committed stroke (no live CALayer) for undo/redo history.
+struct StrokeSnapshot {
+    let id: UUID
+    let kind: StrokeKind
+    let points: [CGPoint]
+    let boundingBox: CGRect
+    let lineWidth: CGFloat
+    let color: CGColor
+    let presetIndex: Int
 }
 
 /// Immutable committed stroke (Pen or Sharpie) backed by a tight-framed Core Animation layer.
@@ -372,7 +427,7 @@ final class CommittedStroke {
         "opacity": NSNull()
     ]
 
-    let id = UUID()
+    let id: UUID
     let kind: StrokeKind
     private(set) var points: [CGPoint]
     private(set) var boundingBox: CGRect
@@ -381,7 +436,32 @@ final class CommittedStroke {
     let presetIndex: Int
     let layer: CALayer
 
+    var snapshot: StrokeSnapshot {
+        StrokeSnapshot(
+            id: id,
+            kind: kind,
+            points: points,
+            boundingBox: boundingBox,
+            lineWidth: lineWidth,
+            color: color,
+            presetIndex: presetIndex
+        )
+    }
+
+    convenience init(snapshot: StrokeSnapshot, contentsScale: CGFloat) {
+        self.init(
+            id: snapshot.id,
+            kind: snapshot.kind,
+            points: snapshot.points,
+            lineWidth: snapshot.lineWidth,
+            color: snapshot.color,
+            presetIndex: snapshot.presetIndex,
+            contentsScale: contentsScale
+        )
+    }
+
     init(
+        id: UUID = UUID(),
         kind: StrokeKind,
         points: [CGPoint],
         lineWidth: CGFloat,
@@ -389,6 +469,7 @@ final class CommittedStroke {
         presetIndex: Int = -1,
         contentsScale: CGFloat
     ) {
+        self.id = id
         self.kind = kind
         self.points = points
         self.lineWidth = lineWidth
@@ -419,6 +500,8 @@ final class CommittedStroke {
             sharpie.frame = bounds
             sharpie.configure(color: color, lineWidth: lineWidth, contentsScale: contentsScale)
             sharpie.setPath(localPath)
+            sharpie.shouldRasterize = true
+            sharpie.rasterizationScale = contentsScale
             self.layer = sharpie
         }
     }

@@ -2,6 +2,16 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 
+/// Lightweight value snapshot of a committed flood fill (no live CALayer) for undo/redo history.
+struct FillSnapshot {
+    let id: UUID
+    let contours: [[CGPoint]]
+    let boundingBox: CGRect
+    let color: CGColor
+    let opacity: Double
+    let presetIndex: Int
+}
+
 /// Immutable vectorized flood-fill region (outer contour + optional interior holes),
 /// rendered with the even-odd fill rule behind pen/sharpie strokes.
 @MainActor
@@ -25,6 +35,28 @@ final class CommittedFill {
     let opacity: Double
     let presetIndex: Int
     let layer: CAShapeLayer
+
+    var snapshot: FillSnapshot {
+        FillSnapshot(
+            id: id,
+            contours: contours,
+            boundingBox: boundingBox,
+            color: color,
+            opacity: opacity,
+            presetIndex: presetIndex
+        )
+    }
+
+    convenience init(snapshot: FillSnapshot, contentsScale: CGFloat) {
+        self.init(
+            id: snapshot.id,
+            contours: snapshot.contours,
+            color: snapshot.color,
+            opacity: snapshot.opacity,
+            presetIndex: snapshot.presetIndex,
+            contentsScale: contentsScale
+        )
+    }
 
     init(
         id: UUID = UUID(),
@@ -92,6 +124,19 @@ final class CommittedFill {
         guard boundingBox.contains(worldPoint) else { return false }
         let local = CGPoint(x: worldPoint.x - boundingBox.origin.x, y: worldPoint.y - boundingBox.origin.y)
         return layer.path?.contains(local, using: .evenOdd) ?? false
+    }
+
+    func intersectsContourEdge(from start: CGPoint, to end: CGPoint) -> Bool {
+        for loop in contours where loop.count >= 3 {
+            for i in loop.indices {
+                let a = loop[i]
+                let b = loop[(i + 1) % loop.count]
+                if StrokeGeometry.segmentsIntersect(start, end, a, b) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     static func computeBoundingBox(for contours: [[CGPoint]]) -> CGRect {
@@ -346,12 +391,14 @@ nonisolated enum FloodFillEngine {
                 mask[dstRow + x] = filled[srcRow + x]
             }
         }
-        // Release full-region filled buffer before dilation and contour tracing.
-        filled.removeAll(keepingCapacity: false)
-
         if expandRadius > 0 {
-            mask = dilateSeparable(mask, width: pw, height: ph, radius: expandRadius)
+            if filled.count < pw * ph {
+                filled.append(contentsOf: repeatElement(0, count: pw * ph - filled.count))
+            }
+            dilateSeparable(&mask, scratch: &filled, width: pw, height: ph, radius: expandRadius)
         }
+        // Release scratch buffer before contour tracing.
+        filled.removeAll(keepingCapacity: false)
 
         // 5. Trace closed vector contours
         let gridLoops = traceContours(mask: mask, width: pw, height: ph)
@@ -418,34 +465,37 @@ nonisolated enum FloodFillEngine {
         return nil
     }
 
-    private static func dilateSeparable(_ src: [UInt8], width w: Int, height h: Int, radius r: Int) -> [UInt8] {
-        var horiz = [UInt8](repeating: 0, count: w * h)
+    private static func dilateSeparable(
+        _ buffer: inout [UInt8],
+        scratch: inout [UInt8],
+        width w: Int,
+        height h: Int,
+        radius r: Int
+    ) {
         for y in 1..<(h - 1) {
             let row = y * w
             var count = 0
-            for x in 1..<min(w - 1, 1 + r) { count += Int(src[row + x]) }
+            for x in 1..<min(w - 1, 1 + r) { count += Int(buffer[row + x]) }
             for x in 1..<(w - 1) {
                 let addX = x + r
-                if addX < w - 1 { count += Int(src[row + addX]) }
+                if addX < w - 1 { count += Int(buffer[row + addX]) }
                 let remX = x - r - 1
-                if remX >= 1 { count -= Int(src[row + remX]) }
-                if count > 0 { horiz[row + x] = 1 }
+                if remX >= 1 { count -= Int(buffer[row + remX]) }
+                scratch[row + x] = count > 0 ? 1 : 0
             }
         }
 
-        var dst = [UInt8](repeating: 0, count: w * h)
         for x in 1..<(w - 1) {
             var count = 0
-            for y in 1..<min(h - 1, 1 + r) { count += Int(horiz[y * w + x]) }
+            for y in 1..<min(h - 1, 1 + r) { count += Int(scratch[y * w + x]) }
             for y in 1..<(h - 1) {
                 let addY = y + r
-                if addY < h - 1 { count += Int(horiz[addY * w + x]) }
+                if addY < h - 1 { count += Int(scratch[addY * w + x]) }
                 let remY = y - r - 1
-                if remY >= 1 { count -= Int(horiz[remY * w + x]) }
-                if count > 0 { dst[y * w + x] = 1 }
+                if remY >= 1 { count -= Int(scratch[remY * w + x]) }
+                buffer[y * w + x] = count > 0 ? 1 : 0
             }
         }
-        return dst
     }
 
     private struct GridPoint: Hashable {
@@ -456,11 +506,11 @@ nonisolated enum FloodFillEngine {
     /// Compact inline outgoing edge storage (each vertex in a 4-connected binary pixel grid has at most 2 outgoing edges).
     private struct OutgoingEdges {
         var count: UInt8 = 0
-        var first: Int64 = 0
-        var second: Int64 = 0
+        var first: Int32 = 0
+        var second: Int32 = 0
 
         @inline(__always)
-        mutating func append(_ target: Int64) {
+        mutating func append(_ target: Int32) {
             if count == 0 {
                 first = target
                 count = 1
@@ -471,30 +521,21 @@ nonisolated enum FloodFillEngine {
         }
     }
 
-    @inline(__always)
-    private static func packPoint(x: Int, y: Int) -> Int64 {
-        (Int64(x) << 32) | Int64(UInt32(bitPattern: Int32(y)))
-    }
-
-    @inline(__always)
-    private static func unpackX(_ packed: Int64) -> Int {
-        Int(packed >> 32)
-    }
-
-    @inline(__always)
-    private static func unpackY(_ packed: Int64) -> Int {
-        Int(Int32(truncatingIfNeeded: packed))
-    }
-
     private static func traceContours(mask: [UInt8], width w: Int, height h: Int) -> [[GridPoint]] {
-        var outgoing: [Int64: OutgoingEdges] = [:]
-        outgoing.reserveCapacity(min(w * h, (w + h) * 4))
+        let vw = w + 1
+        let vh = h + 1
+        var outgoing = [OutgoingEdges](repeating: OutgoingEdges(), count: vw * vh)
+        var activeVertices: [Int32] = []
+        activeVertices.reserveCapacity(min(vw * vh, (w + h) * 4))
 
         @inline(__always)
         func addEdge(fromX: Int, fromY: Int, toX: Int, toY: Int) {
-            let from = packPoint(x: fromX, y: fromY)
-            let to = packPoint(x: toX, y: toY)
-            outgoing[from, default: OutgoingEdges()].append(to)
+            let from = fromY * vw + fromX
+            let to = Int32(toY * vw + toX)
+            if outgoing[from].count == 0 {
+                activeVertices.append(Int32(from))
+            }
+            outgoing[from].append(to)
         }
 
         for y in 1..<(h - 1) {
@@ -515,73 +556,87 @@ nonisolated enum FloodFillEngine {
             }
         }
 
-        let keys = Array(outgoing.keys)
-        var keyCursor = 0
         var loops: [[GridPoint]] = []
 
-        while keyCursor < keys.count {
-            let start = keys[keyCursor]
-            guard let startEdges = outgoing[start], startEdges.count > 0 else {
-                outgoing.removeValue(forKey: start)
-                keyCursor += 1
-                continue
-            }
+        for startInt32 in activeVertices {
+            let start = Int(startInt32)
+            while outgoing[start].count > 0 {
+                let startX = start % vw
+                let startY = start / vw
+                let startPt = GridPoint(x: startX, y: startY)
+                var loop: [GridPoint] = [startPt]
+                var curr = start
+                var currX = startX
+                var currY = startY
+                var prevDirX = 0
+                var prevDirY = 0
 
-            let startPt = GridPoint(x: unpackX(start), y: unpackY(start))
-            var loop: [GridPoint] = [startPt]
-            var curr = start
-            var currX = startPt.x
-            var currY = startPt.y
-            var prevDirX = 0
-            var prevDirY = 0
-
-            while let edges = outgoing.removeValue(forKey: curr), edges.count > 0 {
-                let next: Int64
-                if edges.count == 1 {
-                    next = edges.first
-                } else if prevDirX == 0 && prevDirY == 0 {
-                    next = edges.first
-                    outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
-                } else {
-                    let rightDirX = -prevDirY
-                    let rightDirY = prevDirX
-                    if (unpackX(edges.first) - currX) == rightDirX && (unpackY(edges.first) - currY) == rightDirY {
-                        next = edges.first
+                while outgoing[curr].count > 0 {
+                    let edges = outgoing[curr]
+                    let next: Int
+                    if edges.count == 1 {
+                        outgoing[curr].count = 0
+                        next = Int(edges.first)
+                    } else if prevDirX == 0 && prevDirY == 0 {
+                        next = Int(edges.first)
                         outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
-                    } else if (unpackX(edges.second) - currX) == rightDirX && (unpackY(edges.second) - currY) == rightDirY {
-                        next = edges.second
-                        outgoing[curr] = OutgoingEdges(count: 1, first: edges.first, second: 0)
                     } else {
-                        next = edges.first
-                        outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
+                        let rightDirX = -prevDirY
+                        let rightDirY = prevDirX
+                        let rightOffset = rightDirY * vw + rightDirX
+                        if (Int(edges.first) - curr) == rightOffset {
+                            next = Int(edges.first)
+                            outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
+                        } else if (Int(edges.second) - curr) == rightOffset {
+                            next = Int(edges.second)
+                            outgoing[curr] = OutgoingEdges(count: 1, first: edges.first, second: 0)
+                        } else {
+                            next = Int(edges.first)
+                            outgoing[curr] = OutgoingEdges(count: 1, first: edges.second, second: 0)
+                        }
                     }
-                }
 
-                let nextX = unpackX(next)
-                let nextY = unpackY(next)
-                prevDirX = nextX - currX
-                prevDirY = nextY - currY
-                if next == start { break }
+                    let diff = next - curr
+                    let dx: Int
+                    let dy: Int
+                    if diff == 1 {
+                        dx = 1; dy = 0
+                    } else if diff == -1 {
+                        dx = -1; dy = 0
+                    } else if diff == vw {
+                        dx = 0; dy = 1
+                    } else if diff == -vw {
+                        dx = 0; dy = -1
+                    } else {
+                        dx = (next % vw) - currX
+                        dy = (next / vw) - currY
+                    }
+                    let nextX = currX + dx
+                    let nextY = currY + dy
+                    prevDirX = dx
+                    prevDirY = dy
+                    if next == start { break }
 
-                let nextPt = GridPoint(x: nextX, y: nextY)
-                if loop.count >= 2 {
-                    let a = loop[loop.count - 2]
-                    let b = loop[loop.count - 1]
-                    if (b.x - a.x) * (nextPt.y - b.y) == (b.y - a.y) * (nextPt.x - b.x) {
-                        loop[loop.count - 1] = nextPt
+                    let nextPt = GridPoint(x: nextX, y: nextY)
+                    if loop.count >= 2 {
+                        let a = loop[loop.count - 2]
+                        let b = loop[loop.count - 1]
+                        if (b.x - a.x) * (nextPt.y - b.y) == (b.y - a.y) * (nextPt.x - b.x) {
+                            loop[loop.count - 1] = nextPt
+                        } else {
+                            loop.append(nextPt)
+                        }
                     } else {
                         loop.append(nextPt)
                     }
-                } else {
-                    loop.append(nextPt)
+                    curr = next
+                    currX = nextX
+                    currY = nextY
                 }
-                curr = next
-                currX = nextX
-                currY = nextY
-            }
 
-            if loop.count >= 3 {
-                loops.append(loop)
+                if loop.count >= 3 {
+                    loops.append(loop)
+                }
             }
         }
         return loops

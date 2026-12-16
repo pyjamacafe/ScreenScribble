@@ -50,9 +50,11 @@ final class OverlayWindowManager {
     private var cameraHoverLocalFlagsMonitor: Any?
     private var lastOptionKeyHeld: Bool = false
     private var lastCameraHoverEvalTime: CFTimeInterval = 0
-    private var pendingCameraHoverFlush: DispatchWorkItem?
+    private var isCameraHoverFlushPending: Bool = false
+    private var cameraHoverTimer: DispatchSourceTimer?
     private static let cameraHoverCoalesceInterval: CFTimeInterval = 1.0 / 30.0
     private var hudOrderOutTask: Task<Void, Never>?
+    private weak var cachedHUDTargetScreen: NSScreen?
     private var lastActiveDisplayID: CGDirectDisplayID?
     private var screenObserver: NSObjectProtocol?
     private var menuBeginObserver: NSObjectProtocol?
@@ -403,16 +405,20 @@ final class OverlayWindowManager {
             entry.view.prepareForHide(autoClear: shouldClear)
             entry.panel.orderOut(nil)
         }
-        for backdrop in boardBackdropPanels.values where backdrop.isVisible {
-            backdrop.orderOut(nil)
-        }
-        toolbarPanel?.orderOut(nil)
+        retireEmptyPanels()
         syncCameraWindowLevels()
-        refreshHistoryState(scheduleAutoSave: false)
     }
 
-    /// Releases backing stores for hidden canvas panels that carry no strokes/fills and all hidden
-    /// backdrop panels (recreated lazily on demand), preserving any panel with unsaved strokes.
+    private func retireToolbarPanel() {
+        guard let panel = toolbarPanel else { return }
+        panel.orderOut(nil)
+        panel.contentView = nil
+        panel.close()
+        toolbarPanel = nil
+    }
+
+    /// Releases backing stores for hidden canvas panels that carry no strokes/fills, all hidden
+    /// backdrop panels, and any hidden floating toolbar panel (all recreated lazily on demand).
     func retireEmptyPanels() {
         guard !state.isOverlayVisible else { return }
         let emptyIDs = canvasPanels.compactMap { id, entry -> CGDirectDisplayID? in
@@ -431,12 +437,14 @@ final class OverlayWindowManager {
             backdrop.close()
         }
         boardBackdropPanels.removeAll()
+        retireToolbarPanel()
         refreshHistoryState(scheduleAutoSave: false)
     }
 
     // MARK: - Per-Display Reconciliation (Excluded Screens Have No Overlay)
 
     private func handleDisplaySelectionChanged() {
+        cachedHUDTargetScreen = nil
         reconcileScreens(createMissingPanels: state.isOverlayVisible)
         if state.isOverlayVisible {
             presentActiveCanvasPanels()
@@ -668,11 +676,8 @@ final class OverlayWindowManager {
     /// while keeping annotations (`CanvasPanel`), boards (`BoardBackdropPanel`), `KeystrokeHUDPanel`, and `CameraOverlayPanel` visible.
     func recordingExcludedWindowNumbers() -> Set<CGWindowID> {
         var excluded = Set<CGWindowID>()
-        if state.recordingHideToolbar {
-            ensureToolbarPanel()
-            if let num = toolbarPanel?.windowNumber, num > 0 {
-                excluded.insert(CGWindowID(num))
-            }
+        if state.recordingHideToolbar, let num = toolbarPanel?.windowNumber, num > 0 {
+            excluded.insert(CGWindowID(num))
         }
         for window in NSApplication.shared.windows {
             if window is CanvasPanel || window is BoardBackdropPanel || window is KeystrokeHUDPanel || window is CameraOverlayPanel || window is ToolbarPanel {
@@ -726,11 +731,21 @@ final class OverlayWindowManager {
     }
 
     private func closeKeystrokeHUDPanel() {
+        cachedHUDTargetScreen = nil
         guard let panel = keystrokeHUDPanel else { return }
         panel.orderOut(nil)
         panel.contentView = nil
         panel.close()
         keystrokeHUDPanel = nil
+    }
+
+    private func resolvedHUDTargetScreen() -> NSScreen? {
+        if let cached = cachedHUDTargetScreen {
+            return cached
+        }
+        let resolved = preferredEnabledScreen() ?? screenContainingCursor() ?? NSScreen.main ?? NSScreen.screens.first
+        cachedHUDTargetScreen = resolved
+        return resolved
     }
 
     private func syncKeystrokeHUDPanel() {
@@ -749,6 +764,7 @@ final class OverlayWindowManager {
             hudOrderOutTask = Task { [weak self, weak panel] in
                 try? await Task.sleep(for: .milliseconds(420))
                 guard !Task.isCancelled, let self, self.keystrokeStore.entries.isEmpty else { return }
+                self.cachedHUDTargetScreen = nil
                 panel?.orderOut(nil)
             }
             return
@@ -762,7 +778,7 @@ final class OverlayWindowManager {
         }
 
         guard let panel = keystrokeHUDPanel,
-              let screen = preferredEnabledScreen() ?? screenContainingCursor() ?? NSScreen.main ?? NSScreen.screens.first else {
+              let screen = resolvedHUDTargetScreen() else {
             keystrokeHUDPanel?.orderOut(nil)
             return
         }
@@ -901,8 +917,8 @@ final class OverlayWindowManager {
                     self?.tuckCameraToNearestEdge(for: cameraID, animated: true)
                 }
                 created.onTuckStateChanged = { [weak self] _ in
+                    self?.syncCameraWindowLevels()
                     self?.evaluateCameraHoverState()
-                    self?.applyCameraZOrder()
                 }
                 created.onNeedsZOrderSync = { [weak self] in
                     self?.applyCameraZOrder()
@@ -1104,8 +1120,7 @@ final class OverlayWindowManager {
                 NSEvent.removeMonitor(cameraHoverLocalMouseMonitor)
                 self.cameraHoverLocalMouseMonitor = nil
             }
-            pendingCameraHoverFlush?.cancel()
-            pendingCameraHoverFlush = nil
+            isCameraHoverFlushPending = false
         }
 
         if hasVisibleCameras {
@@ -1141,8 +1156,7 @@ final class OverlayWindowManager {
     private func handleCameraFlagsChanged(_ flags: NSEvent.ModifierFlags) {
         let optionHeld = flags.contains(.option)
         guard optionHeld != lastOptionKeyHeld else { return }
-        lastOptionKeyHeld = optionHeld
-        evaluateCameraHoverState()
+        evaluateCameraHoverState(optionHeld: optionHeld)
     }
 
     private func stopCameraHoverMonitors() {
@@ -1162,43 +1176,59 @@ final class OverlayWindowManager {
             NSEvent.removeMonitor(cameraHoverLocalFlagsMonitor)
             self.cameraHoverLocalFlagsMonitor = nil
         }
-        pendingCameraHoverFlush?.cancel()
-        pendingCameraHoverFlush = nil
+        isCameraHoverFlushPending = false
+        cameraHoverTimer?.cancel()
+        cameraHoverTimer = nil
         lastOptionKeyHeld = false
+    }
+
+    private func ensureCameraHoverTimer() -> DispatchSourceTimer {
+        if let existing = cameraHoverTimer {
+            return existing
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isCameraHoverFlushPending else { return }
+                self.isCameraHoverFlushPending = false
+                self.lastCameraHoverEvalTime = CACurrentMediaTime()
+                self.evaluateCameraHoverState()
+            }
+        }
+        timer.resume()
+        cameraHoverTimer = timer
+        return timer
     }
 
     private func coalesceCameraHoverEvaluation() {
         let now = CACurrentMediaTime()
         let elapsed = now - lastCameraHoverEvalTime
         if elapsed >= Self.cameraHoverCoalesceInterval {
-            pendingCameraHoverFlush?.cancel()
-            pendingCameraHoverFlush = nil
+            isCameraHoverFlushPending = false
             lastCameraHoverEvalTime = now
             evaluateCameraHoverState()
             return
         }
 
-        guard pendingCameraHoverFlush == nil else { return }
+        guard !isCameraHoverFlushPending else { return }
+        isCameraHoverFlushPending = true
         let delay = Self.cameraHoverCoalesceInterval - elapsed
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingCameraHoverFlush = nil
-            self.lastCameraHoverEvalTime = CACurrentMediaTime()
-            self.evaluateCameraHoverState()
-        }
-        pendingCameraHoverFlush = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        let timer = ensureCameraHoverTimer()
+        timer.schedule(deadline: .now() + delay, leeway: .milliseconds(2))
     }
 
-    private func evaluateCameraHoverState() {
+    private func evaluateCameraHoverState(optionHeld: Bool = NSEvent.modifierFlags.contains(.option)) {
         guard state.showCameraOverlay else { return }
         let cursor = NSEvent.mouseLocation
-        let optionHeld = NSEvent.modifierFlags.contains(.option)
-        lastOptionKeyHeld = optionHeld
-        let anyLevelChanged = applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld)
+        if optionHeld != lastOptionKeyHeld {
+            lastOptionKeyHeld = optionHeld
+            if applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld) {
+                applyCameraZOrder()
+            }
+        }
 
         for (cameraID, panel) in cameraOverlayPanels {
-            let profile = state.profile(for: cameraID)
+            let profile = lastAppliedCameraProfiles[cameraID] ?? state.profile(for: cameraID)
             guard profile.hoverBehavior != .off else {
                 panel.resetHoverState(optionKeyHeld: optionHeld)
                 continue
@@ -1213,10 +1243,6 @@ final class OverlayWindowManager {
                 hoverOpacity: profile.hoverOpacity,
                 optionKeyHeld: optionHeld
             )
-        }
-
-        if anyLevelChanged {
-            applyCameraZOrder()
         }
     }
 
@@ -1236,8 +1262,10 @@ final class OverlayWindowManager {
             if !backdrop.isVisible {
                 backdrop.orderFrontRegardless()
             }
-        } else if let backdrop = boardBackdropPanels[displayID], backdrop.isVisible {
+        } else if let backdrop = boardBackdropPanels.removeValue(forKey: displayID) {
             backdrop.orderOut(nil)
+            backdrop.contentView = nil
+            backdrop.close()
         }
     }
 
@@ -1504,7 +1532,7 @@ final class OverlayWindowManager {
     private func syncToolbarVisibility() {
         guard state.isOverlayVisible && state.isToolbarVisible,
               let screen = preferredEnabledScreen() else {
-            toolbarPanel?.orderOut(nil)
+            retireToolbarPanel()
             return
         }
 

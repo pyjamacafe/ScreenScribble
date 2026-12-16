@@ -1,21 +1,21 @@
 import SwiftUI
 
+private enum FloatingToolbarActiveDrawer: Equatable {
+    case none
+    case pen
+    case fill
+    case sharpie
+    case board
+}
+
 /// Compact, draggable macOS 27 Liquid Glass floating toolbar for the 6 core controls:
 /// Pen, Sharpie, Eraser, Focus, Board Mode (Transparent / Whiteboard / Blackboard), and Clear.
 struct FloatingToolbarView: View {
-    private enum ActiveDrawer: Equatable {
-        case none
-        case pen
-        case fill
-        case sharpie
-        case board
-    }
-
     @Bindable var state: SessionState
     var onSizeChange: ((CGSize) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glassNamespace
-    @State private var activeDrawer: ActiveDrawer = .none
+    @State private var activeDrawer: FloatingToolbarActiveDrawer = .none
 
     private var isToolbarActive: Bool {
         state.isOverlayVisible && state.isToolbarVisible
@@ -37,31 +37,39 @@ struct FloatingToolbarView: View {
             VStack(spacing: 8) {
                 switch activeDrawer {
                 case .pen where state.activeTool == .pen:
-                    penOptionsDrawer
+                    ToolbarPenOptionsDrawer(state: state, isToolbarActive: isToolbarActive)
                         .glassEffectID("pen-drawer", in: glassNamespace)
                         .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 case .fill where state.activeTool == .fill:
-                    fillOptionsDrawer
+                    ToolbarFillOptionsDrawer(state: state, isToolbarActive: isToolbarActive)
                         .glassEffectID("fill-drawer", in: glassNamespace)
                         .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 case .sharpie where state.activeTool == .sharpie:
-                    sharpieOptionsDrawer
+                    ToolbarSharpieOptionsDrawer(state: state, isToolbarActive: isToolbarActive)
                         .glassEffectID("sharpie-drawer", in: glassNamespace)
                         .glassEffectTransition(drawerGlassTransition)
                         .transition(drawerTransition)
                 case .board:
-                    boardOptionsDrawer
-                        .glassEffectID("board-drawer", in: glassNamespace)
-                        .glassEffectTransition(drawerGlassTransition)
-                        .transition(drawerTransition)
+                    ToolbarBoardOptionsDrawer(
+                        state: state,
+                        activeDrawer: $activeDrawer,
+                        isToolbarActive: isToolbarActive
+                    )
+                    .glassEffectID("board-drawer", in: glassNamespace)
+                    .glassEffectTransition(drawerGlassTransition)
+                    .transition(drawerTransition)
                 default:
                     EmptyView()
                 }
 
-                mainCapsule
-                    .glassEffectID("main-toolbar", in: glassNamespace)
+                ToolbarMainCapsuleView(
+                    state: state,
+                    activeDrawer: $activeDrawer,
+                    isToolbarActive: isToolbarActive
+                )
+                .glassEffectID("main-toolbar", in: glassNamespace)
             }
             .padding(10)
         }
@@ -87,8 +95,14 @@ struct FloatingToolbarView: View {
             activeDrawer = .none
         }
     }
+}
 
-    // MARK: - Primary Capsule
+// MARK: - Primary Capsule
+
+private struct ToolbarMainCapsuleView: View {
+    @Bindable var state: SessionState
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
 
     private var visibleTools: [AnnotationTool] {
         if state.boardMode != .transparent {
@@ -97,11 +111,16 @@ struct FloatingToolbarView: View {
         return AnnotationTool.allCases
     }
 
-    private var mainCapsule: some View {
+    var body: some View {
         HStack(spacing: 4) {
             // Core annotation tools (Focus is hidden on Whiteboard/Blackboard)
             ForEach(visibleTools) { tool in
-                toolButton(for: tool)
+                ToolbarToolButton(
+                    state: state,
+                    tool: tool,
+                    activeDrawer: $activeDrawer,
+                    isToolbarActive: isToolbarActive
+                )
             }
 
             Divider()
@@ -109,45 +128,74 @@ struct FloatingToolbarView: View {
                 .padding(.horizontal, 4)
 
             // 5: Board Mode (Transparent / Whiteboard / Blackboard)
-            boardModeButton
+            ToolbarBoardModeButton(
+                state: state,
+                activeDrawer: $activeDrawer,
+                isToolbarActive: isToolbarActive
+            )
 
             // 6: Clear Canvas
-            actionButton(
-                id: "action-clear",
-                symbol: "trash",
-                help: "Clear Canvas (\(state.shortcut(for: .clearCanvas).displayString) or ⌫)",
-                isDisabled: !state.hasStrokes
-            ) {
-                state.clearCanvas()
-            }
+            ToolbarClearCanvasButton(
+                state: state,
+                isToolbarActive: isToolbarActive
+            )
 
             Divider()
                 .frame(height: 20)
                 .padding(.horizontal, 4)
 
             // Hide Toolbar (keep overlay active)
-            actionButton(
-                id: "action-hide-toolbar",
-                symbol: "xmark",
-                help: "Hide Floating Toolbar (\(state.shortcut(for: .toggleToolbar).displayString))",
-                isDisabled: false
-            ) {
-                activeDrawer = .none
-                state.setToolbarVisible(false)
-            }
+            ToolbarHideButton(
+                state: state,
+                activeDrawer: $activeDrawer,
+                isToolbarActive: isToolbarActive
+            )
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .glassEffect(.regular.interactive(), in: Capsule())
     }
+}
 
-    // MARK: - Tool Buttons with Hover Highlight
+private struct ToolbarToolButton: View {
+    @Bindable var state: SessionState
+    let tool: AnnotationTool
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
 
-    private func toolButton(for tool: AnnotationTool) -> some View {
+    private var accent: Color {
+        switch tool {
+        case .pen, .sharpie, .fill, .select:
+            return .accentColor
+        case .eraser:
+            return .pink
+        case .focus:
+            return .indigo
+        }
+    }
+
+    private var helpText: String {
+        let key = state.shortcut(for: ShortcutAction.action(for: tool)).displayString
+        switch tool {
+        case .pen:
+            return "Pen (\(key)) — Click again for color & width"
+        case .sharpie:
+            return "Sharpie (\(key)) — Click again for color & persistent/timeout mode"
+        case .eraser:
+            return "Eraser (\(key)) — Selectively erase strokes & fills"
+        case .fill:
+            return "Flood Fill (\(key)) — Click inside a closed shape to fill (click again for color & opacity)"
+        case .select:
+            return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
+        case .focus:
+            return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
+        }
+    }
+
+    var body: some View {
         let isSelected = state.activeTool == tool
-        let accent = toolAccent(for: tool)
 
-        return ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
             switch tool {
             case .pen:
                 if state.activeTool == .pen {
@@ -195,28 +243,38 @@ struct FloatingToolbarView: View {
                     }
 
                 if tool == .pen || tool == .fill {
-                    Circle()
-                        .fill(state.activePenSwiftUIColor)
-                        .stroke(.primary.opacity(0.35), lineWidth: 0.75)
-                        .frame(width: 8, height: 8)
-                        .offset(x: -4, y: -4)
+                    ToolbarToolColorDot(color: state.activePenSwiftUIColor)
                 } else if tool == .sharpie {
-                    Circle()
-                        .fill(state.activeSharpieSwiftUIColor)
-                        .stroke(.primary.opacity(0.35), lineWidth: 0.75)
-                        .frame(width: 8, height: 8)
-                        .offset(x: -4, y: -4)
+                    ToolbarToolColorDot(color: state.activeSharpieSwiftUIColor)
                 }
             }
             .contentShape(Capsule())
         }
-        .help(toolHelpText(for: tool))
+        .help(helpText)
     }
+}
 
-    private var boardModeButton: some View {
+private struct ToolbarToolColorDot: View {
+    let color: Color
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .stroke(.primary.opacity(0.35), lineWidth: 0.75)
+            .frame(width: 8, height: 8)
+            .offset(x: -4, y: -4)
+    }
+}
+
+private struct ToolbarBoardModeButton: View {
+    @Bindable var state: SessionState
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
+
+    var body: some View {
         let isBoardActive = state.boardMode != .transparent
 
-        return ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
             activeDrawer = (activeDrawer == .board) ? .none : .board
         } label: { isHovered in
             Image(systemName: state.boardMode.symbolName)
@@ -234,14 +292,50 @@ struct FloatingToolbarView: View {
         }
         .help("Board Mode: \(state.boardMode.title) (\(state.shortcut(for: .toggleBoard).displayString))")
     }
+}
 
-    private func actionButton(
-        id: String,
-        symbol: String,
-        help: String,
-        isDisabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
+private struct ToolbarClearCanvasButton: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
+        ToolbarActionButton(
+            symbol: "trash",
+            help: "Clear Canvas (\(state.shortcut(for: .clearCanvas).displayString) or ⌫)",
+            isDisabled: !state.hasStrokes,
+            isToolbarActive: isToolbarActive
+        ) {
+            state.clearCanvas()
+        }
+    }
+}
+
+private struct ToolbarHideButton: View {
+    @Bindable var state: SessionState
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
+
+    var body: some View {
+        ToolbarActionButton(
+            symbol: "xmark",
+            help: "Hide Floating Toolbar (\(state.shortcut(for: .toggleToolbar).displayString))",
+            isDisabled: false,
+            isToolbarActive: isToolbarActive
+        ) {
+            activeDrawer = .none
+            state.setToolbarVisible(false)
+        }
+    }
+}
+
+private struct ToolbarActionButton: View {
+    let symbol: String
+    let help: String
+    let isDisabled: Bool
+    let isToolbarActive: Bool
+    let action: () -> Void
+
+    var body: some View {
         ToolbarHoverButton(isDisabled: isDisabled, hoverEnabled: isToolbarActive, action: action) { isHovered in
             Image(systemName: symbol)
                 .font(.system(size: 13.5, weight: .semibold))
@@ -256,124 +350,157 @@ struct FloatingToolbarView: View {
         }
         .help(help)
     }
+}
 
-    // MARK: - Morphing Liquid Glass Drawers
+// MARK: - Morphing Liquid Glass Drawers
 
-    private var penOptionsDrawer: some View {
+private struct ToolbarPenOptionsDrawer: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
         HStack(spacing: 10) {
-            colorSwatchesRow
+            ToolbarPenColorSwatchesRow(state: state, isToolbarActive: isToolbarActive)
 
             Divider().frame(height: 18)
 
-            HStack(spacing: 4) {
-                ForEach(PenWidth.allCases) { width in
-                    ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                        state.penWidth = width
-                    } label: { isHovered in
-                        let isSelectedWidth = (state.penWidth == width)
-                        Circle()
-                            .fill(isSelectedWidth ? Color.accentColor : .primary.opacity(0.68))
-                            .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
-                            .frame(width: 24, height: 24)
-                            .background {
-                                if isSelectedWidth {
-                                    Circle().fill(Color.accentColor.opacity(0.20))
-                                } else if isHovered {
-                                    Circle().fill(Color.primary.opacity(0.10))
-                                }
-                            }
-                            .contentShape(Circle())
-                    }
-                    .help("\(width.title) Pen (\(width.displayPoints))")
-                }
-            }
+            ToolbarPenWidthRow(state: state, isToolbarActive: isToolbarActive)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .glassEffect(.regular.interactive(), in: Capsule())
     }
+}
 
-    /// Tissue-Box–matched Fill sub-toolbar: color presets, checkerboard opacity cycler (25/50/75/100%),
-    /// gap-closing cycler (Strict / Auto / Wide), and Replace vs Blend overlap toggle.
-    private var fillOptionsDrawer: some View {
+private struct ToolbarPenWidthRow: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(PenWidth.allCases) { width in
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                    state.penWidth = width
+                } label: { isHovered in
+                    let isSelectedWidth = (state.penWidth == width)
+                    Circle()
+                        .fill(isSelectedWidth ? Color.accentColor : .primary.opacity(0.68))
+                        .frame(width: width.previewDotDiameter, height: width.previewDotDiameter)
+                        .frame(width: 24, height: 24)
+                        .background {
+                            if isSelectedWidth {
+                                Circle().fill(Color.accentColor.opacity(0.20))
+                            } else if isHovered {
+                                Circle().fill(Color.primary.opacity(0.10))
+                            }
+                        }
+                        .contentShape(Circle())
+                }
+                .help("\(width.title) Pen (\(width.displayPoints))")
+            }
+        }
+    }
+}
+
+/// Tissue-Box–matched Fill sub-toolbar: color presets, checkerboard opacity cycler (25/50/75/100%),
+/// gap-closing cycler (Strict / Auto / Wide), and Replace vs Blend overlap toggle.
+private struct ToolbarFillOptionsDrawer: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
         HStack(spacing: 10) {
             if state.boardMode != .transparent {
-                boardSquarePresetRow
+                ToolbarBoardSquarePresetRow(state: state, isToolbarActive: isToolbarActive)
             } else {
-                colorSwatchesRow
+                ToolbarPenColorSwatchesRow(state: state, isToolbarActive: isToolbarActive)
             }
 
             Divider().frame(height: 22)
 
-            HStack(spacing: 6) {
-                // Single checkerboard opacity swatch cycling 25% -> 50% -> 75% -> 100% -> 25%
-                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                    state.cycleFillOpacity()
-                } label: { isHovered in
-                    ZStack {
-                        FillCheckerboardSwatch()
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(state.activePenSwiftUIColor.opacity(state.fillOpacity))
-                    }
-                    .frame(width: 26, height: 26)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(
-                                isHovered ? Color.primary.opacity(0.55) : Color.primary.opacity(0.25),
-                                lineWidth: 1
-                            )
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .help("Opacity: \(Int((state.fillOpacity * 100).rounded()))% (click to cycle 25% / 50% / 75% / 100%)")
-
-                // Single icon-only cycle button for Gap Closing: Strict (0) -> Auto (2.5) -> Wide (5)
-                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                    state.cycleFillGapTolerance()
-                } label: { isHovered in
-                    Image(systemName: state.fillGapSymbolName)
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 26, height: 26)
-                        .foregroundStyle(.primary)
-                        .background(
-                            isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .help("Gap Closing: \(state.fillGapLabel) (click to cycle Strict / Auto / Wide)")
-
-                // Icon-only toggle between Replace (default, no blending) and Blend
-                let isBlend = (state.fillOverlapMode == .blend)
-                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                    state.fillOverlapMode = isBlend ? .replace : .blend
-                } label: { isHovered in
-                    Image(systemName: isBlend ? "square.on.square" : "square.filled.on.square")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 26, height: 26)
-                        .foregroundStyle(isBlend ? .white : .primary)
-                        .background(
-                            isBlend
-                                ? Color.accentColor
-                                : (isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08)),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .help(
-                    isBlend
-                        ? "Blend Mode: refilling layers colors together (click to switch to Replace)"
-                        : "Replace Mode: refilling replaces the existing color (click to switch to Blend)"
-                )
-            }
+            ToolbarFillControlsRow(state: state, isToolbarActive: isToolbarActive)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .glassEffect(.regular.interactive(), in: Capsule())
     }
+}
 
-    private var boardSquarePresetRow: some View {
+private struct ToolbarFillControlsRow: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            // Single checkerboard opacity swatch cycling 25% -> 50% -> 75% -> 100% -> 25%
+            ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                state.cycleFillOpacity()
+            } label: { isHovered in
+                ZStack {
+                    FillCheckerboardSwatch()
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(state.activePenSwiftUIColor.opacity(state.fillOpacity))
+                }
+                .frame(width: 26, height: 26)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(
+                            isHovered ? Color.primary.opacity(0.55) : Color.primary.opacity(0.25),
+                            lineWidth: 1
+                        )
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .help("Opacity: \(Int((state.fillOpacity * 100).rounded()))% (click to cycle 25% / 50% / 75% / 100%)")
+
+            // Single icon-only cycle button for Gap Closing: Strict (0) -> Auto (2.5) -> Wide (5)
+            ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                state.cycleFillGapTolerance()
+            } label: { isHovered in
+                Image(systemName: state.fillGapSymbolName)
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 26, height: 26)
+                    .foregroundStyle(.primary)
+                    .background(
+                        isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .help("Gap Closing: \(state.fillGapLabel) (click to cycle Strict / Auto / Wide)")
+
+            // Icon-only toggle between Replace (default, no blending) and Blend
+            let isBlend = (state.fillOverlapMode == .blend)
+            ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                state.fillOverlapMode = isBlend ? .replace : .blend
+            } label: { isHovered in
+                Image(systemName: isBlend ? "square.on.square" : "square.filled.on.square")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 26, height: 26)
+                    .foregroundStyle(isBlend ? .white : .primary)
+                    .background(
+                        isBlend
+                            ? Color.accentColor
+                            : (isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08)),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .help(
+                isBlend
+                    ? "Blend Mode: refilling layers colors together (click to switch to Replace)"
+                    : "Replace Mode: refilling replaces the existing color (click to switch to Blend)"
+            )
+        }
+    }
+}
+
+private struct ToolbarBoardSquarePresetRow: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
         HStack(spacing: 4) {
             ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
                 let isSelected = (state.selectedBoardPaletteIndex == index)
@@ -397,8 +524,13 @@ struct FloatingToolbarView: View {
             }
         }
     }
+}
 
-    private var colorSwatchesRow: some View {
+private struct ToolbarPenColorSwatchesRow: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
         HStack(spacing: 6) {
             if state.boardMode == .transparent {
                 ForEach(PenColor.allCases) { color in
@@ -454,262 +586,294 @@ struct FloatingToolbarView: View {
             }
         }
     }
+}
 
-    private var sharpieOptionsDrawer: some View {
+private struct ToolbarSharpieOptionsDrawer: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
         HStack(spacing: 10) {
             if state.boardMode != .transparent {
-                colorSwatchesRow
+                ToolbarPenColorSwatchesRow(state: state, isToolbarActive: isToolbarActive)
             } else {
-                HStack(spacing: 6) {
-                    ForEach(SharpieColor.allCases) { color in
-                        ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                            state.sharpieColor = color
-                        } label: { isHovered in
-                            Circle()
-                                .fill(color.swiftUIColor)
-                                .frame(width: 18, height: 18)
-                                .overlay {
-                                    Circle()
-                                        .strokeBorder(
-                                            state.sharpieColor == color ? Color.primary : Color.primary.opacity(0.22),
-                                            lineWidth: state.sharpieColor == color ? 2.2 : 0.75
-                                        )
-                                }
-                                .frame(width: 24, height: 24)
-                                .background {
-                                    if isHovered {
-                                        Circle().fill(Color.primary.opacity(0.10))
-                                    }
-                                }
-                                .contentShape(Circle())
-                        }
-                        .help(color.title)
-                    }
-                }
+                ToolbarSharpieColorSwatchesRow(state: state, isToolbarActive: isToolbarActive)
             }
 
             Divider().frame(height: 18)
 
-            ToolbarHoverButton(hoverEnabled: isToolbarActive) {
-                state.sharpiePersistent.toggle()
-            } label: { isModeHovered in
-                HStack(spacing: 5) {
-                    Image(systemName: state.sharpiePersistent ? "pin.fill" : "timer")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(state.sharpiePersistent ? "Persistent" : "Auto-Fade")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .foregroundStyle(state.sharpiePersistent ? Color.accentColor : .primary)
-                .background {
-                    Capsule().fill(
-                        state.sharpiePersistent
-                            ? Color.accentColor.opacity(isModeHovered ? 0.28 : 0.18)
-                            : Color.primary.opacity(isModeHovered ? 0.16 : 0.08)
-                    )
-                }
-                .contentShape(Capsule())
-            }
-            .help(state.sharpiePersistent ? "Sharpie stays until erased or cleared (click to switch to Auto-Fade)" : "Sharpie fades automatically (click to switch to Persistent)")
+            ToolbarSharpiePersistenceButton(state: state, isToolbarActive: isToolbarActive)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .glassEffect(.regular.interactive(), in: Capsule())
     }
+}
 
-    private var boardOptionsDrawer: some View {
+private struct ToolbarSharpieColorSwatchesRow: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
         HStack(spacing: 6) {
-            ForEach(BoardMode.allCases) { mode in
-                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
-                    state.setBoardMode(mode)
-                    activeDrawer = .none
+            ForEach(SharpieColor.allCases) { color in
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                    state.sharpieColor = color
                 } label: { isHovered in
-                    HStack(spacing: 5) {
-                        Image(systemName: mode.symbolName)
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(mode.shortTitle)
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .foregroundStyle(state.boardMode == mode ? Color.accentColor : .primary)
-                    .background {
-                        if state.boardMode == mode {
-                            Capsule().fill(Color.accentColor.opacity(isHovered ? 0.30 : 0.22))
-                        } else if isHovered {
-                            Capsule().fill(Color.primary.opacity(0.12))
+                    Circle()
+                        .fill(color.swiftUIColor)
+                        .frame(width: 18, height: 18)
+                        .overlay {
+                            Circle()
+                                .strokeBorder(
+                                    state.sharpieColor == color ? Color.primary : Color.primary.opacity(0.22),
+                                    lineWidth: state.sharpieColor == color ? 2.2 : 0.75
+                                )
                         }
-                    }
-                    .contentShape(Capsule())
-                }
-            }
-
-            Divider().frame(height: 18)
-
-            HStack(spacing: 4) {
-                ForEach(BoardPattern.allCases) { pattern in
-                    ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                        state.boardPattern = pattern
-                    } label: { isPatHovered in
-                        Image(systemName: pattern.symbolName)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .frame(width: 24, height: 24)
-                            .foregroundStyle(state.boardPattern == pattern ? Color.accentColor : .primary)
-                            .background {
-                                if state.boardPattern == pattern {
-                                    Circle().fill(Color.accentColor.opacity(isPatHovered ? 0.30 : 0.22))
-                                } else if isPatHovered {
-                                    Circle().fill(Color.primary.opacity(0.12))
-                                }
-                            }
-                            .contentShape(Circle())
-                    }
-                    .help("Background: \(pattern.title)")
-                }
-            }
-
-            if state.boardMode != .transparent {
-                Divider().frame(height: 18)
-
-                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
-                    state.captureBoardScene()
-                } label: { isHovered in
-                    HStack(spacing: 4) {
-                        Image(systemName: "bookmark.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Scene")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background {
-                        if isHovered {
-                            Capsule().fill(Color.primary.opacity(0.12))
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .help("Capture Scene (\(state.shortcut(for: .captureScene).displayString))")
-
-                if !state.boardScenes.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 3) {
-                            ForEach(Array(state.boardScenes.enumerated()), id: \.element.id) { index, scene in
-                                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
-                                    state.navigateToBoardScene(id: scene.id)
-                                } label: { isHovered in
-                                    Text("S\(index + 1)")
-                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                        .monospacedDigit()
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 4)
-                                        .background {
-                                            Capsule().fill(
-                                                isHovered
-                                                    ? Color.accentColor.opacity(0.28)
-                                                    : Color.primary.opacity(0.10)
-                                            )
-                                        }
-                                        .contentShape(Capsule())
-                                }
-                                .help("Jump to \(scene.name) (right-click to delete)")
-                                .contextMenu {
-                                    Button("Delete \(scene.name)", role: .destructive) {
-                                        state.deleteBoardScene(id: scene.id)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 260)
-                }
-            }
-
-            if state.hasBoardStrokes {
-                Divider().frame(height: 18)
-
-                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
-                    activeDrawer = .none
-                    state.saveWhiteboardAsPDF()
-                } label: { isHovered in
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Save .wb")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background {
-                        if isHovered {
-                            Capsule().fill(Color.primary.opacity(0.12))
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .help("Save Whiteboard (.wb)…")
-
-                ToolbarHoverButton(hoverEnabled: isToolbarActive) {
-                    state.clearWhiteboard()
-                } label: { isHovered in
-                    Image(systemName: "trash")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 26, height: 24)
+                        .frame(width: 24, height: 24)
                         .background {
                             if isHovered {
-                                Circle().fill(Color.primary.opacity(0.12))
+                                Circle().fill(Color.primary.opacity(0.10))
                             }
                         }
                         .contentShape(Circle())
                 }
-                .help("Clear Whiteboard")
+                .help(color.title)
+            }
+        }
+    }
+}
+
+private struct ToolbarSharpiePersistenceButton: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+            state.sharpiePersistent.toggle()
+        } label: { isModeHovered in
+            HStack(spacing: 5) {
+                Image(systemName: state.sharpiePersistent ? "pin.fill" : "timer")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(state.sharpiePersistent ? "Persistent" : "Auto-Fade")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .foregroundStyle(state.sharpiePersistent ? Color.accentColor : .primary)
+            .background {
+                Capsule().fill(
+                    state.sharpiePersistent
+                        ? Color.accentColor.opacity(isModeHovered ? 0.28 : 0.18)
+                        : Color.primary.opacity(isModeHovered ? 0.16 : 0.08)
+                )
+            }
+            .contentShape(Capsule())
+        }
+        .help(state.sharpiePersistent ? "Sharpie stays until erased or cleared (click to switch to Auto-Fade)" : "Sharpie fades automatically (click to switch to Persistent)")
+    }
+}
+
+private struct ToolbarBoardOptionsDrawer: View {
+    @Bindable var state: SessionState
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ToolbarBoardModesRow(state: state, activeDrawer: $activeDrawer, isToolbarActive: isToolbarActive)
+
+            Divider().frame(height: 18)
+
+            ToolbarBoardPatternsRow(state: state, isToolbarActive: isToolbarActive)
+
+            if state.boardMode != .transparent {
+                ToolbarBoardScenesControls(state: state, isToolbarActive: isToolbarActive)
+            }
+
+            if state.hasBoardStrokes {
+                ToolbarBoardExportAndClearControls(
+                    state: state,
+                    activeDrawer: $activeDrawer,
+                    isToolbarActive: isToolbarActive
+                )
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .glassEffect(.regular.interactive(), in: Capsule())
     }
+}
 
-    // MARK: - Helpers
+private struct ToolbarBoardModesRow: View {
+    @Bindable var state: SessionState
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
 
-    private func toolAccent(for tool: AnnotationTool) -> Color {
-        switch tool {
-        case .pen:
-            // On Whiteboard/Blackboard (or bright amber), keep selection contrast adaptive across Light & Dark glass;
-            // the 8pt color dot displays the exact stroke color.
-            return .accentColor
-        case .sharpie:
-            return .accentColor
-        case .eraser:
-            return .pink
-        case .fill:
-            return .accentColor
-        case .select:
-            return .accentColor
-        case .focus:
-            return .indigo
+    var body: some View {
+        ForEach(BoardMode.allCases) { mode in
+            ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+                state.setBoardMode(mode)
+                activeDrawer = .none
+            } label: { isHovered in
+                HStack(spacing: 5) {
+                    Image(systemName: mode.symbolName)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(mode.shortTitle)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .foregroundStyle(state.boardMode == mode ? Color.accentColor : .primary)
+                .background {
+                    if state.boardMode == mode {
+                        Capsule().fill(Color.accentColor.opacity(isHovered ? 0.30 : 0.22))
+                    } else if isHovered {
+                        Capsule().fill(Color.primary.opacity(0.12))
+                    }
+                }
+                .contentShape(Capsule())
+            }
         }
     }
+}
 
-    private func toolHelpText(for tool: AnnotationTool) -> String {
-        let key = state.shortcut(for: ShortcutAction.action(for: tool)).displayString
-        switch tool {
-        case .pen:
-            return "Pen (\(key)) — Click again for color & width"
-        case .sharpie:
-            return "Sharpie (\(key)) — Click again for color & persistent/timeout mode"
-        case .eraser:
-            return "Eraser (\(key)) — Selectively erase strokes & fills"
-        case .fill:
-            return "Flood Fill (\(key)) — Click inside a closed shape to fill (click again for color & opacity)"
-        case .select:
-            return "Select (\(key)) — Drag to select & move strokes (⌫ deletes)"
-        case .focus:
-            return "Toggle Focus Spotlight (\(key)) — Scroll or [ / ] to resize"
+private struct ToolbarBoardPatternsRow: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(BoardPattern.allCases) { pattern in
+                ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                    state.boardPattern = pattern
+                } label: { isPatHovered in
+                    Image(systemName: pattern.symbolName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .foregroundStyle(state.boardPattern == pattern ? Color.accentColor : .primary)
+                        .background {
+                            if state.boardPattern == pattern {
+                                Circle().fill(Color.accentColor.opacity(isPatHovered ? 0.30 : 0.22))
+                            } else if isPatHovered {
+                                Circle().fill(Color.primary.opacity(0.12))
+                            }
+                        }
+                        .contentShape(Circle())
+                }
+                .help("Background: \(pattern.title)")
+            }
         }
+    }
+}
+
+private struct ToolbarBoardScenesControls: View {
+    @Bindable var state: SessionState
+    let isToolbarActive: Bool
+
+    var body: some View {
+        Divider().frame(height: 18)
+
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+            state.captureBoardScene()
+        } label: { isHovered in
+            HStack(spacing: 4) {
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("Scene")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background {
+                if isHovered {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .help("Capture Scene (\(state.shortcut(for: .captureScene).displayString))")
+
+        if !state.boardScenes.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 3) {
+                    ForEach(Array(state.boardScenes.enumerated()), id: \.element.id) { index, scene in
+                        ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
+                            state.navigateToBoardScene(id: scene.id)
+                        } label: { isHovered in
+                            Text("S\(index + 1)")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background {
+                                    Capsule().fill(
+                                        isHovered
+                                            ? Color.accentColor.opacity(0.28)
+                                            : Color.primary.opacity(0.10)
+                                    )
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .help("Jump to \(scene.name) (right-click to delete)")
+                        .contextMenu {
+                            Button("Delete \(scene.name)", role: .destructive) {
+                                state.deleteBoardScene(id: scene.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 260)
+        }
+    }
+}
+
+private struct ToolbarBoardExportAndClearControls: View {
+    @Bindable var state: SessionState
+    @Binding var activeDrawer: FloatingToolbarActiveDrawer
+    let isToolbarActive: Bool
+
+    var body: some View {
+        Divider().frame(height: 18)
+
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+            activeDrawer = .none
+            state.saveWhiteboardAsPDF()
+        } label: { isHovered in
+            HStack(spacing: 4) {
+                Image(systemName: "square.and.arrow.down")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("Save .wb")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background {
+                if isHovered {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .help("Save Whiteboard (.wb)…")
+
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+            state.clearWhiteboard()
+        } label: { isHovered in
+            Image(systemName: "trash")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 26, height: 24)
+                .background {
+                    if isHovered {
+                        Circle().fill(Color.primary.opacity(0.12))
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .help("Clear Whiteboard")
     }
 }
 

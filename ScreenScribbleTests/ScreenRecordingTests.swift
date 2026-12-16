@@ -1088,6 +1088,204 @@ struct ScreenRecordingTests {
         #expect(audioTracks.count == 2)
     }
 
+    @Test func `RealtimeStereoAudioMixer ring buffer wrap-around past 262144 frames zeroes stale audio and handles overflow jumps`() throws {
+        let mixer = RealtimeStereoAudioMixer()
+        let origin = CMTime(value: 0, timescale: 48_000)
+        mixer.setOriginPTS(origin)
+
+        let chunkFrames = RealtimeStereoAudioMixer.emitChunkFrames // 960
+        let loudChunks = 290 // 290 * 960 = 278,400 frames (> 262,144 ringCapacity)
+        var emitted: [CMSampleBuffer] = []
+
+        for step in 0..<loudChunks {
+            let pts = CMTime(value: CMTimeValue(step * chunkFrames), timescale: 48_000)
+            let sysBuf = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: chunkFrames,
+                presentationTime: pts,
+                left: { _ in 0.40 },
+                right: { _ in -0.35 }
+            )
+            let micBuf = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: chunkFrames,
+                presentationTime: pts,
+                generator: { _ in 0.25 }
+            )
+            mixer.ingest(sysBuf, source: .system) { emitted.append($0) }
+            mixer.ingest(micBuf, source: .microphone) { emitted.append($0) }
+        }
+
+        // Now switch both sources to pure silence well past one full ring wrap-around.
+        let silentChunks = 16
+        for offset in 0..<silentChunks {
+            let step = loudChunks + offset
+            let pts = CMTime(value: CMTimeValue(step * chunkFrames), timescale: 48_000)
+            let silentSys = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: chunkFrames,
+                presentationTime: pts,
+                left: { _ in 0 },
+                right: { _ in 0 }
+            )
+            let silentMic = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: chunkFrames,
+                presentationTime: pts,
+                generator: { _ in 0 }
+            )
+            mixer.ingest(silentSys, source: .system) { emitted.append($0) }
+            mixer.ingest(silentMic, source: .microphone) { emitted.append($0) }
+        }
+        mixer.flushRemaining { emitted.append($0) }
+
+        #expect(emitted.count == loudChunks + silentChunks)
+        // Every emitted sample in the final silent chunks must be exact 0.0 (no stale ring wrap-around leakage).
+        for silentBuf in emitted.suffix(silentChunks) {
+            let samples = readInterleavedStereoFloats(in: silentBuf)
+            #expect(samples.count == chunkFrames * 2)
+            #expect(samples.allSatisfy { $0 == 0 })
+        }
+
+        // Also verify extreme timeline jump (> 4s maxAccumulatorFrames) zeroes skipped slots before wrapping.
+        let jumpMixer = RealtimeStereoAudioMixer()
+        jumpMixer.setOriginPTS(origin)
+        var jumpEmitted: [CMSampleBuffer] = []
+        let loudEarly = try makeMonoFloatAudioSampleBuffer(
+            sampleRate: 48_000,
+            frameCount: chunkFrames,
+            presentationTime: origin,
+            generator: { _ in 0.5 }
+        )
+        jumpMixer.ingest(loudEarly, source: .microphone) { jumpEmitted.append($0) }
+
+        let jumpPTS = CMTime(value: CMTimeValue(RealtimeStereoAudioMixer.ringCapacity + chunkFrames), timescale: 48_000)
+        let silentAfterJump = try makeMonoFloatAudioSampleBuffer(
+            sampleRate: 48_000,
+            frameCount: chunkFrames,
+            presentationTime: jumpPTS,
+            generator: { _ in 0 }
+        )
+        jumpMixer.ingest(silentAfterJump, source: .microphone) { jumpEmitted.append($0) }
+        jumpMixer.flushRemaining { jumpEmitted.append($0) }
+
+        let lastJumpBuf = try #require(jumpEmitted.last)
+        let jumpSamples = readInterleavedStereoFloats(in: lastJumpBuf)
+        #expect(jumpSamples.allSatisfy { $0 == 0 })
+    }
+
+    @Test func `direct VoiceIsolation processToMonoBuffer feeds RealtimeStereoAudioMixer ingestMonoFloat and mixed MP4`() async throws {
+        let processor = MicrophoneVoiceIsolationProcessor()
+        let mixer = RealtimeStereoAudioMixer()
+        let origin = CMTime(value: 48_000, timescale: 48_000)
+        mixer.setOriginPTS(origin)
+
+        let sampleRate: Double = 48_000
+        let framesPerChunk = 960
+        var directEmitted: [CMSampleBuffer] = []
+        var directCallbackCount = 0
+
+        for step in 0..<15 {
+            // Start 120 ms past origin so latency-compensated (~92 ms) PTS stays >= origin for all chunks.
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(5_760 + step * framesPerChunk), timescale: 48_000))
+            let sysBuf = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: sampleRate,
+                frameCount: framesPerChunk,
+                presentationTime: pts,
+                left: { _ in 0 },
+                right: { _ in 0 }
+            )
+            mixer.ingest(sysBuf, source: .system) { directEmitted.append($0) }
+
+            let micBuf = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: sampleRate,
+                frameCount: framesPerChunk,
+                presentationTime: pts,
+                generator: { i in
+                    let t = Float(step * framesPerChunk + i) / Float(sampleRate)
+                    return sin(2.0 * .pi * 220.0 * t) * 0.35
+                }
+            )
+            let ok = processor.processToMonoBuffer(micBuf) { monoSamples, rate, compensatedPTS in
+                directCallbackCount += 1
+                #expect(monoSamples.count == framesPerChunk)
+                #expect(rate == sampleRate)
+                #expect(CMTimeCompare(compensatedPTS, pts) <= 0)
+                mixer.ingestMonoFloat(monoSamples, sampleRate: rate, presentationTime: compensatedPTS, source: .microphone) {
+                    directEmitted.append($0)
+                }
+            }
+            #expect(ok == true)
+        }
+
+        let flushedTail = processor.flushTailToMonoBuffer { monoSamples, rate, tailPTS in
+            #expect(monoSamples.count > 0)
+            mixer.ingestMonoFloat(monoSamples, sampleRate: rate, presentationTime: tailPTS, source: .microphone) {
+                directEmitted.append($0)
+            }
+        }
+        #expect(flushedTail == true)
+        mixer.flushRemaining { directEmitted.append($0) }
+
+        #expect(directCallbackCount == 15)
+        #expect(mixer.micPacketsAccepted == 16)
+        #expect(!directEmitted.isEmpty)
+
+        // End-to-end mixed + voice-isolated RecordingAssetWriter verification.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-mixed-iso-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("mixed_voice_iso.mp4")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .h264,
+            colorProfile: .rec709,
+            quality: .standard,
+            use10BitHEVC: false
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: true,
+            captureMicrophone: true,
+            enableMicrophoneVoiceIsolation: true,
+            separateAudioTracks: false
+        )
+        try writer.start()
+
+        var audioStep = 0
+        for index in 0..<12 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            _ = writer.appendPixelBuffer(pb, presentationTime: CMTime(value: CMTimeValue(index), timescale: 30))
+            let targetAudioStep = min(20, ((index + 1) * 20 + 11) / 12)
+            while audioStep < targetAudioStep {
+                let pts = CMTime(value: CMTimeValue(audioStep * 960), timescale: 48_000)
+                let sys = try makeStereoInterleavedFloatSampleBuffer(
+                    sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                    left: { _ in 0 }, right: { _ in 0 }
+                )
+                let mic = try makeMonoFloatAudioSampleBuffer(
+                    sampleRate: 48_000, frameCount: 960, presentationTime: pts,
+                    generator: { i in sin(Float(audioStep * 960 + i) * 0.05) * 0.25 }
+                )
+                writer.writerQueue.sync {
+                    writer.appendStreamSampleBuffer(sys, of: .audio)
+                    writer.appendStreamSampleBuffer(mic, of: .microphone)
+                }
+                audioStep += 1
+            }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+
+        let savedURL = try await writer.finish().get()
+        let asset = AVURLAsset(url: savedURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(audioTracks.count == 1)
+    }
+
     private func makeStereoNonInterleavedFloatSampleBuffer(
         sampleRate: Double,
         frameCount: Int,

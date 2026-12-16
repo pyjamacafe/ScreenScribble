@@ -876,6 +876,7 @@ final class SessionState {
     @ObservationIgnored private var pendingWrites: [String: @MainActor () -> Void] = [:]
     @ObservationIgnored private var pendingPersistenceTask: Task<Void, Never>?
     @ObservationIgnored private var isBatchUpdatingCamera = false
+    @ObservationIgnored private var isResettingDefaults = false
 
     // Live overlay state
     var isOverlayVisible: Bool = false
@@ -883,13 +884,18 @@ final class SessionState {
     var isToolbarVisible: Bool = false
     var activeTool: AnnotationTool = .pen {
         didSet {
+            guard activeTool != oldValue else { return }
             if activeTool != .focus {
                 lastNonFocusTool = activeTool
             }
         }
     }
     private(set) var lastNonFocusTool: AnnotationTool = .pen
-    var boardMode: BoardMode = .transparent
+    var boardMode: BoardMode = .transparent {
+        didSet {
+            guard boardMode != oldValue else { return }
+        }
+    }
     var canUndo: Bool = false
     var canRedo: Bool = false
     var hasStrokes: Bool = false
@@ -904,8 +910,11 @@ final class SessionState {
     // Persisted preferences
     var penColor: PenColor {
         didSet {
-            defaults.set(penColor.rawValue, forKey: DefaultsKey.penColor)
-            onVisualConfigChanged?()
+            guard penColor != oldValue else { return }
+            persist(penColor.rawValue, forKey: DefaultsKey.penColor)
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -927,7 +936,9 @@ final class SessionState {
                     defaults.set(data, forKey: DefaultsKey.lightBoardPalette)
                 }
             }
-            onVisualConfigChanged?()
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -949,7 +960,9 @@ final class SessionState {
                     defaults.set(data, forKey: DefaultsKey.darkBoardPalette)
                 }
             }
-            onVisualConfigChanged?()
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -977,8 +990,10 @@ final class SessionState {
             let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, activePalette.count - 1))
             if clamped != selectedBoardPaletteIndex { selectedBoardPaletteIndex = clamped; return }
             guard selectedBoardPaletteIndex != oldValue else { return }
-            defaults.set(selectedBoardPaletteIndex, forKey: DefaultsKey.selectedBoardPaletteIndex)
-            onVisualConfigChanged?()
+            persist(selectedBoardPaletteIndex, forKey: DefaultsKey.selectedBoardPaletteIndex)
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -1016,8 +1031,11 @@ final class SessionState {
 
     var penWidth: PenWidth {
         didSet {
-            defaults.set(penWidth.rawValue, forKey: DefaultsKey.penWidth)
-            onVisualConfigChanged?()
+            guard penWidth != oldValue else { return }
+            persist(penWidth.rawValue, forKey: DefaultsKey.penWidth)
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -1043,7 +1061,7 @@ final class SessionState {
             let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0...8.0, fallback: 2.5) : 2.5
             let clamped = Self.clampFinite(fillGapTolerance, to: 0...8.0, fallback: fallback)
             if clamped != fillGapTolerance { fillGapTolerance = clamped; return }
-            defaults.set(Double(fillGapTolerance), forKey: DefaultsKey.fillGapTolerance)
+            persist(Double(fillGapTolerance), forKey: DefaultsKey.fillGapTolerance)
         }
     }
 
@@ -1051,15 +1069,17 @@ final class SessionState {
     var fillOverlapMode: FillOverlapMode {
         didSet {
             guard fillOverlapMode != oldValue else { return }
-            defaults.set(fillOverlapMode.rawValue, forKey: DefaultsKey.fillOverlapMode)
+            persist(fillOverlapMode.rawValue, forKey: DefaultsKey.fillOverlapMode)
         }
     }
 
     var sharpieColor: SharpieColor {
         didSet {
             guard sharpieColor != oldValue else { return }
-            defaults.set(sharpieColor.rawValue, forKey: DefaultsKey.sharpieColor)
-            onVisualConfigChanged?()
+            persist(sharpieColor.rawValue, forKey: DefaultsKey.sharpieColor)
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -1067,7 +1087,7 @@ final class SessionState {
     var sharpiePersistent: Bool {
         didSet {
             guard sharpiePersistent != oldValue else { return }
-            defaults.set(sharpiePersistent, forKey: DefaultsKey.sharpiePersistent)
+            persist(sharpiePersistent, forKey: DefaultsKey.sharpiePersistent)
         }
     }
 
@@ -1082,7 +1102,9 @@ final class SessionState {
             scheduleDebouncedWrite(forKey: DefaultsKey.sharpieFadeDuration) {
                 defaults.set(value, forKey: DefaultsKey.sharpieFadeDuration)
             }
-            onVisualConfigChanged?()
+            if !isResettingDefaults {
+                onVisualConfigChanged?()
+            }
         }
     }
 
@@ -1097,7 +1119,9 @@ final class SessionState {
             scheduleDebouncedWrite(forKey: DefaultsKey.focusRadius) {
                 defaults.set(value, forKey: DefaultsKey.focusRadius)
             }
-            (onFocusConfigChanged ?? onVisualConfigChanged)?()
+            if !isResettingDefaults {
+                (onFocusConfigChanged ?? onVisualConfigChanged)?()
+            }
         }
     }
 
@@ -1112,46 +1136,52 @@ final class SessionState {
             scheduleDebouncedWrite(forKey: DefaultsKey.focusDimOpacity) {
                 defaults.set(value, forKey: DefaultsKey.focusDimOpacity)
             }
-            (onFocusConfigChanged ?? onVisualConfigChanged)?()
+            if !isResettingDefaults {
+                (onFocusConfigChanged ?? onVisualConfigChanged)?()
+            }
         }
     }
 
     var autoClearOnHide: Bool {
-        didSet { defaults.set(autoClearOnHide, forKey: DefaultsKey.autoClearOnHide) }
+        didSet { persist(autoClearOnHide, forKey: DefaultsKey.autoClearOnHide) }
     }
 
     var virtualDisplayPreset: VirtualDisplayPreset {
-        didSet { defaults.set(virtualDisplayPreset.rawValue, forKey: DefaultsKey.virtualDisplayPreset) }
+        didSet { persist(virtualDisplayPreset.rawValue, forKey: DefaultsKey.virtualDisplayPreset) }
     }
 
     var virtualDisplayAutoMirror: Bool {
-        didSet { defaults.set(virtualDisplayAutoMirror, forKey: DefaultsKey.virtualDisplayAutoMirror) }
+        didSet { persist(virtualDisplayAutoMirror, forKey: DefaultsKey.virtualDisplayAutoMirror) }
     }
 
     /// Automatically enables macOS menu bar auto-hide while the Virtual Screen is active and restores the prior state on deactivation.
     var virtualDisplayAutoHideMenuBar: Bool {
-        didSet { defaults.set(virtualDisplayAutoHideMenuBar, forKey: DefaultsKey.virtualDisplayAutoHideMenuBar) }
+        didSet { persist(virtualDisplayAutoHideMenuBar, forKey: DefaultsKey.virtualDisplayAutoHideMenuBar) }
     }
 
     /// Automatically enables macOS Dock auto-hide while the Virtual Screen is active and restores the prior state on deactivation.
     var virtualDisplayAutoHideDock: Bool {
-        didSet { defaults.set(virtualDisplayAutoHideDock, forKey: DefaultsKey.virtualDisplayAutoHideDock) }
+        didSet { persist(virtualDisplayAutoHideDock, forKey: DefaultsKey.virtualDisplayAutoHideDock) }
     }
 
     /// When enabled, canvas drawing strictly accepts stylus/Apple Pencil (`.tabletPoint`) input
     /// and ignores non-stylus mouse/trackpad clicks.
     var pencilOnlyMode: Bool {
         didSet {
-            defaults.set(pencilOnlyMode, forKey: DefaultsKey.pencilOnlyMode)
-            DiagnosticLogger.shared.log("state", "pencilOnlyMode", details: "enabled=\(self.pencilOnlyMode)")
+            persist(pencilOnlyMode, forKey: DefaultsKey.pencilOnlyMode)
+            if !isResettingDefaults {
+                DiagnosticLogger.shared.log("state", "pencilOnlyMode", details: "enabled=\(self.pencilOnlyMode)")
+            }
         }
     }
 
     /// Opt-in diagnostic logging for troubleshooting Sidecar/iPad touch, stylus, focus, and overlay issues.
     var diagnosticLoggingEnabled: Bool {
         didSet {
-            defaults.set(diagnosticLoggingEnabled, forKey: DefaultsKey.diagnosticLoggingEnabled)
-            onDiagnosticLoggingChanged?(diagnosticLoggingEnabled)
+            persist(diagnosticLoggingEnabled, forKey: DefaultsKey.diagnosticLoggingEnabled)
+            if !isResettingDefaults {
+                onDiagnosticLoggingChanged?(diagnosticLoggingEnabled)
+            }
         }
     }
 
@@ -1160,29 +1190,32 @@ final class SessionState {
         didSet {
             let normalized: BoardMode = (preferredBoardStyle == .blackboard) ? .blackboard : .whiteboard
             if normalized != preferredBoardStyle { preferredBoardStyle = normalized; return }
-            defaults.set(preferredBoardStyle.rawValue, forKey: DefaultsKey.defaultBoardStyle)
+            persist(preferredBoardStyle.rawValue, forKey: DefaultsKey.defaultBoardStyle)
         }
     }
 
     /// Background pattern rendered on Whiteboard / Blackboard (Dots, Grid, Ruled, or None).
     var boardPattern: BoardPattern {
         didSet {
-            defaults.set(boardPattern.rawValue, forKey: DefaultsKey.boardPattern)
-            onToolOrBoardChanged?()
+            guard boardPattern != oldValue else { return }
+            persist(boardPattern.rawValue, forKey: DefaultsKey.boardPattern)
+            if !isResettingDefaults {
+                onToolOrBoardChanged?()
+            }
         }
     }
 
     /// Automatically saves each whiteboard session as a Tissue Box `.wb` file into `whiteboardSaveDirectoryPath`.
     var whiteboardAutoSaveEnabled: Bool {
         didSet {
-            defaults.set(whiteboardAutoSaveEnabled, forKey: DefaultsKey.whiteboardAutoSaveEnabled)
+            persist(whiteboardAutoSaveEnabled, forKey: DefaultsKey.whiteboardAutoSaveEnabled)
         }
     }
 
     /// Dedicated directory where `.wb` whiteboard sessions are auto-saved (empty = default `~/Documents/ScreenScribble Whiteboards`).
     var whiteboardSaveDirectoryPath: String {
         didSet {
-            defaults.set(whiteboardSaveDirectoryPath, forKey: DefaultsKey.whiteboardSaveDirectoryPath)
+            persist(whiteboardSaveDirectoryPath, forKey: DefaultsKey.whiteboardSaveDirectoryPath)
         }
     }
 
@@ -1204,24 +1237,32 @@ final class SessionState {
     /// Persistent set of display UUIDs excluded from scribbling (all displays enabled by default).
     var excludedDisplayIDs: Set<String> {
         didSet {
-            defaults.set(Array(excludedDisplayIDs), forKey: DefaultsKey.excludedDisplayIDs)
-            onDisplaySelectionChanged?()
+            guard excludedDisplayIDs != oldValue else { return }
+            persist(Array(excludedDisplayIDs), forKey: DefaultsKey.excludedDisplayIDs)
+            if !isResettingDefaults {
+                onDisplaySelectionChanged?()
+            }
         }
     }
 
     /// Persistent set of display UUIDs locked to Apple Pencil / stylus input only (e.g., Sidecar iPad).
     var pencilOnlyDisplayIDs: Set<String> {
         didSet {
-            defaults.set(Array(pencilOnlyDisplayIDs), forKey: DefaultsKey.pencilOnlyDisplayIDs)
-            DiagnosticLogger.shared.log("state", "pencilOnlyDisplays", details: "count=\(self.pencilOnlyDisplayIDs.count)")
+            guard pencilOnlyDisplayIDs != oldValue else { return }
+            persist(Array(pencilOnlyDisplayIDs), forKey: DefaultsKey.pencilOnlyDisplayIDs)
+            if !isResettingDefaults {
+                DiagnosticLogger.shared.log("state", "pencilOnlyDisplays", details: "count=\(self.pencilOnlyDisplayIDs.count)")
+            }
         }
     }
 
     /// Independently toggleable KeyCastr-style keystroke HUD (works even when drawing overlay is hidden).
     var showKeystrokes: Bool {
         didSet {
-            defaults.set(showKeystrokes, forKey: DefaultsKey.showKeystrokes)
-            onKeystrokesConfigChanged?()
+            persist(showKeystrokes, forKey: DefaultsKey.showKeystrokes)
+            if !isResettingDefaults {
+                onKeystrokesConfigChanged?()
+            }
         }
     }
 
@@ -1230,8 +1271,10 @@ final class SessionState {
             let clamped = min(max(keystrokeMaxCount, 1), 10)
             if clamped != keystrokeMaxCount { keystrokeMaxCount = clamped; return }
             guard keystrokeMaxCount != oldValue else { return }
-            defaults.set(keystrokeMaxCount, forKey: DefaultsKey.keystrokeMaxCount)
-            onKeystrokesConfigChanged?()
+            persist(keystrokeMaxCount, forKey: DefaultsKey.keystrokeMaxCount)
+            if !isResettingDefaults {
+                onKeystrokesConfigChanged?()
+            }
         }
     }
 
@@ -1254,8 +1297,10 @@ final class SessionState {
     var keystrokePosition: KeystrokePosition {
         didSet {
             guard keystrokePosition != oldValue else { return }
-            defaults.set(keystrokePosition.rawValue, forKey: DefaultsKey.keystrokePosition)
-            onKeystrokesConfigChanged?()
+            persist(keystrokePosition.rawValue, forKey: DefaultsKey.keystrokePosition)
+            if !isResettingDefaults {
+                onKeystrokesConfigChanged?()
+            }
         }
     }
 
@@ -1264,10 +1309,10 @@ final class SessionState {
         didSet {
             guard keystrokeIgnoredApps != oldValue else { return }
             ignoredKeystrokeBundleIDs = Set(keystrokeIgnoredApps.map(\.bundleIdentifier))
-            if let data = try? Self.jsonEncoder.encode(keystrokeIgnoredApps) {
-                defaults.set(data, forKey: DefaultsKey.keystrokeIgnoredApps)
+            persistEncoded(keystrokeIgnoredApps, forKey: DefaultsKey.keystrokeIgnoredApps)
+            if !isResettingDefaults {
+                onKeystrokesConfigChanged?()
             }
-            onKeystrokesConfigChanged?()
         }
     }
 
@@ -1278,10 +1323,10 @@ final class SessionState {
         didSet {
             guard keystrokeIgnoredShortcuts != oldValue else { return }
             ignoredKeystrokeShortcuts = Set(keystrokeIgnoredShortcuts)
-            if let data = try? Self.jsonEncoder.encode(keystrokeIgnoredShortcuts) {
-                defaults.set(data, forKey: DefaultsKey.keystrokeIgnoredShortcuts)
+            persistEncoded(keystrokeIgnoredShortcuts, forKey: DefaultsKey.keystrokeIgnoredShortcuts)
+            if !isResettingDefaults {
+                onKeystrokesConfigChanged?()
             }
-            onKeystrokesConfigChanged?()
         }
     }
 
@@ -1293,8 +1338,10 @@ final class SessionState {
     var showCameraOverlay: Bool {
         didSet {
             guard showCameraOverlay != oldValue else { return }
-            defaults.set(showCameraOverlay, forKey: DefaultsKey.showCameraOverlay)
-            onCameraConfigChanged?()
+            persist(showCameraOverlay, forKey: DefaultsKey.showCameraOverlay)
+            if !isResettingDefaults {
+                onCameraConfigChanged?()
+            }
         }
     }
 
@@ -1309,13 +1356,13 @@ final class SessionState {
                 return
             }
             guard selectedCameraIDs != oldValue else { return }
-            defaults.set(selectedCameraIDs, forKey: DefaultsKey.selectedCameraIDs)
+            persist(selectedCameraIDs, forKey: DefaultsKey.selectedCameraIDs)
             let allowedSet = Set(selectedCameraIDs)
             let filteredEnabled = enabledCameraIDs.filter { allowedSet.contains($0) }
             if filteredEnabled != enabledCameraIDs {
                 enabledCameraIDs = filteredEnabled
             }
-            if !isBatchUpdatingCamera {
+            if !isBatchUpdatingCamera && !isResettingDefaults {
                 onCameraConfigChanged?()
             }
         }
@@ -1330,8 +1377,8 @@ final class SessionState {
                 return
             }
             guard enabledCameraIDs != oldValue else { return }
-            defaults.set(enabledCameraIDs, forKey: DefaultsKey.enabledCameraIDs)
-            if !isBatchUpdatingCamera {
+            persist(enabledCameraIDs, forKey: DefaultsKey.enabledCameraIDs)
+            if !isBatchUpdatingCamera && !isResettingDefaults {
                 onCameraConfigChanged?()
             }
         }
@@ -1342,7 +1389,7 @@ final class SessionState {
     var knownCameraNames: [String: String] {
         didSet {
             guard knownCameraNames != oldValue else { return }
-            defaults.set(knownCameraNames, forKey: DefaultsKey.knownCameraNames)
+            persist(knownCameraNames, forKey: DefaultsKey.knownCameraNames)
         }
     }
 
@@ -1350,7 +1397,7 @@ final class SessionState {
     var editingCameraID: String {
         didSet {
             guard editingCameraID != oldValue else { return }
-            defaults.set(editingCameraID, forKey: DefaultsKey.selectedCameraID)
+            persist(editingCameraID, forKey: DefaultsKey.selectedCameraID)
         }
     }
 
@@ -1365,7 +1412,7 @@ final class SessionState {
                     defaults.set(data, forKey: DefaultsKey.cameraProfiles)
                 }
             }
-            if !isBatchUpdatingCamera {
+            if !isBatchUpdatingCamera && !isResettingDefaults {
                 (onCameraAppearanceChanged ?? onCameraConfigChanged)?()
             }
         }
@@ -1376,7 +1423,7 @@ final class SessionState {
     /// Directory where screen recordings are saved (empty = default `~/Movies/ScreenScribble`).
     var recordingSaveDirectoryPath: String {
         didSet {
-            defaults.set(recordingSaveDirectoryPath, forKey: DefaultsKey.recordingSaveDirectoryPath)
+            persist(recordingSaveDirectoryPath, forKey: DefaultsKey.recordingSaveDirectoryPath)
         }
     }
 
@@ -1390,70 +1437,70 @@ final class SessionState {
 
     var recordingFrameRate: RecordingFrameRate {
         didSet {
-            defaults.set(recordingFrameRate.rawValue, forKey: DefaultsKey.recordingFrameRate)
+            persist(recordingFrameRate.rawValue, forKey: DefaultsKey.recordingFrameRate)
         }
     }
 
     var recordingCodec: RecordingCodec {
         didSet {
-            defaults.set(recordingCodec.rawValue, forKey: DefaultsKey.recordingCodec)
+            persist(recordingCodec.rawValue, forKey: DefaultsKey.recordingCodec)
         }
     }
 
     var recordingFileFormat: RecordingFileFormat {
         didSet {
-            defaults.set(recordingFileFormat.rawValue, forKey: DefaultsKey.recordingFileFormat)
+            persist(recordingFileFormat.rawValue, forKey: DefaultsKey.recordingFileFormat)
         }
     }
 
     var recordingResolutionScale: RecordingResolutionScale {
         didSet {
-            defaults.set(recordingResolutionScale.rawValue, forKey: DefaultsKey.recordingResolutionScale)
+            persist(recordingResolutionScale.rawValue, forKey: DefaultsKey.recordingResolutionScale)
         }
     }
 
     var recordingColorProfile: RecordingColorProfile {
         didSet {
-            defaults.set(recordingColorProfile.rawValue, forKey: DefaultsKey.recordingColorProfile)
+            persist(recordingColorProfile.rawValue, forKey: DefaultsKey.recordingColorProfile)
         }
     }
 
     var recordingQuality: RecordingQuality {
         didSet {
-            defaults.set(recordingQuality.rawValue, forKey: DefaultsKey.recordingQuality)
+            persist(recordingQuality.rawValue, forKey: DefaultsKey.recordingQuality)
         }
     }
 
     /// Enables 10-bit HEVC Main10 (`l10r` capture) when HEVC codec is active for richer colors and zero gradient banding.
     var recording10BitHEVC: Bool {
         didSet {
-            defaults.set(recording10BitHEVC, forKey: DefaultsKey.recording10BitHEVC)
+            persist(recording10BitHEVC, forKey: DefaultsKey.recording10BitHEVC)
         }
     }
 
     /// Persistent display UUID to record, or empty string for Auto (prefers active Virtual Screen, else cursor/main display).
     var recordingTargetDisplayID: String {
         didSet {
-            defaults.set(recordingTargetDisplayID, forKey: DefaultsKey.recordingTargetDisplayID)
+            persist(recordingTargetDisplayID, forKey: DefaultsKey.recordingTargetDisplayID)
         }
     }
 
     var recordSystemAudio: Bool {
         didSet {
-            defaults.set(recordSystemAudio, forKey: DefaultsKey.recordSystemAudio)
+            persist(recordSystemAudio, forKey: DefaultsKey.recordSystemAudio)
         }
     }
 
     var recordMicrophone: Bool {
         didSet {
-            defaults.set(recordMicrophone, forKey: DefaultsKey.recordMicrophone)
+            persist(recordMicrophone, forKey: DefaultsKey.recordMicrophone)
         }
     }
 
     /// `AVCaptureDevice.uniqueID` of selected microphone, or empty string for System Default.
     var selectedMicrophoneID: String {
         didSet {
-            defaults.set(selectedMicrophoneID, forKey: DefaultsKey.selectedMicrophoneID)
+            persist(selectedMicrophoneID, forKey: DefaultsKey.selectedMicrophoneID)
         }
     }
 
@@ -1462,13 +1509,13 @@ final class SessionState {
     /// permission re-registration only prompts recording users (never annotation-only users).
     var hasUsedScreenRecording: Bool {
         didSet {
-            defaults.set(hasUsedScreenRecording, forKey: DefaultsKey.hasUsedScreenRecording)
+            persist(hasUsedScreenRecording, forKey: DefaultsKey.hasUsedScreenRecording)
         }
     }
 
     var recordingAutoBoostMicVolume: Bool {
         didSet {
-            defaults.set(recordingAutoBoostMicVolume, forKey: DefaultsKey.recordingAutoBoostMicVolume)
+            persist(recordingAutoBoostMicVolume, forKey: DefaultsKey.recordingAutoBoostMicVolume)
         }
     }
 
@@ -1476,7 +1523,7 @@ final class SessionState {
     /// unless macOS Control Center Voice Isolation is already active on the audio route.
     var recordingMicrophoneVoiceIsolation: Bool {
         didSet {
-            defaults.set(recordingMicrophoneVoiceIsolation, forKey: DefaultsKey.recordingMicrophoneVoiceIsolation)
+            persist(recordingMicrophoneVoiceIsolation, forKey: DefaultsKey.recordingMicrophoneVoiceIsolation)
         }
     }
 
@@ -1485,25 +1532,25 @@ final class SessionState {
     /// When `true`, System Audio and Microphone are written as two separate audio tracks for NLE editors.
     var recordingSeparateAudioTracks: Bool {
         didSet {
-            defaults.set(recordingSeparateAudioTracks, forKey: DefaultsKey.recordingSeparateAudioTracks)
+            persist(recordingSeparateAudioTracks, forKey: DefaultsKey.recordingSeparateAudioTracks)
         }
     }
 
     var recordingShowCursor: Bool {
         didSet {
-            defaults.set(recordingShowCursor, forKey: DefaultsKey.recordingShowCursor)
+            persist(recordingShowCursor, forKey: DefaultsKey.recordingShowCursor)
         }
     }
 
     var recordingHideToolbar: Bool {
         didSet {
-            defaults.set(recordingHideToolbar, forKey: DefaultsKey.recordingHideToolbar)
+            persist(recordingHideToolbar, forKey: DefaultsKey.recordingHideToolbar)
         }
     }
 
     var recordingRevealOnFinish: Bool {
         didSet {
-            defaults.set(recordingRevealOnFinish, forKey: DefaultsKey.recordingRevealOnFinish)
+            persist(recordingRevealOnFinish, forKey: DefaultsKey.recordingRevealOnFinish)
         }
     }
 
@@ -1511,7 +1558,7 @@ final class SessionState {
     /// and disables it again when recording stops (if it was not already active).
     var recordingAutoEnable720pHiDPI: Bool {
         didSet {
-            defaults.set(recordingAutoEnable720pHiDPI, forKey: DefaultsKey.recordingAutoEnable720pHiDPI)
+            persist(recordingAutoEnable720pHiDPI, forKey: DefaultsKey.recordingAutoEnable720pHiDPI)
         }
     }
 
@@ -1520,8 +1567,10 @@ final class SessionState {
     /// restored when re-enabled.
     var isAppEnabled: Bool {
         didSet {
-            defaults.set(isAppEnabled, forKey: DefaultsKey.isAppEnabled)
-            onAppEnabledChanged?(isAppEnabled)
+            persist(isAppEnabled, forKey: DefaultsKey.isAppEnabled)
+            if !isResettingDefaults {
+                onAppEnabledChanged?(isAppEnabled)
+            }
         }
     }
 
@@ -1529,9 +1578,7 @@ final class SessionState {
     var savedSubControlState: SavedSubControlState {
         didSet {
             guard savedSubControlState != oldValue else { return }
-            if let data = try? Self.jsonEncoder.encode(savedSubControlState) {
-                defaults.set(data, forKey: DefaultsKey.savedSubControlState)
-            }
+            persistEncoded(savedSubControlState, forKey: DefaultsKey.savedSubControlState)
         }
     }
 
@@ -1539,7 +1586,7 @@ final class SessionState {
     var hasCompletedOnboarding: Bool {
         didSet {
             guard hasCompletedOnboarding != oldValue else { return }
-            defaults.set(hasCompletedOnboarding, forKey: DefaultsKey.hasCompletedOnboarding)
+            persist(hasCompletedOnboarding, forKey: DefaultsKey.hasCompletedOnboarding)
         }
     }
 
@@ -1547,28 +1594,10 @@ final class SessionState {
     var shortcuts: [ShortcutAction: KeyShortcut] {
         didSet {
             guard shortcuts != oldValue else { return }
+            guard !isResettingDefaults else { return }
             let encodedMap = Dictionary(uniqueKeysWithValues: shortcuts.map { ($0.key.rawValue, $0.value) })
-            if let data = try? Self.jsonEncoder.encode(encodedMap) {
-                defaults.set(data, forKey: DefaultsKey.customShortcuts)
-            }
-            if let appToggle = shortcuts[.toggleAppEnabled], appToggle != oldValue[.toggleAppEnabled] {
-                onAppEnabledHotkeyChanged?(appToggle)
-            }
-            if let toggle = shortcuts[.toggleOverlay], toggle != oldValue[.toggleOverlay] {
-                onHotkeyChanged?(toggle)
-            }
-            if let ksToggle = shortcuts[.toggleKeystrokes], ksToggle != oldValue[.toggleKeystrokes] {
-                onKeystrokesHotkeyChanged?(ksToggle)
-            }
-            if let camToggle = shortcuts[.toggleCamera], camToggle != oldValue[.toggleCamera] {
-                onCameraHotkeyChanged?(camToggle)
-            }
-            if let camCycle = shortcuts[.cycleCameraPosition], camCycle != oldValue[.cycleCameraPosition] {
-                onCameraCyclePositionHotkeyChanged?(camCycle)
-            }
-            if let recToggle = shortcuts[.toggleRecording], recToggle != oldValue[.toggleRecording] {
-                onRecordingHotkeyChanged?(recToggle)
-            }
+            persistEncoded(encodedMap, forKey: DefaultsKey.customShortcuts)
+            notifyChangedGlobalHotkeys(from: oldValue, to: shortcuts)
         }
     }
 
@@ -1890,7 +1919,44 @@ final class SessionState {
 
     // MARK: - Persistence Debouncing
 
+    private func persist(_ value: Any?, forKey key: String) {
+        guard !isResettingDefaults else { return }
+        defaults.set(value, forKey: key)
+    }
+
+    private func persistEncoded<T: Encodable>(_ value: T, forKey key: String) {
+        guard !isResettingDefaults else { return }
+        if let data = try? Self.jsonEncoder.encode(value) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    private func notifyChangedGlobalHotkeys(
+        from oldShortcuts: [ShortcutAction: KeyShortcut],
+        to newShortcuts: [ShortcutAction: KeyShortcut]
+    ) {
+        if let appToggle = newShortcuts[.toggleAppEnabled], appToggle != oldShortcuts[.toggleAppEnabled] {
+            onAppEnabledHotkeyChanged?(appToggle)
+        }
+        if let toggle = newShortcuts[.toggleOverlay], toggle != oldShortcuts[.toggleOverlay] {
+            onHotkeyChanged?(toggle)
+        }
+        if let ksToggle = newShortcuts[.toggleKeystrokes], ksToggle != oldShortcuts[.toggleKeystrokes] {
+            onKeystrokesHotkeyChanged?(ksToggle)
+        }
+        if let camToggle = newShortcuts[.toggleCamera], camToggle != oldShortcuts[.toggleCamera] {
+            onCameraHotkeyChanged?(camToggle)
+        }
+        if let camCycle = newShortcuts[.cycleCameraPosition], camCycle != oldShortcuts[.cycleCameraPosition] {
+            onCameraCyclePositionHotkeyChanged?(camCycle)
+        }
+        if let recToggle = newShortcuts[.toggleRecording], recToggle != oldShortcuts[.toggleRecording] {
+            onRecordingHotkeyChanged?(recToggle)
+        }
+    }
+
     private func scheduleDebouncedWrite(forKey key: String, write: @escaping @MainActor () -> Void) {
+        guard !isResettingDefaults else { return }
         guard shouldDebouncePersistence else {
             write()
             return
@@ -1994,10 +2060,12 @@ final class SessionState {
             DefaultsKey.recordingAutoEnable720pHiDPI,
             DefaultsKey.hasUsedScreenRecording
         ]
-        for key in keysToRemove {
-            defaults.removeObject(forKey: key)
-        }
+        let previousDiagnosticLogging = diagnosticLoggingEnabled
+        let previousAppEnabled = isAppEnabled
+        let previousBoardPattern = boardPattern
+        let previousShortcuts = shortcuts
 
+        isResettingDefaults = true
         isBatchUpdatingCamera = true
         penColor = .red
         lightBoardPalette = BoardPaletteColor.defaultLightPalette
@@ -2063,16 +2131,26 @@ final class SessionState {
         recordingRevealOnFinish = true
         recordingAutoEnable720pHiDPI = false
         hasUsedScreenRecording = false
-        isBatchUpdatingCamera = false
 
         resetAllShortcuts()
-        flushPendingPersistence()
-        // Remove keys re-populated by property `didSet`s so defaults stays minimal and clean.
+        isBatchUpdatingCamera = false
+        isResettingDefaults = false
+
         for key in keysToRemove {
             defaults.removeObject(forKey: key)
         }
         hasCompletedOnboarding = true
         refreshConnectedDisplays()
+        if diagnosticLoggingEnabled != previousDiagnosticLogging {
+            onDiagnosticLoggingChanged?(diagnosticLoggingEnabled)
+        }
+        if isAppEnabled != previousAppEnabled {
+            onAppEnabledChanged?(isAppEnabled)
+        }
+        notifyChangedGlobalHotkeys(from: previousShortcuts, to: shortcuts)
+        if boardPattern != previousBoardPattern {
+            onToolOrBoardChanged?()
+        }
         onCameraConfigChanged?()
         onKeystrokesConfigChanged?()
         onDisplaySelectionChanged?()
@@ -2365,7 +2443,9 @@ final class SessionState {
     // MARK: - Per-Display Selection
 
     func refreshConnectedDisplays() {
-        connectedDisplays = DisplayInfo.connectedDisplays()
+        let updated = DisplayInfo.connectedDisplays()
+        guard connectedDisplays != updated else { return }
+        connectedDisplays = updated
     }
 
     func isDisplayEnabled(_ persistentDisplayID: String) -> Bool {

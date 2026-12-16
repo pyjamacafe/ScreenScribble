@@ -333,7 +333,9 @@ final class KeyboardCleaningModeManager {
 
     func refreshPermissionStatus() {
         let trusted = accessibilityChecker()
-        hasAccessibilityPermission = trusted
+        if hasAccessibilityPermission != trusted {
+            hasAccessibilityPermission = trusted
+        }
         if trusted, lastErrorReason == .missingAccessibility {
             lastError = nil
             lastErrorReason = nil
