@@ -140,7 +140,7 @@ struct SettingsView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            // Centered App Icon + App Name header (positioned cleanly below the traffic lights)
+            // Centered App Icon + App Name header below the titlebar safe area
             VStack(spacing: 7) {
                 Image(nsImage: NSApplication.shared.applicationIconImage)
                     .resizable()
@@ -153,8 +153,8 @@ struct SettingsView: View {
                     .foregroundStyle(.primary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, 36)
-            .padding(.bottom, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
 
             // Vertical tab list (hover state isolated per row so hovering never redraws detailPane)
             VStack(spacing: 3) {
@@ -179,9 +179,9 @@ struct SettingsView: View {
         .frame(width: 196)
         .frame(maxHeight: .infinity)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .padding(.leading, 8)
-        .padding(.vertical, 8)
-        .ignoresSafeArea(.container, edges: .top)
+        .padding(.leading, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
     }
 
     private func sidebarBadgeColor(for tab: SettingsTab) -> Color? {
