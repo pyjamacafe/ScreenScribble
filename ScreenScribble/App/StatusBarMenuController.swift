@@ -380,14 +380,23 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             })
 
             // Board / Whiteboard submenu
-            submenu.addItem(makeSubmenuItem(title: "Board: \(state.boardMode.title)", symbol: "rectangle.on.rectangle") { boardMenu in
+            state.refreshSystemAppearance(applyIfBoardActive: false)
+            let systemAppearanceLabel = state.isSystemDarkMode ? "Dark" : "Light"
+            let boardSubmenuTitle: String = (state.boardMode != .transparent && state.boardThemePreference == .system)
+                ? "Board: System (\(systemAppearanceLabel))"
+                : "Board: \(state.boardMode.title)"
+            submenu.addItem(makeSubmenuItem(title: boardSubmenuTitle, symbol: "rectangle.on.rectangle") { boardMenu in
+                let enableBoardTitle: String = (state.boardThemePreference == .system)
+                    ? "Enable Board (System · \(systemAppearanceLabel))"
+                    : "Enable \(state.preferredBoardStyle.title)"
                 boardMenu.addItem(makeItem(
-                    title: state.boardMode == .transparent ? "Enable \(state.preferredBoardStyle.title)" : "Hide Board (Transparent)",
+                    title: state.boardMode == .transparent ? enableBoardTitle : "Hide Board (Transparent)",
                     symbol: state.boardMode == .transparent ? "rectangle.fill" : "rectangle.dashed",
                     shortcut: state.shortcut(for: .toggleBoard),
                     action: { [state] in
                         if !state.isOverlayVisible {
-                            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
+                            state.refreshSystemAppearance(applyIfBoardActive: false)
+                            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true, updatePreference: false)
                         } else {
                             state.toggleBoardMode()
                         }
@@ -396,14 +405,30 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
                 boardMenu.addItem(.separator())
 
-                for mode in BoardMode.allCases {
-                    boardMenu.addItem(makeItem(
-                        title: mode.title,
-                        symbol: mode.symbolName,
-                        isOn: state.boardMode == mode,
-                        action: { [state] in state.setBoardMode(mode, ensureVisible: true) }
-                    ))
-                }
+                boardMenu.addItem(makeItem(
+                    title: BoardMode.transparent.title,
+                    symbol: BoardMode.transparent.symbolName,
+                    isOn: state.boardMode == .transparent,
+                    action: { [state] in state.setBoardMode(.transparent, ensureVisible: true, updatePreference: false) }
+                ))
+                boardMenu.addItem(makeItem(
+                    title: "Match System (\(systemAppearanceLabel))",
+                    symbol: BoardThemePreference.system.symbolName,
+                    isOn: state.boardMode != .transparent && state.boardThemePreference == .system,
+                    action: { [state] in state.setBoardThemePreference(.system, activateBoard: true, ensureVisible: true) }
+                ))
+                boardMenu.addItem(makeItem(
+                    title: BoardMode.whiteboard.title,
+                    symbol: BoardMode.whiteboard.symbolName,
+                    isOn: state.boardMode == .whiteboard && state.boardThemePreference == .light,
+                    action: { [state] in state.setBoardMode(.whiteboard, ensureVisible: true, updatePreference: true) }
+                ))
+                boardMenu.addItem(makeItem(
+                    title: BoardMode.blackboard.title,
+                    symbol: BoardMode.blackboard.symbolName,
+                    isOn: state.boardMode == .blackboard && state.boardThemePreference == .dark,
+                    action: { [state] in state.setBoardMode(.blackboard, ensureVisible: true, updatePreference: true) }
+                ))
 
                 boardMenu.addItem(.separator())
 

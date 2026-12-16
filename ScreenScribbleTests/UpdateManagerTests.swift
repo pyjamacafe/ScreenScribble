@@ -348,6 +348,7 @@ final class UpdateManagerTests: XCTestCase {
         state.penColor = .blue
         state.penWidth = .thick
         state.sharpiePersistent = false
+        state.boardThemePreference = .dark
         state.boardPattern = .grid
         state.showKeystrokes = true
         state.keystrokeMaxCount = 9
@@ -372,6 +373,7 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertEqual(state.penColor, .red)
         XCTAssertEqual(state.penWidth, .medium)
         XCTAssertTrue(state.sharpiePersistent)
+        XCTAssertEqual(state.boardThemePreference, .system)
         XCTAssertEqual(state.boardPattern, .dots)
         XCTAssertFalse(state.showKeystrokes)
         XCTAssertEqual(state.keystrokeMaxCount, 5)
@@ -390,6 +392,7 @@ final class UpdateManagerTests: XCTestCase {
 
         let reloaded = SessionState(defaults: defaults)
         XCTAssertEqual(reloaded.penColor, .red)
+        XCTAssertEqual(reloaded.boardThemePreference, .system)
         XCTAssertTrue(reloaded.selectedCameraIDs.isEmpty)
         XCTAssertFalse(reloaded.virtualDisplayAutoHideMenuBar)
         XCTAssertTrue(reloaded.hasCompletedOnboarding)

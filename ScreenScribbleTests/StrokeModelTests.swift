@@ -96,12 +96,16 @@ final class StrokeModelTests: XCTestCase {
         state.focusRadius = 900
         XCTAssertEqual(state.focusRadius, 500)
 
-        // Whiteboard shortcut toggles between transparent and preferred board without cycling
+        // Whiteboard shortcut toggles between transparent and preferred board without cycling, preserving `.system`
+        XCTAssertEqual(state.boardThemePreference, .system)
         XCTAssertEqual(state.boardMode, .transparent)
+        let expectedSystemBoard = state.preferredBoardStyle
         state.toggleBoardMode()
-        XCTAssertEqual(state.boardMode, .whiteboard)
+        XCTAssertEqual(state.boardMode, expectedSystemBoard)
+        XCTAssertEqual(state.boardThemePreference, .system)
         state.toggleBoardMode()
         XCTAssertEqual(state.boardMode, .transparent)
+        XCTAssertEqual(state.boardThemePreference, .system)
     }
 
     @MainActor
@@ -1991,5 +1995,95 @@ final class StrokeModelTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(clamped.x, screen.minX + 8)
         XCTAssertGreaterThanOrEqual(clamped.y, screen.minY + 8)
+    }
+
+    @MainActor
+    func testBoardThemeFollowsSystemAppearanceLiveAndPreservesExplicitOverrides() {
+        let suiteName = "com.screenscribble.tests.boardTheme.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        @MainActor final class MockAppearance {
+            var isDark = false
+        }
+        let appearance = MockAppearance()
+        let state = SessionState(
+            defaults: defaults,
+            debouncePersistence: false,
+            systemDarkModeProvider: { appearance.isDark }
+        )
+
+        // Default preference is `.system`, resolving to Light (.whiteboard) when macOS is light.
+        XCTAssertEqual(state.boardThemePreference, .system)
+        XCTAssertFalse(state.isSystemDarkMode)
+        XCTAssertEqual(state.preferredBoardStyle, .whiteboard)
+
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 640, height: 400), state: state)
+        var toolOrBoardUpdates = 0
+        state.onToolOrBoardChanged = {
+            toolOrBoardUpdates += 1
+            canvas.syncBoardMode()
+        }
+
+        // Toggle Board ON via shortcut -> opens .whiteboard while preserving `.system`.
+        state.toggleBoardMode()
+        XCTAssertEqual(state.boardMode, .whiteboard)
+        XCTAssertEqual(state.boardThemePreference, .system)
+
+        // Draw a stroke using preset index 0 (Ink Black in Light, Chalk White in Dark).
+        state.selectedBoardPaletteIndex = 0
+        canvas.handlePointerDown(at: CGPoint(x: 80, y: 80), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 160, y: 120), isStylus: false, timestamp: 1.02)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.04)
+        XCTAssertEqual(canvas.boardStrokeCount, 1)
+        let lightStrokeColor = state.boardPalette[0].cgColor
+
+        // System switches to Dark Mode while board is open -> live switches to Blackboard + Dark palette.
+        let updatesBeforeSwitch = toolOrBoardUpdates
+        appearance.isDark = true
+        state.refreshSystemAppearance()
+        XCTAssertTrue(state.isSystemDarkMode)
+        XCTAssertEqual(state.boardMode, .blackboard)
+        XCTAssertEqual(state.preferredBoardStyle, .blackboard)
+        XCTAssertEqual(state.boardThemePreference, .system)
+        XCTAssertEqual(toolOrBoardUpdates, updatesBeforeSwitch + 1)
+        XCTAssertNotEqual(state.boardPalette[0].cgColor.components ?? [], lightStrokeColor.components ?? [])
+
+        // Explicit choice of Whiteboard (Light) switches boardThemePreference to `.light` and ignores system dark mode.
+        state.setBoardMode(.whiteboard, updatePreference: true)
+        XCTAssertEqual(state.boardThemePreference, .light)
+        XCTAssertEqual(state.boardMode, .whiteboard)
+        XCTAssertEqual(state.preferredBoardStyle, .whiteboard)
+
+        appearance.isDark = false
+        state.refreshSystemAppearance()
+        XCTAssertEqual(state.boardThemePreference, .light)
+        XCTAssertEqual(state.boardMode, .whiteboard)
+
+        // Re-selecting Match System with dark appearance activates Blackboard cleanly.
+        appearance.isDark = true
+        state.setBoardThemePreference(.system, activateBoard: true)
+        XCTAssertEqual(state.boardThemePreference, .system)
+        XCTAssertEqual(state.boardMode, .blackboard)
+
+        // Reloading from UserDefaults preserves `.system`.
+        let reloaded = SessionState(
+            defaults: defaults,
+            debouncePersistence: false,
+            systemDarkModeProvider: { appearance.isDark }
+        )
+        XCTAssertEqual(reloaded.boardThemePreference, .system)
+        XCTAssertEqual(reloaded.preferredBoardStyle, .blackboard)
+
+        // Legacy persisted values `"whiteboard"` and `"blackboard"` continue loading cleanly.
+        defaults.set("whiteboard", forKey: "defaultBoardStyle")
+        let legacyLight = SessionState(defaults: defaults, debouncePersistence: false, systemDarkModeProvider: { true })
+        XCTAssertEqual(legacyLight.boardThemePreference, .light)
+        XCTAssertEqual(legacyLight.preferredBoardStyle, .whiteboard)
+
+        defaults.set("blackboard", forKey: "defaultBoardStyle")
+        let legacyDark = SessionState(defaults: defaults, debouncePersistence: false, systemDarkModeProvider: { false })
+        XCTAssertEqual(legacyDark.boardThemePreference, .dark)
+        XCTAssertEqual(legacyDark.preferredBoardStyle, .blackboard)
     }
 }

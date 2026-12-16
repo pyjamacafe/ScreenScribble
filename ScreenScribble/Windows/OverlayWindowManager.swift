@@ -59,6 +59,7 @@ final class OverlayWindowManager {
     private var screenObserver: NSObjectProtocol?
     private var menuBeginObserver: NSObjectProtocol?
     private var menuEndObserver: NSObjectProtocol?
+    private var appearanceObservation: NSKeyValueObservation?
     private var isMenuTracking: Bool = false
     private var isRecorderSuspendingGlobalHotkeys: Bool = false
     private var isUtilitySuspendingGlobalHotkeys: Bool = false
@@ -83,6 +84,7 @@ final class OverlayWindowManager {
         wireStateCallbacks()
         observeScreenChanges()
         observeMenuTracking()
+        observeSystemAppearanceChanges()
         registerAppEnabledHotkey()
         if state.isAppEnabled {
             registerToolGlobalHotkeys()
@@ -101,6 +103,8 @@ final class OverlayWindowManager {
         if let menuEndObserver {
             NotificationCenter.default.removeObserver(menuEndObserver)
         }
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
         stopFocusGlobalMouseMonitor()
         stopCameraHoverMonitors()
         pendingWhiteboardAutoSave?.cancel()
@@ -291,6 +295,15 @@ final class OverlayWindowManager {
             MainActor.assumeIsolated {
                 DisplayInfo.invalidateCache()
                 self?.handleDisplaySelectionChanged()
+            }
+        }
+    }
+
+    private func observeSystemAppearanceChanges() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        appearanceObservation = NSApplication.shared.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.state.refreshSystemAppearance()
             }
         }
     }
@@ -1608,7 +1621,8 @@ final class OverlayWindowManager {
     func captureBoardScene() {
         guard let canvas = activeCanvasView() else { return }
         if state.boardMode == .transparent {
-            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
+            state.refreshSystemAppearance(applyIfBoardActive: false)
+            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true, updatePreference: false)
         }
         let center = canvas.currentBoardWorldCenter
         let scene = BoardScene(
@@ -1628,7 +1642,8 @@ final class OverlayWindowManager {
         activeBoardSceneIndex = idx
         let scene = state.boardScenes[idx]
         if state.boardMode == .transparent {
-            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true)
+            state.refreshSystemAppearance(applyIfBoardActive: false)
+            state.setBoardMode(state.preferredBoardStyle, ensureVisible: true, updatePreference: false)
         } else if !state.isOverlayVisible {
             showOverlay()
         }

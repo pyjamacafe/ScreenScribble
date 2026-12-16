@@ -1328,6 +1328,7 @@ final class SettingsColorPanelCoordinator {
 }
 
 private struct WhiteboardSettingsPane: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var state: SessionState
     @State private var editingPaletteMode: BoardMode = .whiteboard
     @State private var colorPanelCoordinator = SettingsColorPanelCoordinator()
@@ -1336,39 +1337,33 @@ private struct WhiteboardSettingsPane: View {
         editingPaletteMode == .blackboard
     }
 
+    private var boardThemeSubtitle: String {
+        switch state.boardThemePreference {
+        case .system:
+            return "Match System (\(state.isSystemDarkMode ? "Dark" : "Light") right now)"
+        case .light:
+            return "Whiteboard (Light)"
+        case .dark:
+            return "Blackboard (Dark)"
+        }
+    }
+
     var body: some View {
         Form {
             Section("Backdrop & Pattern") {
-                HStack {
+                Picker(selection: $state.boardThemePreference) {
+                    ForEach(BoardThemePreference.allCases) { theme in
+                        Text(theme.shortTitle).tag(theme)
+                    }
+                } label: {
                     SettingsRowLabel(
-                        title: "Default Board Backdrop",
-                        subtitle: state.preferredBoardStyle == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)",
+                        title: "Board Theme",
+                        subtitle: boardThemeSubtitle,
                         symbol: "rectangle.on.rectangle",
                         color: .blue
                     )
-                    Spacer()
-                    HStack(spacing: 8) {
-                        ForEach([BoardMode.whiteboard, BoardMode.blackboard], id: \.self) { mode in
-                            let isSelected = state.preferredBoardStyle == mode
-                            Button {
-                                state.preferredBoardStyle = mode
-                            } label: {
-                                Circle()
-                                    .fill(mode == .whiteboard ? Color.white : Color(red: 0.10, green: 0.11, blue: 0.13))
-                                    .frame(width: 22, height: 22)
-                                    .overlay {
-                                        Circle()
-                                            .strokeBorder(
-                                                isSelected ? Color.accentColor : Color.primary.opacity(0.28),
-                                                lineWidth: isSelected ? 2.4 : 0.9
-                                            )
-                                    }
-                            }
-                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
-                            .help(mode == .whiteboard ? "Whiteboard (Light)" : "Blackboard (Dark)")
-                        }
-                    }
                 }
+                .pickerStyle(.segmented)
 
                 Picker(selection: $state.boardPattern) {
                     ForEach(BoardPattern.allCases) { pattern in
@@ -1551,6 +1546,13 @@ private struct WhiteboardSettingsPane: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            state.refreshSystemAppearance(applyIfBoardActive: false)
+            editingPaletteMode = state.preferredBoardStyle == .blackboard ? .blackboard : .whiteboard
+        }
+        .onChange(of: colorScheme) { _, _ in
+            state.refreshSystemAppearance()
+        }
+        .onChange(of: state.boardThemePreference) { _, _ in
             editingPaletteMode = state.preferredBoardStyle == .blackboard ? .blackboard : .whiteboard
         }
         .onChange(of: editingPaletteMode) { _, _ in

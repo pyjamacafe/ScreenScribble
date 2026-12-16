@@ -152,6 +152,56 @@ enum BoardMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// User preference for how the board backdrop theme is chosen when Whiteboard/Board mode turns on.
+enum BoardThemePreference: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light = "whiteboard"
+    case dark = "blackboard"
+
+    var id: String { rawValue }
+
+    init?(persistedValue: String) {
+        switch persistedValue {
+        case "system": self = .system
+        case "whiteboard", "light": self = .light
+        case "blackboard", "dark": self = .dark
+        default: return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .system: return "Match System"
+        case .light: return "Whiteboard (Light)"
+        case .dark: return "Blackboard (Dark)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
+    func resolvedBoardMode(isSystemDark: Bool) -> BoardMode {
+        switch self {
+        case .system: return isSystemDark ? .blackboard : .whiteboard
+        case .light: return .whiteboard
+        case .dark: return .blackboard
+        }
+    }
+}
+
 enum PenColor: String, CaseIterable, Identifiable, Sendable {
     case red
     case amber
@@ -1185,12 +1235,27 @@ final class SessionState {
         }
     }
 
-    /// Preferred board backdrop when toggling Board Mode on from transparent (light whiteboard or dark blackboard).
-    var preferredBoardStyle: BoardMode {
+    /// Persisted board theme preference (`Match System`, `Light`, or `Dark`) used when Board Mode turns on.
+    var boardThemePreference: BoardThemePreference {
         didSet {
-            let normalized: BoardMode = (preferredBoardStyle == .blackboard) ? .blackboard : .whiteboard
-            if normalized != preferredBoardStyle { preferredBoardStyle = normalized; return }
-            persist(preferredBoardStyle.rawValue, forKey: DefaultsKey.defaultBoardStyle)
+            guard boardThemePreference != oldValue else { return }
+            persist(boardThemePreference.rawValue, forKey: DefaultsKey.defaultBoardStyle)
+            if !isResettingDefaults && boardMode != .transparent {
+                setBoardMode(preferredBoardStyle, ensureVisible: false, updatePreference: false)
+            }
+        }
+    }
+
+    /// Snapshot of whether macOS is currently in Dark Mode (updated live when `effectiveAppearance` changes).
+    private(set) var isSystemDarkMode: Bool
+
+    /// Resolved concrete board backdrop (`Whiteboard` or `Blackboard`) taking `boardThemePreference` and macOS appearance into account.
+    var preferredBoardStyle: BoardMode {
+        get {
+            boardThemePreference.resolvedBoardMode(isSystemDark: isSystemDarkMode)
+        }
+        set {
+            boardThemePreference = (newValue == .blackboard) ? .dark : .light
         }
     }
 
@@ -1659,10 +1724,25 @@ final class SessionState {
     @ObservationIgnored var onAppEnabledChanged: ((Bool) -> Void)?
     @ObservationIgnored var onDiagnosticLoggingChanged: ((Bool) -> Void)?
     @ObservationIgnored var onOpenSettings: (() -> Void)?
+    @ObservationIgnored private let systemDarkModeProvider: @MainActor () -> Bool
 
-    init(defaults: UserDefaults = .standard, debouncePersistence: Bool? = nil) {
+    static func detectSystemDarkMode() -> Bool {
+        if let app = NSApp {
+            return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        return UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?.caseInsensitiveCompare("Dark") == .orderedSame
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        debouncePersistence: Bool? = nil,
+        systemDarkModeProvider: (@MainActor () -> Bool)? = nil
+    ) {
         self.defaults = defaults
         self.shouldDebouncePersistence = debouncePersistence ?? (defaults === UserDefaults.standard)
+        let darkProvider = systemDarkModeProvider ?? { SessionState.detectSystemDarkMode() }
+        self.systemDarkModeProvider = darkProvider
+        self.isSystemDarkMode = darkProvider()
         self.penColor = defaults.string(forKey: DefaultsKey.penColor).flatMap(PenColor.init(rawValue:)) ?? .red
         let loadedLightPalette: [BoardPaletteColor]
         if let paletteData = defaults.data(forKey: DefaultsKey.lightBoardPalette),
@@ -1723,8 +1803,8 @@ final class SessionState {
         self.autoClearOnHide = defaults.bool(forKey: DefaultsKey.autoClearOnHide)
         self.pencilOnlyMode = defaults.bool(forKey: DefaultsKey.pencilOnlyMode)
         self.diagnosticLoggingEnabled = defaults.bool(forKey: DefaultsKey.diagnosticLoggingEnabled)
-        let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardMode.init(rawValue:))
-        self.preferredBoardStyle = (savedBoard == .blackboard) ? .blackboard : .whiteboard
+        let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardThemePreference.init(persistedValue:))
+        self.boardThemePreference = savedBoard ?? .system
         self.boardPattern = defaults.string(forKey: DefaultsKey.boardPattern).flatMap(BoardPattern.init(rawValue:)) ?? .dots
         if defaults.object(forKey: DefaultsKey.whiteboardAutoSaveEnabled) != nil {
             self.whiteboardAutoSaveEnabled = defaults.bool(forKey: DefaultsKey.whiteboardAutoSaveEnabled)
@@ -2084,7 +2164,7 @@ final class SessionState {
         pencilOnlyMode = false
         pencilOnlyDisplayIDs = []
         diagnosticLoggingEnabled = false
-        preferredBoardStyle = .whiteboard
+        boardThemePreference = .system
         boardPattern = .dots
         whiteboardAutoSaveEnabled = true
         whiteboardSaveDirectoryPath = ""
@@ -2240,10 +2320,36 @@ final class SessionState {
         }
     }
 
-    func setBoardMode(_ mode: BoardMode, ensureVisible: Bool = false) {
+    func refreshSystemAppearance(applyIfBoardActive: Bool = true) {
+        let dark = systemDarkModeProvider()
+        if isSystemDarkMode != dark {
+            isSystemDarkMode = dark
+        }
+        guard applyIfBoardActive, boardThemePreference == .system, boardMode != .transparent else { return }
+        let resolved = preferredBoardStyle
+        if boardMode != resolved {
+            setBoardMode(resolved, ensureVisible: false, updatePreference: false)
+        }
+    }
+
+    func setBoardThemePreference(
+        _ preference: BoardThemePreference,
+        activateBoard: Bool = false,
+        ensureVisible: Bool = false
+    ) {
+        refreshSystemAppearance(applyIfBoardActive: false)
+        boardThemePreference = preference
+        if activateBoard || boardMode != .transparent {
+            setBoardMode(preferredBoardStyle, ensureVisible: ensureVisible, updatePreference: false)
+        }
+    }
+
+    func setBoardMode(_ mode: BoardMode, ensureVisible: Bool = false, updatePreference: Bool = true) {
         boardMode = mode
         if mode != .transparent {
-            preferredBoardStyle = mode
+            if updatePreference {
+                boardThemePreference = (mode == .blackboard) ? .dark : .light
+            }
             let maxIdx = max(0, palette(for: mode).count - 1)
             if selectedBoardPaletteIndex > maxIdx {
                 selectedBoardPaletteIndex = maxIdx
@@ -2265,9 +2371,10 @@ final class SessionState {
 
     func toggleBoardMode() {
         if boardMode == .transparent {
-            setBoardMode(preferredBoardStyle)
+            refreshSystemAppearance(applyIfBoardActive: false)
+            setBoardMode(preferredBoardStyle, updatePreference: false)
         } else {
-            setBoardMode(.transparent)
+            setBoardMode(.transparent, updatePreference: false)
         }
     }
 

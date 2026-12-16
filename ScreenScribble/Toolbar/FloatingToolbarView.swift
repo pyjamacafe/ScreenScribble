@@ -271,6 +271,15 @@ private struct ToolbarBoardModeButton: View {
     @Binding var activeDrawer: FloatingToolbarActiveDrawer
     let isToolbarActive: Bool
 
+    private var boardHelpText: String {
+        let shortcut = state.shortcut(for: .toggleBoard).displayString
+        if state.boardMode != .transparent && state.boardThemePreference == .system {
+            let appearance = state.boardMode == .blackboard ? "Dark" : "Light"
+            return "Board Mode: Match System (\(appearance)) (\(shortcut))"
+        }
+        return "Board Mode: \(state.boardMode.title) (\(shortcut))"
+    }
+
     var body: some View {
         let isBoardActive = state.boardMode != .transparent
 
@@ -290,7 +299,7 @@ private struct ToolbarBoardModeButton: View {
                 }
                 .contentShape(Capsule())
         }
-        .help("Board Mode: \(state.boardMode.title) (\(state.shortcut(for: .toggleBoard).displayString))")
+        .help(boardHelpText)
     }
 }
 
@@ -711,30 +720,74 @@ private struct ToolbarBoardModesRow: View {
     let isToolbarActive: Bool
 
     var body: some View {
-        ForEach(BoardMode.allCases) { mode in
-            ToolbarHoverButton(hoverEnabled: isToolbarActive) {
-                state.setBoardMode(mode)
-                activeDrawer = .none
-            } label: { isHovered in
-                HStack(spacing: 5) {
-                    Image(systemName: mode.symbolName)
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(mode.shortTitle)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .foregroundStyle(state.boardMode == mode ? Color.accentColor : .primary)
-                .background {
-                    if state.boardMode == mode {
-                        Capsule().fill(Color.accentColor.opacity(isHovered ? 0.30 : 0.22))
-                    } else if isHovered {
-                        Capsule().fill(Color.primary.opacity(0.12))
-                    }
-                }
-                .contentShape(Capsule())
-            }
+        boardOptionButton(
+            title: BoardMode.transparent.shortTitle,
+            symbol: BoardMode.transparent.symbolName,
+            isSelected: state.boardMode == .transparent,
+            help: "Transparent (Overlay on Screen)"
+        ) {
+            state.setBoardMode(.transparent, updatePreference: false)
         }
+
+        boardOptionButton(
+            title: "Auto",
+            symbol: BoardThemePreference.system.symbolName,
+            isSelected: state.boardMode != .transparent && state.boardThemePreference == .system,
+            help: "Match System Appearance (Currently \(state.isSystemDarkMode ? "Dark" : "Light"))"
+        ) {
+            state.setBoardThemePreference(.system, activateBoard: true)
+        }
+
+        boardOptionButton(
+            title: BoardMode.whiteboard.shortTitle,
+            symbol: BoardMode.whiteboard.symbolName,
+            isSelected: state.boardMode == .whiteboard && state.boardThemePreference == .light,
+            help: BoardMode.whiteboard.title
+        ) {
+            state.setBoardMode(.whiteboard, updatePreference: true)
+        }
+
+        boardOptionButton(
+            title: BoardMode.blackboard.shortTitle,
+            symbol: BoardMode.blackboard.symbolName,
+            isSelected: state.boardMode == .blackboard && state.boardThemePreference == .dark,
+            help: BoardMode.blackboard.title
+        ) {
+            state.setBoardMode(.blackboard, updatePreference: true)
+        }
+    }
+
+    @ViewBuilder
+    private func boardOptionButton(
+        title: String,
+        symbol: String,
+        isSelected: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        ToolbarHoverButton(hoverEnabled: isToolbarActive) {
+            action()
+            activeDrawer = .none
+        } label: { isHovered in
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .foregroundStyle(isSelected ? Color.accentColor : .primary)
+            .background {
+                if isSelected {
+                    Capsule().fill(Color.accentColor.opacity(isHovered ? 0.30 : 0.22))
+                } else if isHovered {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .help(help)
     }
 }
 
