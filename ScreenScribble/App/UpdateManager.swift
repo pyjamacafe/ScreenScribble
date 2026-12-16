@@ -1381,8 +1381,9 @@ struct UpdaterProgressView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Image(systemName: headerSymbolName)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(headerSymbolColor)
+                    .font(.system(size: 20, weight: .semibold))
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.white)
                     .frame(width: 44, height: 44)
                     .glassEffect(
                         headerGlassStyle,
@@ -1465,24 +1466,13 @@ struct UpdaterProgressView: View {
     private var headerSymbolName: String {
         switch updateManager.status {
         case .upToDate, .justUpdated:
-            return "checkmark.circle.fill"
+            return "checkmark"
         case .failed:
-            return "exclamationmark.triangle.fill"
+            return "exclamationmark.triangle"
         case .updateAvailable, .readyToInstallDMG:
-            return "arrow.down.circle.fill"
+            return "arrow.down.to.line"
         case .checking, .installing, .idle:
-            return "arrow.triangle.2.circlepath.circle.fill"
-        }
-    }
-
-    private var headerSymbolColor: Color {
-        switch updateManager.status {
-        case .upToDate, .justUpdated:
-            return .green
-        case .failed:
-            return .orange
-        case .updateAvailable, .readyToInstallDMG, .checking, .installing, .idle:
-            return .accentColor
+            return "arrow.triangle.2.circlepath"
         }
     }
 

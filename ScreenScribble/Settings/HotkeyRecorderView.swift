@@ -156,7 +156,7 @@ struct HotkeyRecorderView: View {
                     Text(isRecording ? (requiresModifier ? "Press Combo…" : "Press Key…") : shortcut.displayString)
                         .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                         .monospaced()
-                        .foregroundStyle(isRecording ? Color.accentColor : Color.primary)
+                        .foregroundStyle(isRecording ? Color.white : Color.primary)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 4)
                         .frame(minWidth: 74)

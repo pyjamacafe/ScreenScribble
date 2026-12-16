@@ -1,6 +1,8 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import CoreGraphics
+import Darwin
 import Foundation
 import Observation
 import os
@@ -37,7 +39,11 @@ enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .camera: return "Camera"
         case .microphone: return "Microphone"
-        case .accessibility: return "Accessibility (Device Control & Data Access)"
+        case .accessibility:
+            if #available(macOS 27.3, *) {
+                return "System & App Protection Override"
+            }
+            return "Accessibility (Device Control & Data Access)"
         case .screenRecording: return "Screen & System Audio Recording"
         }
     }
@@ -46,7 +52,11 @@ enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .camera: return "Camera"
         case .microphone: return "Microphone"
-        case .accessibility: return "Accessibility"
+        case .accessibility:
+            if #available(macOS 27.3, *) {
+                return "System Protection"
+            }
+            return "Accessibility"
         case .screenRecording: return "Screen Recording"
         }
     }
@@ -131,6 +141,14 @@ enum AppPermissionKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var requiresRestartAfterGrant: Bool {
         self == .screenRecording
+    }
+
+    var setupTip: String? {
+        guard self == .accessibility else { return nil }
+        if #available(macOS 27.3, *) {
+            return "macOS 27.3 tip: In Privacy & Security → System & App Protection Override, approve All Applications / Override System Protections. If ScreenScribble isn't listed yet, click Reveal App and add it with +."
+        }
+        return nil
     }
 }
 
@@ -366,7 +384,7 @@ final class PermissionsManager {
         }
         switch kind {
         case .accessibility:
-            let granted = keystrokeMonitor?.hasAccessibility ?? AXIsProcessTrusted()
+            let granted = keystrokeMonitor?.hasAccessibility ?? Self.isAccessibilityTrustedForAllApps()
             return granted ? .granted : .denied
         case .screenRecording:
             let granted = recordingManager?.hasScreenRecordingPermission ?? CGPreflightScreenCaptureAccess()
@@ -387,6 +405,50 @@ final class PermissionsManager {
         case .denied, .restricted: return .denied
         @unknown default: return .denied
         }
+    }
+
+    private nonisolated static let accessibilityPromptOptionKey = "AXTrustedCheckOptionPrompt"
+
+    private nonisolated static let cachedTargetBundleIdentifierKey: String? = resolveExportedCFStringSymbol(
+        "kAXTrustedCheckOptionTargetBundleIdentifier"
+    )
+    private nonisolated static let cachedTargetAllApplicationsValue: String? = resolveExportedCFStringSymbol(
+        "kAXTrustedCheckTargetAllApplications"
+    )
+
+    private nonisolated static func resolveExportedCFStringSymbol(_ symbolName: String) -> String? {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let sym = dlsym(rtldDefault, symbolName) else { return nil }
+        return sym.assumingMemoryBound(to: Unmanaged<CFString>.self).pointee.takeUnretainedValue() as String
+    }
+
+    /// Builds Accessibility / System & App Protection Override trust options, adding
+    /// `kAXTrustedCheckOptionTargetBundleIdentifier = kAXTrustedCheckTargetAllApplications` on macOS 27.3+.
+    nonisolated static func accessibilityOptions(prompt: Bool) -> [String: Any] {
+        var options: [String: Any] = [:]
+        if prompt {
+            options[accessibilityPromptOptionKey] = true
+        }
+        if #available(macOS 27.3, *),
+           let targetKey = cachedTargetBundleIdentifierKey,
+           let allAppsValue = cachedTargetAllApplicationsValue {
+            options[targetKey] = allAppsValue
+        }
+        return options
+    }
+
+    nonisolated static func isAccessibilityTrustedForAllApps() -> Bool {
+        let options = accessibilityOptions(prompt: false)
+        if options.isEmpty {
+            return AXIsProcessTrusted()
+        }
+        return AXIsProcessTrustedWithOptions(options as CFDictionary)
+    }
+
+    static func requestAccessibilityTrustForAllApps() {
+        activateAppForPermissionPrompt()
+        let options = accessibilityOptions(prompt: true)
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
 
     /// Promotes ScreenScribble so native macOS TCC permission dialogs surface on top of other apps' windows.
@@ -468,8 +530,7 @@ final class PermissionsManager {
             if let monitor = keystrokeMonitor {
                 monitor.requestAccessibilityAccess()
             } else {
-                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(options)
+                Self.requestAccessibilityTrustForAllApps()
             }
         case .screenRecording:
             if let recorder = recordingManager {
@@ -821,9 +882,10 @@ struct PermissionOnboardingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
-                Image(systemName: mode.shouldAutoResetAndCycle ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.shield.fill")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(permissionsManager.allGranted ? Color.green : Color.accentColor)
+                Image(systemName: mode.shouldAutoResetAndCycle ? "arrow.triangle.2.circlepath" : "checkmark.shield")
+                    .font(.system(size: 24, weight: .semibold))
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.white)
                     .frame(width: 50, height: 50)
                     .glassEffect(
                         permissionsManager.allGranted ? .regular.tint(.green) : .regular.tint(.accentColor),
@@ -1057,6 +1119,12 @@ struct PermissionOnboardingView: View {
                     Text(stepState.label)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(stepState == .awaitingToggle ? Color.orange : Color.accentColor)
+                }
+                if !status.isGranted && isActiveStep, let setupTip = kind.setupTip {
+                    Text(setupTip)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

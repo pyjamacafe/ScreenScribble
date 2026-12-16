@@ -254,12 +254,8 @@ final class KeyboardCleaningModeManager {
     private var screenObserver: NSObjectProtocol?
 
     init(
-        accessibilityChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() },
-        accessibilityRequester: @escaping @MainActor () -> Void = {
-            PermissionsManager.activateAppForPermissionPrompt()
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-        },
+        accessibilityChecker: @escaping @MainActor () -> Bool = { PermissionsManager.isAccessibilityTrustedForAllApps() },
+        accessibilityRequester: @escaping @MainActor () -> Void = { PermissionsManager.requestAccessibilityTrustForAllApps() },
         tapFactory: @escaping @MainActor () -> KeyboardEventTapHandle? = { LiveKeyboardEventTap() },
         presentHUD: Bool = true,
         observeAppLifecycle: Bool = true

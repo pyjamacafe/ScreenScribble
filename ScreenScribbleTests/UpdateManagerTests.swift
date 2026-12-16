@@ -739,4 +739,31 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertFalse(missingIdentity.isAdHocSigned)
         XCTAssertNil(missingIdentity.cdHashHex)
     }
+
+    @MainActor
+    func testAccessibilityOptionsAndMacOS273SystemProtectionLabels() {
+        let promptKey = "AXTrustedCheckOptionPrompt"
+        let checkOnly = PermissionsManager.accessibilityOptions(prompt: false)
+        let withPrompt = PermissionsManager.accessibilityOptions(prompt: true)
+
+        XCTAssertNil(checkOnly[promptKey])
+        XCTAssertEqual(withPrompt[promptKey] as? Bool, true)
+
+        if #available(macOS 27.3, *) {
+            XCTAssertEqual(checkOnly.count, 1)
+            XCTAssertEqual(withPrompt.count, 2)
+            for (key, value) in checkOnly {
+                XCTAssertFalse(key.isEmpty)
+                XCTAssertFalse((value as? String ?? "").isEmpty)
+            }
+            XCTAssertEqual(AppPermissionKind.accessibility.title, "System & App Protection Override")
+            XCTAssertEqual(AppPermissionKind.accessibility.shortTitle, "System Protection")
+            XCTAssertNotNil(AppPermissionKind.accessibility.setupTip)
+        } else {
+            XCTAssertEqual(AppPermissionKind.accessibility.title, "Accessibility (Device Control & Data Access)")
+            XCTAssertEqual(AppPermissionKind.accessibility.shortTitle, "Accessibility")
+            XCTAssertNil(AppPermissionKind.accessibility.setupTip)
+        }
+        XCTAssertNil(AppPermissionKind.camera.setupTip)
+    }
 }

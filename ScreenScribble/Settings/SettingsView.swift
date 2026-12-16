@@ -87,6 +87,7 @@ struct SettingsView: View {
         }
     }
 
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var state: SessionState
     @Bindable var updateManager: UpdateManager
     @Bindable var keystrokeMonitor: KeystrokeMonitor
@@ -132,6 +133,7 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
+                .zIndex(1)
             detailPane
         }
         .frame(width: 780, height: 620)
@@ -139,7 +141,8 @@ struct SettingsView: View {
     }
 
     private var sidebar: some View {
-        VStack(spacing: 0) {
+        let sidebarShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(spacing: 0) {
             // Centered App Icon + App Name header below the titlebar safe area
             VStack(spacing: 7) {
                 Image(nsImage: NSApplication.shared.applicationIconImage)
@@ -178,8 +181,24 @@ struct SettingsView: View {
         }
         .frame(width: 196)
         .frame(maxHeight: .infinity)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(.regular, in: sidebarShape)
+        .overlay(
+            sidebarShape
+                .strokeBorder(
+                    colorScheme == .dark
+                        ? Color.white.opacity(0.14)
+                        : Color.black.opacity(0.13),
+                    lineWidth: 1
+                )
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.13),
+            radius: colorScheme == .dark ? 10 : 8,
+            x: 0,
+            y: 2
+        )
         .padding(.leading, 10)
+        .padding(.trailing, 8)
         .padding(.top, 4)
         .padding(.bottom, 10)
     }
@@ -664,7 +683,7 @@ private struct GeneralSettingsPane: View {
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .foregroundStyle(isPencilLocked ? Color.accentColor : .primary)
+                                .foregroundStyle(isPencilLocked ? Color.white : Color.primary)
                                 .opacity(state.pencilOnlyMode ? 0.72 : 1.0)
                                 .glassEffect(pillGlass, in: Capsule())
                                 .contentShape(Capsule())
@@ -2004,21 +2023,21 @@ private struct CameraConfigTabButton: View {
                 }
                 Image(systemName: symbolName)
                     .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
                 Text(title)
                     .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if let badgeText {
                     Text(badgeText)
                         .font(.system(size: 10, weight: .semibold))
                         .monospacedDigit()
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(isSelected ? Color.white : Color.secondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(
-                            (isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08)),
+                            (isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08)),
                             in: Capsule()
                         )
                 }
@@ -3147,7 +3166,7 @@ private struct CameraCaptionFormatToggle: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isOn ? Color.accentColor : Color.primary)
+                .foregroundStyle(isOn ? Color.white : Color.primary)
                 .frame(width: 30, height: 26)
                 .glassEffect(
                     isOn ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
@@ -4021,6 +4040,13 @@ private struct PermissionsSettingsPane: View {
                 whyNeeded: kind.whyNeeded,
                 ifNotGranted: kind.ifNotGranted
             )
+
+            if !status.isGranted, let setupTip = kind.setupTip {
+                Text(setupTip)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, 2)
     }

@@ -9,7 +9,7 @@ import Observation
 @MainActor
 @Observable
 final class KeystrokeMonitor {
-    private(set) var hasAccessibility: Bool = AXIsProcessTrusted()
+    private(set) var hasAccessibility: Bool = PermissionsManager.isAccessibilityTrustedForAllApps()
     private(set) var isRunning: Bool = false
 
     var hasPermission: Bool {
@@ -156,7 +156,7 @@ final class KeystrokeMonitor {
     }
 
     func refreshPermissionStatus() {
-        let trusted = AXIsProcessTrusted()
+        let trusted = PermissionsManager.isAccessibilityTrustedForAllApps()
         if hasAccessibility != trusted {
             hasAccessibility = trusted
         }
@@ -171,11 +171,9 @@ final class KeystrokeMonitor {
         }
     }
 
-    /// Triggers macOS native TCC registration/prompt for Device Control & Data Access (Accessibility).
+    /// Triggers macOS native TCC registration/prompt for System & App Protection Override (Accessibility).
     func requestAccessibilityAccess() {
-        PermissionsManager.activateAppForPermissionPrompt()
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        PermissionsManager.requestAccessibilityTrustForAllApps()
         refreshPermissionStatus()
     }
 
