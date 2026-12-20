@@ -1,14 +1,51 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Darwin
 import Observation
 
-/// Passive, listen-only global keystroke monitor (KeyCastr-style) with automatic password exclusion
-/// via `IsSecureEventInputEnabled()`. Works across ALL apps (independent of annotations) when
-/// Device Control & Data Access (Accessibility) permission is granted, and uses 0% CPU when disabled.
+/// Snapshot of the currently focused Accessibility UI element used for secure-field and
+/// non-activating panel suppression on the keystroke HUD path.
+struct FocusedElementSnapshot: Equatable, Sendable {
+    var pid: pid_t?
+    var role: String?
+    var subrole: String?
+
+    var isSecureTextField: Bool {
+        Self.matchesSecureTextField(role) || Self.matchesSecureTextField(subrole)
+    }
+
+    private static func matchesSecureTextField(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return value.caseInsensitiveCompare(kAXSecureTextFieldSubrole as String) == .orderedSame
+    }
+}
+
+/// Bundle metadata resolved for a focused process ID.
+struct ProcessBundleInfo: Equatable, Sendable {
+    var bundleID: String?
+    var bundlePath: String?
+}
+
+/// Passive, listen-only global keystroke monitor (KeyCastr-style) with multi-layer secret exclusion:
+/// 1. Carbon Secure Event Input (`IsSecureEventInputEnabled()`),
+/// 2. Focused `AXSecureTextField` role/subrole checks via a 15 ms-timeout system-wide `AXUIElement`,
+/// 3. Cached frontmost-app and focused-PID checks against user Ignored Apps (covering `.nonactivatingPanel`
+///    windows such as 1Password Quick Access, Bitwarden, Raycast, Alfred, and Spotlight), and
+/// 4. No `localMonitor`, so ScreenScribble's own windows and modal sheets never broadcast onto the HUD.
+///
+/// Works across external apps when Accessibility permission is granted, and uses 0% CPU when disabled.
 @MainActor
 @Observable
 final class KeystrokeMonitor {
+    nonisolated static let axMessagingTimeoutSeconds: Float = 0.015
+    private nonisolated static let maxCachedPIDEntries = 256
+
+    private static let roleAndSubroleAttributes: CFArray = [
+        kAXRoleAttribute as CFString,
+        kAXSubroleAttribute as CFString
+    ] as CFArray
+
     private(set) var hasAccessibility: Bool = PermissionsManager.isAccessibilityTrustedForAllApps()
     private(set) var isRunning: Bool = false
 
@@ -16,21 +53,29 @@ final class KeystrokeMonitor {
         hasAccessibility
     }
 
+    @ObservationIgnored private let systemWideAXElement: AXUIElement = {
+        let element = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
+        return element
+    }()
+
     @ObservationIgnored private var globalMonitor: Any?
-    @ObservationIgnored private var localMonitor: Any?
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
     @ObservationIgnored private var workspaceActiveAppObserver: NSObjectProtocol?
-    @ObservationIgnored private var onKeystroke: (@MainActor (String) -> Void)?
+    @ObservationIgnored private var workspaceTerminatedAppObserver: NSObjectProtocol?
+    @ObservationIgnored var onKeystroke: (@MainActor (String) -> Void)?
     @ObservationIgnored private var lastEventTimestamp: TimeInterval = -1
     @ObservationIgnored private var lastEventKeyCode: UInt16?
     @ObservationIgnored private var lowercasedIgnoredBundleIDs: Set<String> = []
     @ObservationIgnored private var normalizedIgnoredBundlePaths: [(exact: String, prefix: String)] = []
+    @ObservationIgnored private var ignoredDecisionByPID: [pid_t: Bool] = [:]
     @ObservationIgnored private(set) var isFrontmostAppIgnored: Bool = false
 
     @ObservationIgnored var ignoredBundleIdentifiers: Set<String> = [] {
         didSet {
             guard ignoredBundleIdentifiers != oldValue else { return }
             lowercasedIgnoredBundleIDs = Set(ignoredBundleIdentifiers.map { $0.lowercased() })
+            ignoredDecisionByPID.removeAll()
             refreshFrontmostAppIgnoredState()
         }
     }
@@ -42,10 +87,24 @@ final class KeystrokeMonitor {
                 let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
                 return (exact: trimmed, prefix: trimmed + "/")
             }
+            ignoredDecisionByPID.removeAll()
             refreshFrontmostAppIgnoredState()
         }
     }
     @ObservationIgnored var shouldIgnoreEvent: (@MainActor (NSEvent) -> Bool)?
+
+    /// Injectable focus probe for unit testing secure text fields, non-activating panel PIDs, and AX failures.
+    /// When `nil`, queries the reusable system-wide `AXUIElement` with a 15 ms timeout.
+    @ObservationIgnored var focusedElementProbe: (@MainActor () -> FocusedElementSnapshot?)?
+
+    /// Injectable PID -> bundle metadata resolver for unit testing focused-PID Ignored Apps filtering.
+    /// When `nil`, resolves via `NSRunningApplication(processIdentifier:)` with `proc_pidpath` fallback.
+    @ObservationIgnored var processInfoResolver: (@MainActor (pid_t) -> ProcessBundleInfo?)?
+
+    /// Injectable Carbon Secure Event Input check (`IsSecureEventInputEnabled()`).
+    @ObservationIgnored var isSecureEventInputActive: @MainActor () -> Bool = {
+        IsSecureEventInputEnabled()
+    }
 
     private nonisolated static let globalActions: [ShortcutAction] = [
         .toggleAppEnabled,
@@ -78,7 +137,8 @@ final class KeystrokeMonitor {
         }
         if let frontmostBundlePath, !ignoredBundlePaths.isEmpty {
             for ignoredPath in ignoredBundlePaths where !ignoredPath.isEmpty {
-                if frontmostBundlePath == ignoredPath || frontmostBundlePath.hasPrefix(ignoredPath + "/") {
+                let trimmed = ignoredPath.hasSuffix("/") ? String(ignoredPath.dropLast()) : ignoredPath
+                if frontmostBundlePath == trimmed || frontmostBundlePath.hasPrefix(trimmed + "/") {
                     return true
                 }
             }
@@ -246,17 +306,10 @@ final class KeystrokeMonitor {
             requestPermissions()
         }
 
-        // Local monitor captures keystrokes while ScreenScribble windows are active
-        // (ignoring titled utility windows like Settings, Updater, and Onboarding).
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if let window = event.window, window.styleMask.contains(.titled), !(window is CanvasPanel) {
-                return event
-            }
-            self?.processNSEvent(event)
-            return event
-        }
-
-        // Global capture via NSEvent global monitor (requires Accessibility permission).
+        // Global capture only (requires Accessibility permission). No local monitor is installed:
+        // when CanvasPanel is key, `isOverlayVisible` suppresses all HUD output anyway, and omitting
+        // local monitoring prevents ScreenScribble's own windows and non-titled modal sheets (e.g. NSOpenPanel)
+        // from leaking typed text onto the HUD.
         installGlobalNSEventMonitor()
 
         // Re-check permissions automatically whenever the user returns from System Settings.
@@ -272,7 +325,8 @@ final class KeystrokeMonitor {
 
         // Cache whether the frontmost app is ignored on app switches instead of querying NSWorkspace per keystroke.
         refreshFrontmostAppIgnoredState()
-        workspaceActiveAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let workspaceNC = NSWorkspace.shared.notificationCenter
+        workspaceActiveAppObserver = workspaceNC.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
@@ -280,6 +334,20 @@ final class KeystrokeMonitor {
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             MainActor.assumeIsolated {
                 self?.updateFrontmostAppIgnoredState(for: app ?? NSWorkspace.shared.frontmostApplication)
+            }
+        }
+
+        // Evict terminated PIDs so recycled process identifiers never hit stale cached decisions.
+        workspaceTerminatedAppObserver = workspaceNC.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated {
+                if let pid {
+                    self?.evictCachedPID(pid)
+                }
             }
         }
     }
@@ -290,15 +358,17 @@ final class KeystrokeMonitor {
             NotificationCenter.default.removeObserver(appActiveObserver)
             self.appActiveObserver = nil
         }
+        let workspaceNC = NSWorkspace.shared.notificationCenter
         if let workspaceActiveAppObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActiveAppObserver)
+            workspaceNC.removeObserver(workspaceActiveAppObserver)
             self.workspaceActiveAppObserver = nil
         }
-        isFrontmostAppIgnored = false
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-            self.localMonitor = nil
+        if let workspaceTerminatedAppObserver {
+            workspaceNC.removeObserver(workspaceTerminatedAppObserver)
+            self.workspaceTerminatedAppObserver = nil
         }
+        isFrontmostAppIgnored = false
+        ignoredDecisionByPID.removeAll()
         if let globalMonitor {
             NSEvent.removeMonitor(globalMonitor)
             self.globalMonitor = nil
@@ -315,34 +385,40 @@ final class KeystrokeMonitor {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    self?.processNSEvent(event)
+                    _ = self?.processEvent(event)
                 }
             } else {
                 DispatchQueue.main.async { [weak self] in
-                    self?.processNSEvent(event)
+                    _ = self?.processEvent(event)
                 }
             }
         }
     }
 
-    // MARK: - Event Processing
+    // MARK: - Ignored App & Focused Element Filtering
 
-    func updateFrontmostAppIgnoredState(bundleID: String?, bundlePath: String?) {
+    private var hasIgnoredAppsConfigured: Bool {
+        !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty
+    }
+
+    private func matchesIgnoredApp(bundleID: String?, bundlePath: String?) -> Bool {
         if let bundleID, !lowercasedIgnoredBundleIDs.isEmpty,
            lowercasedIgnoredBundleIDs.contains(bundleID.lowercased()) {
-            isFrontmostAppIgnored = true
-            return
+            return true
         }
         if let bundlePath, !normalizedIgnoredBundlePaths.isEmpty,
            normalizedIgnoredBundlePaths.contains(where: { bundlePath == $0.exact || bundlePath.hasPrefix($0.prefix) }) {
-            isFrontmostAppIgnored = true
-            return
+            return true
         }
-        isFrontmostAppIgnored = false
+        return false
+    }
+
+    func updateFrontmostAppIgnoredState(bundleID: String?, bundlePath: String?) {
+        isFrontmostAppIgnored = matchesIgnoredApp(bundleID: bundleID, bundlePath: bundlePath)
     }
 
     private func refreshFrontmostAppIgnoredState() {
-        guard !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty else {
+        guard hasIgnoredAppsConfigured else {
             isFrontmostAppIgnored = false
             return
         }
@@ -350,7 +426,7 @@ final class KeystrokeMonitor {
     }
 
     private func updateFrontmostAppIgnoredState(for app: NSRunningApplication?) {
-        guard !lowercasedIgnoredBundleIDs.isEmpty || !normalizedIgnoredBundlePaths.isEmpty else {
+        guard hasIgnoredAppsConfigured else {
             isFrontmostAppIgnored = false
             return
         }
@@ -360,46 +436,188 @@ final class KeystrokeMonitor {
         )
     }
 
-    private func processNSEvent(_ event: NSEvent) {
-        guard !IsSecureEventInputEnabled() else { return }
-        if isFrontmostAppIgnored {
-            return
+    func evictCachedPID(_ pid: pid_t) {
+        ignoredDecisionByPID.removeValue(forKey: pid)
+    }
+
+    func isProcessIgnored(pid: pid_t) -> Bool {
+        guard pid > 0, hasIgnoredAppsConfigured else {
+            return false
         }
-        if shouldIgnoreEvent?(event) == true {
-            return
+        if let cached = ignoredDecisionByPID[pid] {
+            return cached
         }
-        emitIfNotDuplicate(
-            timestamp: event.timestamp,
-            keyCode: event.keyCode,
-            modifiers: event.modifierFlags,
-            characters: event.characters,
-            charactersIgnoringModifiers: event.charactersIgnoringModifiers
+        let info: ProcessBundleInfo?
+        if let processInfoResolver {
+            info = processInfoResolver(pid)
+        } else {
+            info = Self.resolveSystemProcessInfo(for: pid)
+        }
+        guard let info else {
+            return false
+        }
+        let decision = matchesIgnoredApp(bundleID: info.bundleID, bundlePath: info.bundlePath)
+        if ignoredDecisionByPID.count >= Self.maxCachedPIDEntries {
+            ignoredDecisionByPID.removeAll(keepingCapacity: true)
+        }
+        ignoredDecisionByPID[pid] = decision
+        return decision
+    }
+
+    private static func resolveSystemProcessInfo(for pid: pid_t) -> ProcessBundleInfo? {
+        guard pid > 0 else { return nil }
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            return ProcessBundleInfo(
+                bundleID: app.bundleIdentifier,
+                bundlePath: app.bundleURL?.path ?? app.executableURL?.path
+            )
+        }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        let path = buffer.withUnsafeBufferPointer { ptr -> String? in
+            guard let base = ptr.baseAddress else { return nil }
+            return String(cString: base)
+        }
+        guard let path, !path.isEmpty else { return nil }
+        return ProcessBundleInfo(bundleID: nil, bundlePath: path)
+    }
+
+    /// Evaluates whether the currently focused UI element demands keystroke suppression.
+    ///
+    /// Fail-safe policy on AX error or 15 ms timeout (`snapshot == nil`):
+    /// Returns `false` (fail-open for the AX layer) so transient AX timeouts or apps with incomplete
+    /// Accessibility trees do not silently break normal typing, while `IsSecureEventInputEnabled()`
+    /// and cached frontmost-app filtering remain enforced ahead of this check. Keystrokes are suppressed
+    /// here whenever AX provides positive evidence of a password field (`AXSecureTextField` role/subrole)
+    /// or a focused PID belonging to the user's Ignored Apps list.
+    private func shouldSuppressForFocusedElement() -> Bool {
+        let snapshot: FocusedElementSnapshot?
+        if let focusedElementProbe {
+            snapshot = focusedElementProbe()
+        } else {
+            snapshot = querySystemFocusedElementSnapshot()
+        }
+        guard let snapshot else {
+            return false
+        }
+        if snapshot.isSecureTextField {
+            return true
+        }
+        if let pid = snapshot.pid, isProcessIgnored(pid: pid) {
+            return true
+        }
+        return false
+    }
+
+    private func querySystemFocusedElementSnapshot() -> FocusedElementSnapshot? {
+        var focusedRef: CFTypeRef?
+        let focusErr = AXUIElementCopyAttributeValue(
+            systemWideAXElement,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
+        )
+        if focusErr == .success,
+           let focusedRef,
+           CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+            let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(element, Self.axMessagingTimeoutSeconds)
+
+            var rawPID: pid_t = 0
+            let pid: pid_t? = (AXUIElementGetPid(element, &rawPID) == .success && rawPID > 0) ? rawPID : nil
+            if let pid, isProcessIgnored(pid: pid) {
+                // Short-circuit before fetching role/subrole IPC if the focused PID is already an ignored app.
+                return FocusedElementSnapshot(pid: pid, role: nil, subrole: nil)
+            }
+
+            let (role, subrole) = Self.copyRoleAndSubrole(of: element)
+            return FocusedElementSnapshot(pid: pid, role: role, subrole: subrole)
+        }
+
+        // If a non-activating panel holds keyboard focus without exposing a focused child element
+        // (e.g. .noValue / .attributeUnsupported), still inspect kAXFocusedApplicationAttribute so
+        // Ignored Apps suppression applies. Skip on timeout (.cannotComplete) to keep the path bounded.
+        if focusErr != .cannotComplete && focusErr != .apiDisabled, hasIgnoredAppsConfigured {
+            var appRef: CFTypeRef?
+            let appErr = AXUIElementCopyAttributeValue(
+                systemWideAXElement,
+                kAXFocusedApplicationAttribute as CFString,
+                &appRef
+            )
+            if appErr == .success,
+               let appRef,
+               CFGetTypeID(appRef) == AXUIElementGetTypeID() {
+                let appElement = unsafeDowncast(appRef, to: AXUIElement.self)
+                var rawPID: pid_t = 0
+                if AXUIElementGetPid(appElement, &rawPID) == .success, rawPID > 0 {
+                    return FocusedElementSnapshot(pid: rawPID, role: nil, subrole: nil)
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func copyRoleAndSubrole(of element: AXUIElement) -> (role: String?, subrole: String?) {
+        var rawValues: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(
+            element,
+            roleAndSubroleAttributes,
+            [],
+            &rawValues
+        )
+        if err == .success, let values = rawValues as? [Any], values.count == 2 {
+            return (values[0] as? String, values[1] as? String)
+        }
+        if err == .cannotComplete || err == .invalidUIElement || err == .apiDisabled {
+            return (nil, nil)
+        }
+        return (
+            copyStringAttribute(kAXRoleAttribute as CFString, of: element),
+            copyStringAttribute(kAXSubroleAttribute as CFString, of: element)
         )
     }
 
-    private func emitIfNotDuplicate(
-        timestamp: TimeInterval,
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        characters: String?,
-        charactersIgnoringModifiers: String?
-    ) {
-        // Deduplicate identical events delivered by multiple active monitors (local / global NSEvent)
-        // without dropping distinct simultaneous keys sharing a HID timestamp.
+    private static func copyStringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else {
+            return nil
+        }
+        return value as? String
+    }
+
+    // MARK: - Event Processing
+
+    @discardableResult
+    func processEvent(_ event: NSEvent) -> String? {
+        guard !isSecureEventInputActive() else { return nil }
+        if isFrontmostAppIgnored {
+            return nil
+        }
+        if shouldIgnoreEvent?(event) == true {
+            return nil
+        }
+        if shouldSuppressForFocusedElement() {
+            return nil
+        }
+        return emitIfNotDuplicate(event: event)
+    }
+
+    private func emitIfNotDuplicate(event: NSEvent) -> String? {
+        let timestamp = event.timestamp
+        let keyCode = event.keyCode
+
+        // Deduplicate identical HID events without dropping distinct simultaneous keys sharing a timestamp.
         if abs(timestamp - lastEventTimestamp) <= 0.0001 && lastEventKeyCode == keyCode {
-            return
+            return nil
         }
         lastEventTimestamp = timestamp
         lastEventKeyCode = keyCode
 
-        guard let formatted = KeystrokeFormatter.format(
-            keyCode: keyCode,
-            modifiers: modifiers,
-            characters: characters,
-            charactersIgnoringModifiers: charactersIgnoringModifiers
-        ) else {
-            return
+        guard let formatted = KeystrokeFormatter.format(event: event) else {
+            return nil
         }
         onKeystroke?(formatted)
+        return formatted
     }
 }

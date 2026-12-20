@@ -255,7 +255,60 @@ nonisolated enum FloodFillEngine {
 
         let maxDim = max(region.width, region.height)
         guard maxDim.isFinite, maxDim > 0 else { return nil }
-        let gridScale = min(2.0, maxGridDimension / maxDim)
+        let fullGridScale = min(maxLocalGridScale, maxGridDimension / maxDim)
+        guard fullGridScale.isFinite, fullGridScale > 0 else { return nil }
+
+        // A small shape next to one huge Whiteboard line would otherwise rasterize the whole union at a tiny
+        // `gridScale` (e.g. 0.17 px/pt), destroying fill accuracy. First try a full-resolution local window
+        // around the tap; the bleed guard rejects it whenever the region reaches the window edge, in which
+        // case fall back to the full union bounds.
+        if fullGridScale < maxLocalGridScale - 0.0001 {
+            let half = localWindowSize * 0.5
+            let localWindow = CGRect(x: tapPoint.x - half, y: tapPoint.y - half, width: localWindowSize, height: localWindowSize)
+            let localRegion = region.intersection(localWindow)
+            if !localRegion.isNull, localRegion.width > 2, localRegion.height > 2,
+               let contours = computeContours(
+                   at: tapPoint,
+                   strokes: localStrokes,
+                   region: localRegion,
+                   gridScale: min(maxLocalGridScale, (maxGridDimension * maxLocalGridScale) / max(localRegion.width, localRegion.height)),
+                   gapTolerance: safeGapTolerance
+               ) {
+                return contours
+            }
+        }
+
+        return computeContours(
+            at: tapPoint,
+            strokes: localStrokes,
+            region: region,
+            gridScale: fullGridScale,
+            gapTolerance: safeGapTolerance
+        )
+    }
+
+    /// Side (pt) of the full-resolution local window tried before falling back to the full union bounds.
+    private static let localWindowSize: CGFloat = 1024
+    private static let maxLocalGridScale: CGFloat = 2.0
+
+    private static func computeContours(
+        at tapPoint: CGPoint,
+        strokes localStrokes: [BarrierStroke],
+        region: CGRect,
+        gridScale: CGFloat,
+        gapTolerance safeGapTolerance: CGFloat
+    ) -> [[CGPoint]]? {
+        guard !region.isNull,
+              !region.isInfinite,
+              region.origin.x.isFinite,
+              region.origin.y.isFinite,
+              region.width.isFinite,
+              region.height.isFinite,
+              region.width > 2,
+              region.height > 2,
+              region.contains(tapPoint) else {
+            return nil
+        }
         guard gridScale.isFinite, gridScale > 0 else { return nil }
         let rawW = (region.width * gridScale).rounded(.up)
         let rawH = (region.height * gridScale).rounded(.up)
@@ -391,14 +444,11 @@ nonisolated enum FloodFillEngine {
                 mask[dstRow + x] = filled[srcRow + x]
             }
         }
-        if expandRadius > 0 {
-            if filled.count < pw * ph {
-                filled.append(contentsOf: repeatElement(0, count: pw * ph - filled.count))
-            }
-            dilateSeparable(&mask, scratch: &filled, width: pw, height: ph, radius: expandRadius)
-        }
-        // Release scratch buffer before contour tracing.
+        // Release the full-grid fill buffer before dilation & contour tracing.
         filled.removeAll(keepingCapacity: false)
+        if expandRadius > 0 {
+            dilateEuclidean(&mask, width: pw, height: ph, radius: expandRadius)
+        }
 
         // 5. Trace closed vector contours
         let gridLoops = traceContours(mask: mask, width: pw, height: ph)
@@ -465,35 +515,85 @@ nonisolated enum FloodFillEngine {
         return nil
     }
 
-    private static func dilateSeparable(
+    /// Isotropic (Euclidean disc) dilation of a binary mask by `radius` pixels using an exact separable squared
+    /// Euclidean Distance Transform (Felzenszwalb–Huttenlocher lower envelope), O(W·H). Unlike a square box
+    /// kernel this never over-expands by √2·R on 45° diagonals, so fills stop under round stroke barriers
+    /// instead of bleeding past thin diagonal strokes. The 1-px outer frame is left untouched (always 0).
+    private static func dilateEuclidean(
         _ buffer: inout [UInt8],
-        scratch: inout [UInt8],
         width w: Int,
         height h: Int,
         radius r: Int
     ) {
-        for y in 1..<(h - 1) {
-            let row = y * w
-            var count = 0
-            for x in 1..<min(w - 1, 1 + r) { count += Int(buffer[row + x]) }
-            for x in 1..<(w - 1) {
-                let addX = x + r
-                if addX < w - 1 { count += Int(buffer[row + addX]) }
-                let remX = x - r - 1
-                if remX >= 1 { count -= Int(buffer[row + remX]) }
-                scratch[row + x] = count > 0 ? 1 : 0
+        guard w > 2, h > 2, r > 0 else { return }
+        let innerW = w - 2
+        let innerH = h - 2
+        let inf = Int32.max / 4
+        let rSq = r * r
+
+        // Pass 1 (columns): exact 1D vertical squared distance to the nearest set pixel.
+        var colDist = [Int32](repeating: inf, count: innerW * innerH)
+        for x in 0..<innerW {
+            var last = -1
+            for y in 0..<innerH {
+                if buffer[(y + 1) * w + (x + 1)] != 0 { last = y }
+                if last >= 0 {
+                    let d = Int32(y - last)
+                    colDist[y * innerW + x] = d * d
+                }
+            }
+            last = -1
+            for y in stride(from: innerH - 1, through: 0, by: -1) {
+                if buffer[(y + 1) * w + (x + 1)] != 0 { last = y }
+                if last >= 0 {
+                    let d = Int32(last - y)
+                    let idx = y * innerW + x
+                    if d * d < colDist[idx] { colDist[idx] = d * d }
+                }
             }
         }
 
-        for x in 1..<(w - 1) {
-            var count = 0
-            for y in 1..<min(h - 1, 1 + r) { count += Int(scratch[y * w + x]) }
-            for y in 1..<(h - 1) {
-                let addY = y + r
-                if addY < h - 1 { count += Int(scratch[addY * w + x]) }
-                let remY = y - r - 1
-                if remY >= 1 { count -= Int(scratch[remY * w + x]) }
-                buffer[y * w + x] = count > 0 ? 1 : 0
+        // Pass 2 (rows): 1D lower envelope of parabolas f(q) + (x - q)² per row.
+        var f = [Int32](repeating: 0, count: innerW)
+        var v = [Int](repeating: 0, count: innerW)
+        var z = [Double](repeating: 0, count: innerW + 1)
+        for y in 0..<innerH {
+            let rowBase = y * innerW
+            var k = -1
+            for q in 0..<innerW {
+                let fq = colDist[rowBase + q]
+                f[q] = fq
+                guard fq < inf else { continue }
+                if k < 0 {
+                    k = 0
+                    v[0] = q
+                    z[0] = -.infinity
+                    z[1] = .infinity
+                    continue
+                }
+                var s: Double
+                repeat {
+                    let p = v[k]
+                    s = (Double(fq) + Double(q * q) - (Double(f[p]) + Double(p * p))) / Double(2 * (q - p))
+                    if s <= z[k] { k -= 1 } else { break }
+                } while k >= 0
+                k += 1
+                v[k] = q
+                z[k] = k == 0 ? -.infinity : s
+                z[k + 1] = .infinity
+            }
+            let dstRow = (y + 1) * w + 1
+            guard k >= 0 else {
+                for x in 0..<innerW { buffer[dstRow + x] = 0 }
+                continue
+            }
+            var j = 0
+            for x in 0..<innerW {
+                while z[j + 1] < Double(x) { j += 1 }
+                let p = v[j]
+                let dx = x - p
+                let dSq = Int(f[p]) + dx * dx
+                buffer[dstRow + x] = dSq <= rSq ? 1 : 0
             }
         }
     }

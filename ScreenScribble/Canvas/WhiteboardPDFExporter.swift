@@ -5,6 +5,28 @@ import UniformTypeIdentifiers
 
 // MARK: - Tissue Box Compatible `.wb` Exporter
 
+private func clampUnit(_ value: Double, fallback: Double = 0) -> Double {
+    value.isFinite ? min(max(value, 0), 1) : fallback
+}
+
+extension BoardPaletteColor {
+    /// RGB **and** alpha match (within `tolerance`): a custom translucent swatch that merely shares a default
+    /// preset's RGB must keep its own alpha instead of being collapsed onto the opaque preset.
+    func matches(red r: Double, green g: Double, blue b: Double, alpha a: Double, tolerance: Double = 0.02) -> Bool {
+        matches(red: r, green: g, blue: b, tolerance: tolerance) && abs(alpha - a) <= tolerance
+    }
+
+    /// `matchesDefaultPreset` that additionally requires the color's alpha to match the preset's alpha.
+    static func matchesDefaultPresetIncludingAlpha(_ cgColor: CGColor, at presetIndex: Int, tolerance: Double = 0.02) -> Bool {
+        guard matchesDefaultPreset(cgColor, at: presetIndex, tolerance: tolerance) else { return false }
+        let fallback = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        let alpha = Double(((NSColor(cgColor: cgColor) ?? fallback).usingColorSpace(.sRGB) ?? fallback).alphaComponent)
+        let light = defaultLightPalette[presetIndex].alpha
+        let dark = defaultDarkPalette[presetIndex].alpha
+        return abs(alpha - light) <= tolerance || abs(alpha - dark) <= tolerance
+    }
+}
+
 /// Exports ScreenScribble's infinite Whiteboard/Blackboard strokes to the portable `.wb` JSON format
 /// 100% compatible with macOS, iPadOS, and Web **Tissue Box** (`SaveData`).
 ///
@@ -127,13 +149,14 @@ enum WhiteboardWBExporter {
             let srgb = (NSColor(cgColor: cgColor) ?? fallbackSRGBBlack).usingColorSpace(.sRGB) ?? fallbackSRGBBlack
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
             srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
-            let dr = Double(r), dg = Double(g), db = Double(b), da = Double(a)
+            // Display-P3 colors converted to sRGB may land outside 0...1 (extended sRGB); `.wb` expects 0...1.
+            let dr = clampUnit(Double(r)), dg = clampUnit(Double(g)), db = clampUnit(Double(b)), da = clampUnit(Double(a), fallback: 1)
 
             if presetIndex >= 0,
                BoardPaletteColor.defaultLightPalette.indices.contains(presetIndex),
                BoardPaletteColor.defaultDarkPalette.indices.contains(presetIndex),
-               BoardPaletteColor.defaultLightPalette[presetIndex].matches(red: dr, green: dg, blue: db)
-                || BoardPaletteColor.defaultDarkPalette[presetIndex].matches(red: dr, green: dg, blue: db) {
+               BoardPaletteColor.defaultLightPalette[presetIndex].matches(red: dr, green: dg, blue: db, alpha: da)
+                || BoardPaletteColor.defaultDarkPalette[presetIndex].matches(red: dr, green: dg, blue: db, alpha: da) {
                 let lightPreset = BoardPaletteColor.defaultLightPalette[presetIndex]
                 return (
                     color: WBCodableColor(r: lightPreset.red, g: lightPreset.green, b: lightPreset.blue, a: lightPreset.alpha),
@@ -415,6 +438,21 @@ enum WhiteboardWBExporter {
 /// Renders infinite-canvas Whiteboard / Blackboard strokes to a crisp, resolution-independent vector PDF.
 @MainActor
 enum WhiteboardPDFExporter {
+    /// Vector Sharpie tiers mirrored from `SharpieStrokeLayer.configure` so PDFs match the on-screen glow.
+    struct SharpiePDFTier: Equatable, Sendable {
+        let widthMultiplier: CGFloat
+        let minWidth: CGFloat
+        let alpha: CGFloat
+        let isCore: Bool
+
+        static let all: [SharpiePDFTier] = [
+            SharpiePDFTier(widthMultiplier: 3.8, minWidth: 0, alpha: 0.14, isCore: false),
+            SharpiePDFTier(widthMultiplier: 2.3, minWidth: 0, alpha: 0.34, isCore: false),
+            SharpiePDFTier(widthMultiplier: 1.0, minWidth: 0, alpha: 0.92, isCore: false),
+            SharpiePDFTier(widthMultiplier: 0.40, minWidth: 1.8, alpha: 0.94, isCore: true)
+        ]
+    }
+
     static let pagePadding: CGFloat = 48.0
     private static let maxPageDimension: CGFloat = 14_400.0
 
@@ -505,7 +543,7 @@ enum WhiteboardPDFExporter {
         for fill in nonEmptyFills {
             let baseColor: CGColor
             if fill.presetIndex >= 0,
-               BoardPaletteColor.matchesDefaultPreset(fill.color, at: fill.presetIndex),
+               BoardPaletteColor.matchesDefaultPresetIncludingAlpha(fill.color, at: fill.presetIndex),
                resolvedPalette.indices.contains(fill.presetIndex) {
                 baseColor = resolvedPalette[fill.presetIndex].cgColor
             } else {
@@ -524,7 +562,7 @@ enum WhiteboardPDFExporter {
         for stroke in nonEmptyStrokes {
             let strokeColor: CGColor
             if stroke.presetIndex >= 0,
-               BoardPaletteColor.matchesDefaultPreset(stroke.color, at: stroke.presetIndex),
+               BoardPaletteColor.matchesDefaultPresetIncludingAlpha(stroke.color, at: stroke.presetIndex),
                resolvedPalette.indices.contains(stroke.presetIndex) {
                 strokeColor = resolvedPalette[stroke.presetIndex].cgColor
             } else {
@@ -540,23 +578,15 @@ enum WhiteboardPDFExporter {
                 ctx.strokePath()
 
             case .sharpie:
-                // Outer soft halo
-                ctx.addPath(path)
-                ctx.setStrokeColor(strokeColor.copy(alpha: 0.35) ?? strokeColor)
-                ctx.setLineWidth(stroke.lineWidth * 2.2)
-                ctx.strokePath()
-
-                // Main beam
-                ctx.addPath(path)
-                ctx.setStrokeColor(strokeColor.copy(alpha: 0.92) ?? strokeColor)
-                ctx.setLineWidth(stroke.lineWidth)
-                ctx.strokePath()
-
-                // Bright hot core
-                ctx.addPath(path)
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.92))
-                ctx.setLineWidth(max(1.8, stroke.lineWidth * 0.40))
-                ctx.strokePath()
+                // Same 4 vector tiers as the on-screen `SharpieStrokeLayer` (outer glow, mid halo, beam, core).
+                for tier in SharpiePDFTier.all {
+                    ctx.addPath(path)
+                    ctx.setStrokeColor(tier.isCore
+                        ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: tier.alpha)
+                        : (strokeColor.copy(alpha: tier.alpha) ?? strokeColor))
+                    ctx.setLineWidth(max(tier.minWidth, stroke.lineWidth * tier.widthMultiplier))
+                    ctx.strokePath()
+                }
             }
         }
 

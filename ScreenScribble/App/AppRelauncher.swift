@@ -4,15 +4,63 @@ import Foundation
 /// Cleanly restarts the running ScreenScribble.app bundle via a detached shell helper.
 @MainActor
 enum AppRelauncher {
-    private static var isRelaunching = false
+    typealias HelperHandle = @MainActor () -> Void
+    typealias HelperSpawner = @MainActor (_ pid: Int32, _ appPath: String) throws -> HelperHandle
 
-    static func relaunch() {
+    private(set) static var isRelaunching = false
+
+    static func relaunch(
+        spawnHelper: HelperSpawner? = nil,
+        terminateApp: @escaping @MainActor () -> Void = { NSApplication.shared.terminate(nil) },
+        isDeferredTerminationPending: @escaping @MainActor () -> Bool = { false },
+        onCancelled: (@MainActor () -> Void)? = nil
+    ) {
         guard !isRelaunching else { return }
         isRelaunching = true
 
         let appPath = Bundle.main.bundleURL.path
         let pid = ProcessInfo.processInfo.processIdentifier
+        let spawner = spawnHelper ?? Self.defaultSpawnHelper
 
+        do {
+            let cancelHelper = try spawner(pid, appPath)
+            terminateApp()
+            // When `prepareForTermination()` has already completed, `applicationShouldTerminate` returns
+            // `.terminateNow` and `NSApplication.terminate(nil)` exits synchronously without returning.
+            // Returning here when no `.terminateLater` reply is pending means termination was vetoed
+            // (e.g. an open modal session/sheet) or intercepted in tests.
+            if !isDeferredTerminationPending() {
+                cancelHelper()
+                isRelaunching = false
+                onCancelled?()
+            }
+        } catch {
+            if spawnHelper != nil {
+                isRelaunching = false
+                onCancelled?()
+                return
+            }
+            // Fallback: attempt direct open if spawning helper fails
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, openError in
+                let succeeded = (openError == nil)
+                Task { @MainActor in
+                    if succeeded {
+                        terminateApp()
+                        // If termination was blocked after fallback launch, reset flag so future quit/restarts recover.
+                        isRelaunching = false
+                        onCancelled?()
+                    } else {
+                        isRelaunching = false
+                        onCancelled?()
+                    }
+                }
+            }
+        }
+    }
+
+    private static func defaultSpawnHelper(pid: Int32, appPath: String) throws -> HelperHandle {
         let script = """
         PID="$1"
         APP="$2"
@@ -31,23 +79,10 @@ enum AppRelauncher {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-            NSApplication.shared.terminate(nil)
-        } catch {
-            // Fallback: attempt direct open if spawning helper fails
-            let config = NSWorkspace.OpenConfiguration()
-            config.createsNewApplicationInstance = true
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, openError in
-                let succeeded = (openError == nil)
-                Task { @MainActor in
-                    if succeeded {
-                        NSApplication.shared.terminate(nil)
-                    } else {
-                        isRelaunching = false
-                    }
-                }
+        try process.run()
+        return {
+            if process.isRunning {
+                process.terminate()
             }
         }
     }

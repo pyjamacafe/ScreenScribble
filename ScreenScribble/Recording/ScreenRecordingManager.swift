@@ -15,45 +15,52 @@ import VideoToolbox
 
 // MARK: - Microphone Input Volume Preparation (CoreAudio)
 
-/// Unmutes and raises the target CoreAudio input device's software gain to high (`1.0` / 100%)
-/// immediately before screen recording starts. Gracefully no-ops for fixed-gain hardware devices
-/// that do not expose settable software volume controls.
-enum MicrophoneInputVolumeController {
-    static let highInputVolumeScalar: Float32 = 1.0
+protocol MicrophoneVolumeBackend: Sendable {
+    func translateUIDToDevice(_ uid: String) -> AudioDeviceID?
+    func defaultInputDeviceID() -> AudioDeviceID
+    func inputChannelCount(deviceID: AudioDeviceID) -> UInt32
+    func readMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool?
+    func writeMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, muted: Bool) -> Bool
+    func readVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> Float32?
+    func writeVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        value: Float32
+    ) -> Bool
+}
 
-    struct PreparationResult: Sendable, Equatable {
-        let deviceID: AudioDeviceID
-        let previousVolume: Float32?
-        let appliedVolume: Float32?
-        let unmuted: Bool
-        let didAdjustVolume: Bool
+struct CoreAudioMicrophoneVolumeBackend: MicrophoneVolumeBackend {
+    nonisolated init() {}
+
+    nonisolated func translateUIDToDevice(_ uid: String) -> AudioDeviceID? {
+        var cfUID: CFString = uid as CFString
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = withUnsafePointer(to: &cfUID) { uidPtr in
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                uidPtr,
+                &dataSize,
+                &deviceID
+            )
+        }
+        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        return deviceID
     }
 
-    nonisolated static func resolveInputDeviceID(uid: String?) -> AudioDeviceID {
-        if let uid, !uid.isEmpty {
-            var cfUID: CFString = uid as CFString
-            var deviceID = AudioDeviceID(kAudioObjectUnknown)
-            var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            let status = withUnsafePointer(to: &cfUID) { uidPtr in
-                AudioObjectGetPropertyData(
-                    AudioObjectID(kAudioObjectSystemObject),
-                    &address,
-                    UInt32(MemoryLayout<CFString>.size),
-                    uidPtr,
-                    &dataSize,
-                    &deviceID
-                )
-            }
-            if status == noErr, deviceID != kAudioObjectUnknown {
-                return deviceID
-            }
-        }
-
+    nonisolated func defaultInputDeviceID() -> AudioDeviceID {
         var defaultID = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var defaultAddress = AudioObjectPropertyAddress(
@@ -72,234 +79,7 @@ enum MicrophoneInputVolumeController {
         return (status == noErr) ? defaultID : AudioDeviceID(kAudioObjectUnknown)
     }
 
-    /// Reads the current scalar input volume (`0.0...1.0`) for `deviceID`, if exposed by the device.
-    nonisolated static func currentInputVolume(deviceID: AudioDeviceID) -> Float32? {
-        guard deviceID != kAudioObjectUnknown else { return nil }
-        if let v = readFloatProperty(
-            deviceID: deviceID,
-            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            element: kAudioObjectPropertyElementMain
-        ) {
-            return v
-        }
-        if let v = readFloatProperty(
-            deviceID: deviceID,
-            selector: kAudioDevicePropertyVolumeScalar,
-            element: kAudioObjectPropertyElementMain
-        ) {
-            return v
-        }
-        let channels = inputChannelCount(deviceID: deviceID)
-        var channelValues: [Float32] = []
-        if channels > 0 {
-            for ch in 1...channels {
-                if let v = readFloatProperty(
-                    deviceID: deviceID,
-                    selector: kAudioDevicePropertyVolumeScalar,
-                    element: ch
-                ) {
-                    channelValues.append(v)
-                }
-            }
-        }
-        return channelValues.min()
-    }
-
-    /// Ensures the specified microphone (or System Default if `nil`/unplugged) is unmuted
-    /// and its input volume is at least `targetVolume` (default `1.0` = 100%). Never lowers volume.
-    @discardableResult
-    nonisolated static func ensureHighInputVolume(
-        deviceUID: String?,
-        targetVolume: Float32 = highInputVolumeScalar
-    ) -> PreparationResult {
-        let clampedTarget = targetVolume.isFinite ? min(max(targetVolume, 0.0), 1.0) : highInputVolumeScalar
-        let deviceID = resolveInputDeviceID(uid: deviceUID)
-        guard deviceID != kAudioObjectUnknown else {
-            return PreparationResult(
-                deviceID: AudioDeviceID(kAudioObjectUnknown),
-                previousVolume: nil,
-                appliedVolume: nil,
-                unmuted: false,
-                didAdjustVolume: false
-            )
-        }
-
-        let channels = inputChannelCount(deviceID: deviceID)
-        let unmuted = unmuteInputIfNeeded(deviceID: deviceID, channelCount: channels)
-        let previous = currentInputVolume(deviceID: deviceID)
-
-        var didAdjust = false
-        // Prefer VirtualMainVolume (matches macOS System Settings → Sound → Input slider).
-        if setFloatPropertyIfBelow(
-            deviceID: deviceID,
-            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            element: kAudioObjectPropertyElementMain,
-            target: clampedTarget
-        ) {
-            didAdjust = true
-        } else if setFloatPropertyIfBelow(
-            deviceID: deviceID,
-            selector: kAudioDevicePropertyVolumeScalar,
-            element: kAudioObjectPropertyElementMain,
-            target: clampedTarget
-        ) {
-            didAdjust = true
-        } else if channels > 0 {
-            for ch in 1...channels {
-                if setFloatPropertyIfBelow(
-                    deviceID: deviceID,
-                    selector: kAudioDevicePropertyVolumeScalar,
-                    element: ch,
-                    target: clampedTarget
-                ) {
-                    didAdjust = true
-                }
-            }
-        }
-
-        let updated = currentInputVolume(deviceID: deviceID)
-        return PreparationResult(
-            deviceID: deviceID,
-            previousVolume: previous,
-            appliedVolume: updated,
-            unmuted: unmuted,
-            didAdjustVolume: didAdjust
-        )
-    }
-
-    /// Sets the device input volume directly (used to restore state cleanly in tests or callers).
-    @discardableResult
-    nonisolated static func setInputVolume(deviceID: AudioDeviceID, volume: Float32) -> Bool {
-        guard deviceID != kAudioObjectUnknown, volume.isFinite else { return false }
-        let clamped = min(max(volume, 0.0), 1.0)
-        if writeFloatProperty(
-            deviceID: deviceID,
-            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            element: kAudioObjectPropertyElementMain,
-            value: clamped
-        ) {
-            return true
-        }
-        if writeFloatProperty(
-            deviceID: deviceID,
-            selector: kAudioDevicePropertyVolumeScalar,
-            element: kAudioObjectPropertyElementMain,
-            value: clamped
-        ) {
-            return true
-        }
-        let channels = inputChannelCount(deviceID: deviceID)
-        var anyWritten = false
-        if channels > 0 {
-            for ch in 1...channels {
-                if writeFloatProperty(
-                    deviceID: deviceID,
-                    selector: kAudioDevicePropertyVolumeScalar,
-                    element: ch,
-                    value: clamped
-                ) {
-                    anyWritten = true
-                }
-            }
-        }
-        return anyWritten
-    }
-
-    private nonisolated static func unmuteInputIfNeeded(deviceID: AudioDeviceID, channelCount: UInt32) -> Bool {
-        if clearMuteIfSet(deviceID: deviceID, element: kAudioObjectPropertyElementMain) {
-            return true
-        }
-        var anyUnmuted = false
-        if channelCount > 0 {
-            for ch in 1...channelCount {
-                if clearMuteIfSet(deviceID: deviceID, element: ch) {
-                    anyUnmuted = true
-                }
-            }
-        }
-        return anyUnmuted
-    }
-
-    private nonisolated static func clearMuteIfSet(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: element
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return false }
-        var isSettable: DarwinBoolean = false
-        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
-              isSettable.boolValue else {
-            return false
-        }
-        var muted: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted) == noErr,
-              muted != 0 else {
-            return false
-        }
-        var unmutedValue: UInt32 = 0
-        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &unmutedValue) == noErr
-    }
-
-    private nonisolated static func readFloatProperty(
-        deviceID: AudioDeviceID,
-        selector: AudioObjectPropertySelector,
-        element: AudioObjectPropertyElement
-    ) -> Float32? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: element
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
-        var value: Float32 = 0
-        var size = UInt32(MemoryLayout<Float32>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
-              value.isFinite else {
-            return nil
-        }
-        return value
-    }
-
-    private nonisolated static func writeFloatProperty(
-        deviceID: AudioDeviceID,
-        selector: AudioObjectPropertySelector,
-        element: AudioObjectPropertyElement,
-        value: Float32
-    ) -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: element
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return false }
-        var isSettable: DarwinBoolean = false
-        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
-              isSettable.boolValue else {
-            return false
-        }
-        var mutableValue = value
-        let size = UInt32(MemoryLayout<Float32>.size)
-        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &mutableValue) == noErr
-    }
-
-    private nonisolated static func setFloatPropertyIfBelow(
-        deviceID: AudioDeviceID,
-        selector: AudioObjectPropertySelector,
-        element: AudioObjectPropertyElement,
-        target: Float32
-    ) -> Bool {
-        guard let current = readFloatProperty(deviceID: deviceID, selector: selector, element: element) else {
-            return false
-        }
-        guard current < target - 0.005 else {
-            return false
-        }
-        return writeFloatProperty(deviceID: deviceID, selector: selector, element: element, value: target)
-    }
-
-    private nonisolated static func inputChannelCount(deviceID: AudioDeviceID) -> UInt32 {
+    nonisolated func inputChannelCount(deviceID: AudioDeviceID) -> UInt32 {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
             mScope: kAudioDevicePropertyScopeInput,
@@ -325,6 +105,293 @@ enum MicrophoneInputVolumeController {
             total += buffer.mNumberChannels
         }
         return total
+    }
+
+    nonisolated func readMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted) == noErr else {
+            return nil
+        }
+        return muted != 0
+    }
+
+    nonisolated func writeMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, muted: Bool) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var isSettable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
+              isSettable.boolValue else {
+            return false
+        }
+        var rawValue: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &rawValue) == noErr
+    }
+
+    nonisolated func readVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> Float32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+              value.isFinite else {
+            return nil
+        }
+        return value
+    }
+
+    nonisolated func writeVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        value: Float32
+    ) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var isSettable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(deviceID, &address, &isSettable) == noErr,
+              isSettable.boolValue else {
+            return false
+        }
+        var mutableValue = value
+        let size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &mutableValue) == noErr
+    }
+}
+
+/// Unmutes and raises the target CoreAudio input device's software gain to high (`1.0` / 100%)
+/// immediately before screen recording starts. Gracefully no-ops for fixed-gain hardware devices
+/// that do not expose settable software volume controls.
+enum MicrophoneInputVolumeController {
+    static let highInputVolumeScalar: Float32 = 1.0
+
+    struct PreparationResult: Sendable, Equatable {
+        let deviceID: AudioDeviceID
+        let previousVolume: Float32?
+        let appliedVolume: Float32?
+        let unmuted: Bool
+        let didAdjustVolume: Bool
+    }
+
+    nonisolated static func resolveInputDeviceID(
+        uid: String?,
+        backend: any MicrophoneVolumeBackend = CoreAudioMicrophoneVolumeBackend()
+    ) -> AudioDeviceID {
+        if let uid, !uid.isEmpty, let translated = backend.translateUIDToDevice(uid), translated != kAudioObjectUnknown {
+            return translated
+        }
+        return backend.defaultInputDeviceID()
+    }
+
+    /// Reads the current scalar input volume (`0.0...1.0`) for `deviceID`, if exposed by the device.
+    nonisolated static func currentInputVolume(
+        deviceID: AudioDeviceID,
+        backend: any MicrophoneVolumeBackend = CoreAudioMicrophoneVolumeBackend()
+    ) -> Float32? {
+        guard deviceID != kAudioObjectUnknown else { return nil }
+        if let v = backend.readVolumeScalar(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain
+        ) {
+            return v
+        }
+        if let v = backend.readVolumeScalar(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain
+        ) {
+            return v
+        }
+        let channels = backend.inputChannelCount(deviceID: deviceID)
+        var channelValues: [Float32] = []
+        if channels > 0 {
+            for ch in 1...channels {
+                if let v = backend.readVolumeScalar(
+                    deviceID: deviceID,
+                    selector: kAudioDevicePropertyVolumeScalar,
+                    element: ch
+                ) {
+                    channelValues.append(v)
+                }
+            }
+        }
+        return channelValues.min()
+    }
+
+    /// Ensures the specified microphone (or System Default if `nil`/unplugged) is unmuted
+    /// and its input volume is at least `targetVolume` (default `1.0` = 100%). Never lowers volume.
+    @discardableResult
+    nonisolated static func ensureHighInputVolume(
+        deviceUID: String?,
+        targetVolume: Float32 = highInputVolumeScalar,
+        backend: any MicrophoneVolumeBackend = CoreAudioMicrophoneVolumeBackend()
+    ) -> PreparationResult {
+        let clampedTarget = targetVolume.isFinite ? min(max(targetVolume, 0.0), 1.0) : highInputVolumeScalar
+        let deviceID = resolveInputDeviceID(uid: deviceUID, backend: backend)
+        guard deviceID != kAudioObjectUnknown else {
+            return PreparationResult(
+                deviceID: AudioDeviceID(kAudioObjectUnknown),
+                previousVolume: nil,
+                appliedVolume: nil,
+                unmuted: false,
+                didAdjustVolume: false
+            )
+        }
+
+        let channels = backend.inputChannelCount(deviceID: deviceID)
+        let unmuted = unmuteInputIfNeeded(deviceID: deviceID, channelCount: channels, backend: backend)
+        let previous = currentInputVolume(deviceID: deviceID, backend: backend)
+
+        var didAdjust = false
+        // Prefer VirtualMainVolume (matches macOS System Settings → Sound → Input slider).
+        if setFloatPropertyIfBelow(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain,
+            target: clampedTarget,
+            backend: backend
+        ) {
+            didAdjust = true
+        } else if setFloatPropertyIfBelow(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain,
+            target: clampedTarget,
+            backend: backend
+        ) {
+            didAdjust = true
+        } else if channels > 0 {
+            for ch in 1...channels {
+                if setFloatPropertyIfBelow(
+                    deviceID: deviceID,
+                    selector: kAudioDevicePropertyVolumeScalar,
+                    element: ch,
+                    target: clampedTarget,
+                    backend: backend
+                ) {
+                    didAdjust = true
+                }
+            }
+        }
+
+        let updated = currentInputVolume(deviceID: deviceID, backend: backend)
+        return PreparationResult(
+            deviceID: deviceID,
+            previousVolume: previous,
+            appliedVolume: updated,
+            unmuted: unmuted,
+            didAdjustVolume: didAdjust
+        )
+    }
+
+    /// Sets the device input volume directly (used to restore state cleanly in callers or tests with a mock backend).
+    @discardableResult
+    nonisolated static func setInputVolume(
+        deviceID: AudioDeviceID,
+        volume: Float32,
+        backend: any MicrophoneVolumeBackend = CoreAudioMicrophoneVolumeBackend()
+    ) -> Bool {
+        guard deviceID != kAudioObjectUnknown, volume.isFinite else { return false }
+        let clamped = min(max(volume, 0.0), 1.0)
+        if backend.writeVolumeScalar(
+            deviceID: deviceID,
+            selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            element: kAudioObjectPropertyElementMain,
+            value: clamped
+        ) {
+            return true
+        }
+        if backend.writeVolumeScalar(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyVolumeScalar,
+            element: kAudioObjectPropertyElementMain,
+            value: clamped
+        ) {
+            return true
+        }
+        let channels = backend.inputChannelCount(deviceID: deviceID)
+        var anyWritten = false
+        if channels > 0 {
+            for ch in 1...channels {
+                if backend.writeVolumeScalar(
+                    deviceID: deviceID,
+                    selector: kAudioDevicePropertyVolumeScalar,
+                    element: ch,
+                    value: clamped
+                ) {
+                    anyWritten = true
+                }
+            }
+        }
+        return anyWritten
+    }
+
+    private nonisolated static func unmuteInputIfNeeded(
+        deviceID: AudioDeviceID,
+        channelCount: UInt32,
+        backend: any MicrophoneVolumeBackend
+    ) -> Bool {
+        // Unmute BOTH master (elementMain) AND per-channel mute controls (do not return early after elementMain).
+        var anyUnmuted = clearMuteIfSet(deviceID: deviceID, element: kAudioObjectPropertyElementMain, backend: backend)
+        if channelCount > 0 {
+            for ch in 1...channelCount {
+                if clearMuteIfSet(deviceID: deviceID, element: ch, backend: backend) {
+                    anyUnmuted = true
+                }
+            }
+        }
+        return anyUnmuted
+    }
+
+    private nonisolated static func clearMuteIfSet(
+        deviceID: AudioDeviceID,
+        element: AudioObjectPropertyElement,
+        backend: any MicrophoneVolumeBackend
+    ) -> Bool {
+        guard backend.readMute(deviceID: deviceID, element: element) == true else {
+            return false
+        }
+        return backend.writeMute(deviceID: deviceID, element: element, muted: false)
+    }
+
+    private nonisolated static func setFloatPropertyIfBelow(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        target: Float32,
+        backend: any MicrophoneVolumeBackend
+    ) -> Bool {
+        guard let current = backend.readVolumeScalar(deviceID: deviceID, selector: selector, element: element) else {
+            return false
+        }
+        guard current < target - 0.005 else {
+            return false
+        }
+        return backend.writeVolumeScalar(deviceID: deviceID, selector: selector, element: element, value: target)
     }
 }
 
@@ -490,6 +557,8 @@ final class LinearPCMExtractor {
 
         if left.count < frameCount {
             left = [Float](repeating: 0, count: frameCount)
+        }
+        if right.count < frameCount {
             right = [Float](repeating: 0, count: frameCount)
         }
 
@@ -1105,13 +1174,29 @@ final class MicrophoneVoiceIsolationProcessor {
         ) ?? sampleBuffer
     }
 
+    /// Processes a native-format microphone `CMSampleBuffer` through `AUSoundIsolation`, flushing any
+    /// buffered tail at the previous sample rate first if a mid-recording route switch changed sample rates.
+    func processWithRateChangeFlush(
+        _ sampleBuffer: CMSampleBuffer,
+        consume: (CMSampleBuffer) -> Void
+    ) {
+        if shouldFlushBeforeRateChange(for: sampleBuffer), let tail = flushTail() {
+            consume(tail)
+        }
+        consume(process(sampleBuffer))
+    }
+
     /// Processes a native-format microphone `CMSampleBuffer` through `AUSoundIsolation` and passes the
     /// rendered mono Float32 slice directly to `consume` with zero intermediate `CMBlockBuffer`/`CMSampleBuffer`.
+    /// If the input sample rate changed mid-recording, flushes the buffered tail at the prior rate first.
     @discardableResult
     func processToMonoBuffer(
         _ sampleBuffer: CMSampleBuffer,
         consume: (UnsafeBufferPointer<Float>, Double, CMTime) -> Void
     ) -> Bool {
+        if shouldFlushBeforeRateChange(for: sampleBuffer) {
+            _ = flushTailToMonoBuffer(consume: consume)
+        }
         guard let core = processCore(sampleBuffer) else {
             return false
         }
@@ -1120,6 +1205,22 @@ final class MicrophoneVoiceIsolationProcessor {
             consume(slice, core.sampleRate, core.compensatedPTS)
         }
         return true
+    }
+
+    private func shouldFlushBeforeRateChange(for sampleBuffer: CMSampleBuffer) -> Bool {
+        guard configuredSampleRate > 0,
+              CMSampleBufferGetNumSamples(sampleBuffer) > 0,
+              let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return false
+        }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0 else {
+            return false
+        }
+        return abs(asbd.mSampleRate - configuredSampleRate) > 0.5
     }
 
     private func processCore(
@@ -1543,8 +1644,8 @@ final class RealtimeStereoAudioMixer {
     private var micHighWaterIndex: Int64 = -1
     private var lastSystemEndIndex: Int64 = -1
     private var lastMicEndIndex: Int64 = -1
-    private var systemClockOffsetFrames: Int64 = 0
-    private var micClockOffsetFrames: Int64 = 0
+    private(set) var systemClockOffsetFrames: Int64 = 0
+    private(set) var micClockOffsetFrames: Int64 = 0
 
     // Diagnostic counters (read once on recording finish).
     private(set) var systemPacketsAccepted: Int = 0
@@ -1787,9 +1888,27 @@ final class RealtimeStereoAudioMixer {
             useResampled = false
         }
 
-        let clockOffset = (source == .system) ? systemClockOffsetFrames : micClockOffsetFrames
-        var startIndex = Int64((deltaSeconds * Self.targetSampleRate).rounded()) + clockOffset
+        let rawStartIndex = Int64((deltaSeconds * Self.targetSampleRate).rounded())
+        var clockOffset = (source == .system) ? systemClockOffsetFrames : micClockOffsetFrames
         let lastEnd = (source == .system) ? lastSystemEndIndex : lastMicEndIndex
+        // H3: When a transient stall (> maxHoldbackFrames) triggered skew rescue (`clockOffset > 0`) and
+        // subsequent packets recover onto the real-time host clock, `(rawStartIndex + clockOffset)` jumps
+        // forward past `lastEnd + continuitySnapToleranceFrames`. Decay `clockOffset` back toward 0 by
+        // `min(clockOffset, forwardGap)` so audio never stays permanently shifted ahead of video.
+        if clockOffset > 0, lastEnd >= 0 {
+            let candidateStart = rawStartIndex + clockOffset
+            if candidateStart > lastEnd + Self.continuitySnapToleranceFrames {
+                let forwardGap = candidateStart - lastEnd
+                let decay = min(clockOffset, forwardGap)
+                clockOffset -= decay
+                if source == .system {
+                    systemClockOffsetFrames = clockOffset
+                } else {
+                    micClockOffsetFrames = clockOffset
+                }
+            }
+        }
+        var startIndex = rawStartIndex + clockOffset
         if lastEnd >= 0 && abs(startIndex - lastEnd) <= Self.continuitySnapToleranceFrames {
             startIndex = lastEnd
         }
@@ -2030,6 +2149,8 @@ final class RealtimeStereoAudioMixer {
     ) {
         if resampleLeft.count < toCount {
             resampleLeft = [Float](repeating: 0, count: toCount)
+        }
+        if resampleRight.count < toCount {
             resampleRight = [Float](repeating: 0, count: toCount)
         }
         let step = inputSampleRate / Self.targetSampleRate
@@ -2107,15 +2228,41 @@ final class RecordingAssetWriter: @unchecked Sendable {
     let writerQueue: DispatchQueue
 
     private let assetWriter: AVAssetWriter
-    private let videoInput: AVAssetWriterInput
-    private let mixedAudioInput: AVAssetWriterInput?
-    private let systemAudioInput: AVAssetWriterInput?
-    private let microphoneAudioInput: AVAssetWriterInput?
+    private let videoReceiver: AVAssetWriterInput.SampleBufferReceiver
+    private let mixedAudioReceiver: AVAssetWriterInput.SampleBufferReceiver?
+    private let systemAudioReceiver: AVAssetWriterInput.SampleBufferReceiver?
+    private let microphoneAudioReceiver: AVAssetWriterInput.SampleBufferReceiver?
     private let audioMixer: RealtimeStereoAudioMixer?
     private let voiceIsolationProcessor: MicrophoneVoiceIsolationProcessor?
     private var cachedPixelBufferFormatDescription: CMVideoFormatDescription?
 
     nonisolated(unsafe) private static let frameStatusCFKey: CFString = SCStreamFrameInfo.status.rawValue as CFString
+
+    private struct MixedAudioDiagnosticSnapshot: Sendable {
+        let systemPacketsAccepted: Int
+        let systemExtractFailures: Int
+        let lastSystemFormatSummary: String
+        let systemSkewRescues: Int
+        let micPacketsAccepted: Int
+        let micExtractFailures: Int
+        let lastMicFormatSummary: String
+        let micSkewRescues: Int
+        let emittedBuffersCount: Int
+        let appendedCount: Int
+        let droppedNotReadyCount: Int
+        let droppedPTSCount: Int
+        let peakOutputAmplitude: Float
+
+        nonisolated func formattedDetails() -> String {
+            "sysIn=\(systemPacketsAccepted) sysFail=\(systemExtractFailures) sysFmt=(\(lastSystemFormatSummary)) sysRescue=\(systemSkewRescues) micIn=\(micPacketsAccepted) micFail=\(micExtractFailures) micFmt=(\(lastMicFormatSummary)) micRescue=\(micSkewRescues) emitted=\(emittedBuffersCount) appended=\(appendedCount) dropNotReady=\(droppedNotReadyCount) dropPTS=\(droppedPTSCount) peak=\(String(format: "%.3f", peakOutputAmplitude))"
+        }
+    }
+
+    private enum PendingAudioTailTarget: Sendable {
+        case none
+        case mixed
+        case microphone
+    }
 
     private enum WriterState {
         case idle
@@ -2185,7 +2332,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
 
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        vInput.expectsMediaDataInRealTime = true
+        SSAssetWriterInputSetExpectsMediaDataInRealTime(vInput, true)
 
         guard writer.canAdd(vInput) else {
             throw NSError(
@@ -2194,7 +2341,7 @@ final class RecordingAssetWriter: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "Unable to attach video track to AVAssetWriter."]
             )
         }
-        writer.add(vInput)
+        let vReceiver = writer.inputReceiver(for: vInput)
 
         var stereoChannelLayout = AudioChannelLayout()
         stereoChannelLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
@@ -2224,44 +2371,41 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
         let shouldMixIntoSingleTrack = captureSystemAudio && captureMicrophone && !separateAudioTracks
 
-        var mixedInput: AVAssetWriterInput?
-        var sysInput: AVAssetWriterInput?
-        var micInput: AVAssetWriterInput?
+        var mixedReceiver: AVAssetWriterInput.SampleBufferReceiver?
+        var sysReceiver: AVAssetWriterInput.SampleBufferReceiver?
+        var micReceiver: AVAssetWriterInput.SampleBufferReceiver?
 
         if shouldMixIntoSingleTrack {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: stereoAudioSettings)
-            input.expectsMediaDataInRealTime = true
+            SSAssetWriterInputSetExpectsMediaDataInRealTime(input, true)
             if writer.canAdd(input) {
-                writer.add(input)
-                mixedInput = input
+                mixedReceiver = writer.inputReceiver(for: input)
             }
         } else {
             if captureSystemAudio {
                 let input = AVAssetWriterInput(mediaType: .audio, outputSettings: stereoAudioSettings)
-                input.expectsMediaDataInRealTime = true
+                SSAssetWriterInputSetExpectsMediaDataInRealTime(input, true)
                 if writer.canAdd(input) {
-                    writer.add(input)
-                    sysInput = input
+                    sysReceiver = writer.inputReceiver(for: input)
                 }
             }
 
             if captureMicrophone {
                 let input = AVAssetWriterInput(mediaType: .audio, outputSettings: microphoneAudioSettings)
-                input.expectsMediaDataInRealTime = true
+                SSAssetWriterInputSetExpectsMediaDataInRealTime(input, true)
                 if writer.canAdd(input) {
-                    writer.add(input)
-                    micInput = input
+                    micReceiver = writer.inputReceiver(for: input)
                 }
             }
         }
 
         self.assetWriter = writer
-        self.videoInput = vInput
-        self.mixedAudioInput = mixedInput
-        self.systemAudioInput = sysInput
-        self.microphoneAudioInput = micInput
-        self.audioMixer = (mixedInput != nil) ? RealtimeStereoAudioMixer() : nil
-        self.voiceIsolationProcessor = (captureMicrophone && (mixedInput != nil || micInput != nil) && enableMicrophoneVoiceIsolation)
+        self.videoReceiver = vReceiver
+        self.mixedAudioReceiver = mixedReceiver
+        self.systemAudioReceiver = sysReceiver
+        self.microphoneAudioReceiver = micReceiver
+        self.audioMixer = (mixedReceiver != nil) ? RealtimeStereoAudioMixer() : nil
+        self.voiceIsolationProcessor = (captureMicrophone && (mixedReceiver != nil || micReceiver != nil) && enableMicrophoneVoiceIsolation)
             ? MicrophoneVoiceIsolationProcessor()
             : nil
     }
@@ -2293,15 +2437,12 @@ final class RecordingAssetWriter: @unchecked Sendable {
         case .writing:
             return nil
         case .idle:
-            if assetWriter.startWriting() {
+            do {
+                try assetWriter.start()
                 writerState = .writing
                 return nil
-            } else {
-                let err = assetWriter.error ?? NSError(
-                    domain: "com.screenscribble.recording",
-                    code: -103,
-                    userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed to start writing."]
-                )
+            } catch {
+                let err = assetWriter.error ?? error
                 writerState = .failed(err)
                 return err
             }
@@ -2325,9 +2466,9 @@ final class RecordingAssetWriter: @unchecked Sendable {
         case .screen:
             appendScreenSampleBufferOnQueue(sampleBuffer)
         case .audio:
-            appendAudioSampleBufferOnQueue(sampleBuffer, to: systemAudioInput, isMicrophone: false)
+            appendAudioSampleBufferOnQueue(sampleBuffer, isMicrophone: false)
         case .microphone:
-            appendAudioSampleBufferOnQueue(sampleBuffer, to: microphoneAudioInput, isMicrophone: true)
+            appendAudioSampleBufferOnQueue(sampleBuffer, isMicrophone: true)
         @unknown default:
             break
         }
@@ -2413,40 +2554,28 @@ final class RecordingAssetWriter: @unchecked Sendable {
                         return
                     }
 
-                    flushMicrophoneVoiceIsolationTailOnQueue()
-                    flushMixedAudioRemainingOnQueue()
-                    if let mixer = audioMixer {
-                        let details = "sysIn=\(mixer.systemPacketsAccepted) sysFail=\(mixer.systemExtractFailures) sysFmt=(\(mixer.lastSystemFormatSummary)) sysRescue=\(mixer.systemSkewRescues) micIn=\(mixer.micPacketsAccepted) micFail=\(mixer.micExtractFailures) micFmt=(\(mixer.lastMicFormatSummary)) micRescue=\(mixer.micSkewRescues) emitted=\(mixer.emittedBuffersCount) appended=\(mixedAudioAppendedCount) dropNotReady=\(mixedAudioDroppedNotReadyCount) dropPTS=\(mixedAudioDroppedPTSCount) peak=\(String(format: "%.3f", mixer.peakOutputAmplitude))"
-                        DiagnosticLogger.shared.log("recording", "mixedAudioSummary", details: details)
-                    }
-                    videoInput.markAsFinished()
-                    mixedAudioInput?.markAsFinished()
-                    systemAudioInput?.markAsFinished()
-                    microphoneAudioInput?.markAsFinished()
+                    // Transition to `.finishing` immediately so straggler SCStream callbacks no-op
+                    // and concurrent `finish()` callers coalesce cleanly while audio tails drain.
                     writerState = .finishing([continuation])
 
-                    assetWriter.finishWriting { [self] in
-                        self.writerQueue.async {
-                            let result: Result<URL, Error>
-                            if self.assetWriter.status == .completed {
-                                result = .success(self.outputURL)
-                            } else {
-                                let err = self.assetWriter.error ?? NSError(
-                                    domain: "com.screenscribble.recording",
-                                    code: -105,
-                                    userInfo: [NSLocalizedDescriptionKey: "Failed to finalize recording file."]
+                    // M3: Mark video (and raw system audio) finished BEFORE flushing audio tails so
+                    // AVAssetWriter's multi-track interleaver never holds back tail readiness.
+                    videoReceiver.finish()
+                    systemAudioReceiver?.finish()
+
+                    let (tailTarget, readyTailBuffers) = collectPendingAudioTailBuffersOnQueue()
+                    if readyTailBuffers.isEmpty || tailTarget == .none {
+                        completeFinalizationOnQueue(appendedMixedTailCount: 0)
+                    } else {
+                        Task { [self] in
+                            let appendedCount = await self.appendAudioTailAsync(
+                                readyTailBuffers,
+                                target: tailTarget
+                            )
+                            self.writerQueue.async {
+                                self.completeFinalizationOnQueue(
+                                    appendedMixedTailCount: tailTarget == .mixed ? appendedCount : 0
                                 )
-                                result = .failure(err)
-                            }
-                            let waiters: [CheckedContinuation<Result<URL, Error>, Never>]
-                            if case .finishing(let pending) = self.writerState {
-                                waiters = pending
-                            } else {
-                                waiters = []
-                            }
-                            self.writerState = .finished(result)
-                            for waiter in waiters {
-                                waiter.resume(returning: result)
                             }
                         }
                     }
@@ -2455,7 +2584,169 @@ final class RecordingAssetWriter: @unchecked Sendable {
         }
     }
 
+    private func appendAudioTailAsync(
+        _ buffers: [CMReadySampleBuffer<CMSampleBuffer.DynamicContent>],
+        target: PendingAudioTailTarget
+    ) async -> Int {
+        let receiver: AVAssetWriterInput.SampleBufferReceiver?
+        switch target {
+        case .mixed:
+            receiver = mixedAudioReceiver
+        case .microphone:
+            receiver = microphoneAudioReceiver
+        case .none:
+            return 0
+        }
+        guard let receiver else { return 0 }
+        var appended = 0
+        for buffer in buffers {
+            do {
+                try await receiver.append(buffer)
+                appended += 1
+            } catch {
+                break
+            }
+        }
+        return appended
+    }
+
+    private func collectPendingAudioTailBuffersOnQueue() -> (
+        PendingAudioTailTarget,
+        [CMReadySampleBuffer<CMSampleBuffer.DynamicContent>]
+    ) {
+        guard hasStartedSession, assetWriter.status == .writing else {
+            return (.none, [])
+        }
+
+        if let mixer = audioMixer, mixedAudioReceiver != nil {
+            var rawBuffers: [CMSampleBuffer] = []
+            if let processor = voiceIsolationProcessor {
+                _ = processor.flushTailToMonoBuffer { monoSamples, sampleRate, tailPTS in
+                    mixer.ingestMonoFloat(
+                        monoSamples,
+                        sampleRate: sampleRate,
+                        presentationTime: tailPTS,
+                        source: .microphone
+                    ) { buffer in
+                        rawBuffers.append(buffer)
+                    }
+                }
+            }
+            mixer.flushRemaining { buffer in
+                rawBuffers.append(buffer)
+            }
+
+            var ready: [CMReadySampleBuffer<CMSampleBuffer.DynamicContent>] = []
+            ready.reserveCapacity(rawBuffers.count)
+            for buffer in rawBuffers {
+                guard CMSampleBufferIsValid(buffer), CMSampleBufferDataIsReady(buffer) else { continue }
+                let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                guard pts.isValid, !pts.isIndefinite,
+                      CMTimeCompare(pts, firstVideoPTS) >= 0 else {
+                    mixedAudioDroppedPTSCount += 1
+                    continue
+                }
+                if lastMixedAudioPTS.isValid, CMTimeCompare(pts, lastMixedAudioPTS) <= 0 {
+                    mixedAudioDroppedPTSCount += 1
+                    continue
+                }
+                lastMixedAudioPTS = pts
+                ready.append(Self.makeReadySampleBuffer(buffer))
+            }
+            return (.mixed, ready)
+        }
+
+        if let processor = voiceIsolationProcessor,
+           microphoneAudioReceiver != nil,
+           let tailBuffer = processor.flushTail(),
+           CMSampleBufferIsValid(tailBuffer),
+           CMSampleBufferDataIsReady(tailBuffer) {
+            let tailPTS = CMSampleBufferGetPresentationTimeStamp(tailBuffer)
+            if tailPTS.isValid,
+               !tailPTS.isIndefinite,
+               CMTimeCompare(tailPTS, firstVideoPTS) >= 0,
+               (!lastMicrophoneAudioPTS.isValid || CMTimeCompare(tailPTS, lastMicrophoneAudioPTS) > 0) {
+                lastMicrophoneAudioPTS = tailPTS
+                return (.microphone, [Self.makeReadySampleBuffer(tailBuffer)])
+            }
+        }
+
+        return (.none, [])
+    }
+
+    private func completeFinalizationOnQueue(appendedMixedTailCount: Int) {
+        if appendedMixedTailCount > 0 {
+            mixedAudioAppendedCount += appendedMixedTailCount
+        }
+
+        // M2: Snapshot plain Sendable value counters on writerQueue and hop to @MainActor,
+        // avoiding off-MainActor @Observable access and skipping string formatting when disabled.
+        if let mixer = audioMixer {
+            let snapshot = MixedAudioDiagnosticSnapshot(
+                systemPacketsAccepted: mixer.systemPacketsAccepted,
+                systemExtractFailures: mixer.systemExtractFailures,
+                lastSystemFormatSummary: mixer.lastSystemFormatSummary,
+                systemSkewRescues: mixer.systemSkewRescues,
+                micPacketsAccepted: mixer.micPacketsAccepted,
+                micExtractFailures: mixer.micExtractFailures,
+                lastMicFormatSummary: mixer.lastMicFormatSummary,
+                micSkewRescues: mixer.micSkewRescues,
+                emittedBuffersCount: mixer.emittedBuffersCount,
+                appendedCount: mixedAudioAppendedCount,
+                droppedNotReadyCount: mixedAudioDroppedNotReadyCount,
+                droppedPTSCount: mixedAudioDroppedPTSCount,
+                peakOutputAmplitude: mixer.peakOutputAmplitude
+            )
+            Task { @MainActor in
+                guard DiagnosticLogger.shared.isEnabled else { return }
+                DiagnosticLogger.shared.log("recording", "mixedAudioSummary", details: snapshot.formattedDetails())
+            }
+        }
+
+        mixedAudioReceiver?.finish()
+        microphoneAudioReceiver?.finish()
+
+        assetWriter.finishWriting { [self] in
+            self.writerQueue.async {
+                let result: Result<URL, Error>
+                if self.assetWriter.status == .completed {
+                    result = .success(self.outputURL)
+                } else {
+                    let err = self.assetWriter.error ?? NSError(
+                        domain: "com.screenscribble.recording",
+                        code: -105,
+                        userInfo: [NSLocalizedDescriptionKey: "Failed to finalize recording file."]
+                    )
+                    result = .failure(err)
+                }
+                let waiters: [CheckedContinuation<Result<URL, Error>, Never>]
+                if case .finishing(let pending) = self.writerState {
+                    waiters = pending
+                } else {
+                    waiters = []
+                }
+                self.writerState = .finished(result)
+                for waiter in waiters {
+                    waiter.resume(returning: result)
+                }
+            }
+        }
+    }
+
     // MARK: - Queue-Isolated Append Helpers
+
+    /// Zero-allocation wrapper converting a validated, immutable, ready `CMSampleBuffer`
+    /// into a `CMReadySampleBuffer` for macOS 27 `AVAssetWriterInput.SampleBufferReceiver`.
+    @inline(__always)
+    private nonisolated static func makeReadySampleBuffer(
+        _ sampleBuffer: CMSampleBuffer
+    ) -> CMReadySampleBuffer<CMSampleBuffer.DynamicContent> {
+        withExtendedLifetime(sampleBuffer) {
+            let addr = UInt(bitPattern: Unmanaged.passUnretained(sampleBuffer).toOpaque())
+            let disconnected = Unmanaged<CMSampleBuffer>.fromOpaque(UnsafeRawPointer(bitPattern: addr)!).takeUnretainedValue()
+            return CMReadySampleBuffer(unsafeBuffer: disconnected)
+        }
+    }
 
     private func transitionToFailedOnQueue(_ error: Error) {
         guard case .writing = writerState else { return }
@@ -2518,8 +2809,6 @@ final class RecordingAssetWriter: @unchecked Sendable {
             return false
         }
 
-        guard videoInput.isReadyForMoreMediaData else { return false }
-
         if !hasStartedSession {
             assetWriter.startSession(atSourceTime: pts)
             firstVideoPTS = pts
@@ -2527,19 +2816,25 @@ final class RecordingAssetWriter: @unchecked Sendable {
             hasStartedSession = true
         }
 
-        let appended = videoInput.append(sampleBuffer)
-        if appended {
-            lastVideoPTS = pts
-            writtenVideoFrames += 1
-        } else if assetWriter.status != .writing || assetWriter.error != nil {
-            let err = assetWriter.error ?? NSError(
-                domain: "com.screenscribble.recording",
-                code: -108,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to append video frame to recording."]
-            )
+        do {
+            let appended = try videoReceiver.appendImmediately(Self.makeReadySampleBuffer(sampleBuffer))
+            if appended {
+                lastVideoPTS = pts
+                writtenVideoFrames += 1
+            } else if assetWriter.status != .writing || assetWriter.error != nil {
+                let err = assetWriter.error ?? NSError(
+                    domain: "com.screenscribble.recording",
+                    code: -108,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to append video frame to recording."]
+                )
+                transitionToFailedOnQueue(err)
+            }
+            return appended
+        } catch {
+            let err = assetWriter.error ?? error
             transitionToFailedOnQueue(err)
+            return false
         }
-        return appended
     }
 
     private func appendPixelBufferOnQueue(_ pixelBuffer: CVPixelBuffer, presentationTime pts: CMTime) -> Bool {
@@ -2578,13 +2873,13 @@ final class RecordingAssetWriter: @unchecked Sendable {
 
     private func appendAudioSampleBufferOnQueue(
         _ sampleBuffer: CMSampleBuffer,
-        to input: AVAssetWriterInput?,
         isMicrophone: Bool
     ) {
         guard case .writing = writerState else { return }
         guard hasStartedSession else { return }
-        let useMixedPipeline = (mixedAudioInput != nil && audioMixer != nil)
-        guard useMixedPipeline || input != nil else { return }
+        let directReceiver = isMicrophone ? microphoneAudioReceiver : systemAudioReceiver
+        let useMixedPipeline = (mixedAudioReceiver != nil && audioMixer != nil)
+        guard useMixedPipeline || directReceiver != nil else { return }
         guard assetWriter.status == .writing else {
             let err = assetWriter.error ?? NSError(
                 domain: "com.screenscribble.recording",
@@ -2633,20 +2928,29 @@ final class RecordingAssetWriter: @unchecked Sendable {
             return
         }
 
-        let bufferToAppend: CMSampleBuffer
+        guard let receiver = directReceiver else { return }
         if isMicrophone, let processor = voiceIsolationProcessor {
             if AVCaptureDevice.activeMicrophoneMode == .voiceIsolation {
                 // macOS Control Center Voice Isolation is already active on this route; avoid double-processing.
                 processor.noteBypassedForSystemVoiceIsolation()
-                bufferToAppend = sampleBuffer
+                appendDirectAudioBufferOnQueue(sampleBuffer, to: receiver, isMicrophone: true)
             } else {
-                bufferToAppend = processor.process(sampleBuffer)
+                processor.processWithRateChangeFlush(sampleBuffer) { processedBuffer in
+                    appendDirectAudioBufferOnQueue(processedBuffer, to: receiver, isMicrophone: true)
+                }
             }
         } else {
-            bufferToAppend = sampleBuffer
+            appendDirectAudioBufferOnQueue(sampleBuffer, to: receiver, isMicrophone: isMicrophone)
         }
+    }
 
-        guard let input else { return }
+    private func appendDirectAudioBufferOnQueue(
+        _ bufferToAppend: CMSampleBuffer,
+        to receiver: AVAssetWriterInput.SampleBufferReceiver,
+        isMicrophone: Bool
+    ) {
+        guard case .writing = writerState else { return }
+        guard CMSampleBufferIsValid(bufferToAppend), CMSampleBufferDataIsReady(bufferToAppend) else { return }
         let effectivePTS = CMSampleBufferGetPresentationTimeStamp(bufferToAppend)
         guard effectivePTS.isValid, !effectivePTS.isIndefinite else { return }
         // Initial ~92ms latency-compensated priming buffers fall before `firstVideoPTS` and are skipped cleanly.
@@ -2657,30 +2961,34 @@ final class RecordingAssetWriter: @unchecked Sendable {
             return
         }
 
-        guard input.isReadyForMoreMediaData else { return }
-
-        if input.append(bufferToAppend) {
-            if isMicrophone {
-                lastMicrophoneAudioPTS = effectivePTS
-            } else {
-                lastSystemAudioPTS = effectivePTS
+        do {
+            if try receiver.appendImmediately(Self.makeReadySampleBuffer(bufferToAppend)) {
+                if isMicrophone {
+                    lastMicrophoneAudioPTS = effectivePTS
+                } else {
+                    lastSystemAudioPTS = effectivePTS
+                }
+            } else if assetWriter.status != .writing || assetWriter.error != nil {
+                let err = assetWriter.error ?? NSError(
+                    domain: "com.screenscribble.recording",
+                    code: -109,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to append audio samples to recording."]
+                )
+                transitionToFailedOnQueue(err)
             }
-        } else if assetWriter.status != .writing || assetWriter.error != nil {
-            let err = assetWriter.error ?? NSError(
-                domain: "com.screenscribble.recording",
-                code: -109,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to append audio samples to recording."]
-            )
+        } catch {
+            let err = assetWriter.error ?? error
             transitionToFailedOnQueue(err)
         }
     }
 
-    private func appendMixedBufferOnQueue(_ buffer: CMSampleBuffer, waitForReadiness: Bool = false) {
+    private func appendMixedBufferOnQueue(_ buffer: CMSampleBuffer) {
         guard case .writing = writerState,
-              let mixedInput = mixedAudioInput,
+              let mixedReceiver = mixedAudioReceiver,
               assetWriter.status == .writing else {
             return
         }
+        guard CMSampleBufferIsValid(buffer), CMSampleBufferDataIsReady(buffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
         guard pts.isValid, !pts.isIndefinite,
               CMTimeCompare(pts, firstVideoPTS) >= 0 else {
@@ -2691,71 +2999,23 @@ final class RecordingAssetWriter: @unchecked Sendable {
             mixedAudioDroppedPTSCount += 1
             return
         }
-        if waitForReadiness && !mixedInput.isReadyForMoreMediaData {
-            for _ in 0..<50 where !mixedInput.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.001)
+        do {
+            if try mixedReceiver.appendImmediately(Self.makeReadySampleBuffer(buffer)) {
+                lastMixedAudioPTS = pts
+                mixedAudioAppendedCount += 1
+            } else if assetWriter.status != .writing || assetWriter.error != nil {
+                let err = assetWriter.error ?? NSError(
+                    domain: "com.screenscribble.recording",
+                    code: -109,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to append mixed audio samples to recording."]
+                )
+                transitionToFailedOnQueue(err)
+            } else {
+                mixedAudioDroppedNotReadyCount += 1
             }
-        }
-        guard mixedInput.isReadyForMoreMediaData else {
-            mixedAudioDroppedNotReadyCount += 1
-            return
-        }
-        if mixedInput.append(buffer) {
-            lastMixedAudioPTS = pts
-            mixedAudioAppendedCount += 1
-        } else if assetWriter.status != .writing || assetWriter.error != nil {
-            let err = assetWriter.error ?? NSError(
-                domain: "com.screenscribble.recording",
-                code: -109,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to append mixed audio samples to recording."]
-            )
+        } catch {
+            let err = assetWriter.error ?? error
             transitionToFailedOnQueue(err)
-        }
-    }
-
-    private func flushMicrophoneVoiceIsolationTailOnQueue() {
-        guard let processor = voiceIsolationProcessor,
-              hasStartedSession,
-              assetWriter.status == .writing else {
-            return
-        }
-        if let mixer = audioMixer, mixedAudioInput != nil {
-            _ = processor.flushTailToMonoBuffer { monoSamples, sampleRate, tailPTS in
-                mixer.ingestMonoFloat(
-                    monoSamples,
-                    sampleRate: sampleRate,
-                    presentationTime: tailPTS,
-                    source: .microphone
-                ) { buffer in
-                    appendMixedBufferOnQueue(buffer, waitForReadiness: true)
-                }
-            }
-            return
-        }
-        guard let tailBuffer = processor.flushTail(),
-              let micInput = microphoneAudioInput, micInput.isReadyForMoreMediaData else {
-            return
-        }
-        let tailPTS = CMSampleBufferGetPresentationTimeStamp(tailBuffer)
-        guard tailPTS.isValid, !tailPTS.isIndefinite,
-              CMTimeCompare(tailPTS, firstVideoPTS) >= 0,
-              (!lastMicrophoneAudioPTS.isValid || CMTimeCompare(tailPTS, lastMicrophoneAudioPTS) > 0) else {
-            return
-        }
-        if micInput.append(tailBuffer) {
-            lastMicrophoneAudioPTS = tailPTS
-        }
-    }
-
-    private func flushMixedAudioRemainingOnQueue() {
-        guard let mixer = audioMixer,
-              mixedAudioInput != nil,
-              hasStartedSession,
-              assetWriter.status == .writing else {
-            return
-        }
-        mixer.flushRemaining { buffer in
-            appendMixedBufferOnQueue(buffer, waitForReadiness: true)
         }
     }
 }
@@ -2819,7 +3079,7 @@ private final class RecordingStatusPillModel {
 /// starts or stops. Explicitly excluded from screen capture via both `sharingType = .none` and
 /// `SCContentFilter(display:excludingWindows:)`.
 final class RecordingStatusHUDPanel: NSPanel {
-    nonisolated static let panelLevel = NSWindow.Level(rawValue: CanvasPanel.floatingOverlayLevel.rawValue + 1)
+    nonisolated static let panelLevel = NSWindow.Level(rawValue: CanvasPanel.presenterChromeLevel.rawValue + 1)
 
     fileprivate init(model: RecordingStatusPillModel) {
         super.init(
@@ -3074,7 +3334,15 @@ final class ScreenRecordingManager {
     @ObservationIgnored private var streamBridge: RecordingStreamBridge?
     @ObservationIgnored private var elapsedTask: Task<Void, Never>?
     @ObservationIgnored private var microphoneDiscoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var microphoneNotificationObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private weak var microphoneObserverCenter: NotificationCenter?
+    @ObservationIgnored private var coreAudioHotplugListenerBlock: AudioObjectPropertyListenerBlock?
     @ObservationIgnored private var activeConfig: RecordingConfigurationSnapshot?
+    @ObservationIgnored private var activeExcludedWindowNumbersProvider: (@MainActor () -> Set<CGWindowID>)?
+    @ObservationIgnored private var contentFilterRefreshRevision: UInt64 = 0
+    @ObservationIgnored private var isRefreshingContentFilter: Bool = false
+    @ObservationIgnored private var isStartInFlight: Bool = false
+    @ObservationIgnored private var startUnwindWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var autoEnabledVirtualDisplay: Bool = false
     @ObservationIgnored private var autoVirtualDisplayGeneration: UInt64?
     @ObservationIgnored private var virtualDisplayManagerRef: VirtualDisplayManager?
@@ -3083,8 +3351,85 @@ final class ScreenRecordingManager {
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
     @ObservationIgnored let statusHUDController = RecordingStatusHUDController()
 
+    // Testable seams (default to live macOS frameworks in production).
+    @ObservationIgnored var contentFilterUpdaterForTesting: (@MainActor (CGDirectDisplayID, Set<CGWindowID>) async throws -> Void)?
+    @ObservationIgnored var stopCaptureHookForTesting: (@MainActor () async -> Void)?
+    @ObservationIgnored var fileRevealer: @MainActor (URL) -> Void = { url in
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+    @ObservationIgnored var microphoneDiscoverer: @Sendable () -> [RecordingAudioDevice] = {
+        ScreenRecordingManager.discoverMicrophones()
+    }
+
     var isRecording: Bool { state.isRecording }
     var isBusy: Bool { state.isBusy }
+
+    /// [v2 contract] Fired on `@MainActor` when capture actually becomes active (`true`) and after it fully
+    /// stops / cleans up (`false`). `AppController` uses it to exclude dynamically created chrome windows.
+    @ObservationIgnored var onRecordingActiveChanged: (@MainActor (Bool) -> Void)?
+
+    /// [v2 contract] `true` while the 720p HiDPI Virtual Screen was turned on temporarily by this recording
+    /// (so callers never persist it as a user-chosen Virtual Screen state).
+    var isUsingTemporaryAutoVirtualDisplay: Bool { autoEnabledVirtualDisplay }
+
+    /// [v2 contract] Re-queries shareable content and updates the live `SCStream` content filter so chrome
+    /// windows created mid-recording (Toolbar, Settings, popovers) are excluded. No-op when not recording.
+    func refreshContentFilterIfRecording() async {
+        guard isRecording, let targetDisplayID = activeTargetDisplayID else { return }
+        guard stream != nil || contentFilterUpdaterForTesting != nil else { return }
+
+        contentFilterRefreshRevision &+= 1
+        guard !isRefreshingContentFilter else { return }
+        isRefreshingContentFilter = true
+        defer { isRefreshingContentFilter = false }
+
+        let expectedGen = sessionGeneration
+        while isRecording, sessionGeneration == expectedGen {
+            let revisionBeingApplied = contentFilterRefreshRevision
+
+            if let testUpdater = contentFilterUpdaterForTesting {
+                let excludedIDs = currentExcludedWindowNumbers()
+                do {
+                    try await testUpdater(targetDisplayID, excludedIDs)
+                } catch {
+                    DiagnosticLogger.shared.log("recording", "refreshContentFilterFailed", details: error.localizedDescription)
+                }
+            } else if let activeStream = stream {
+                do {
+                    let shareableContent = try await SCShareableContent.excludingDesktopWindows(
+                        false,
+                        onScreenWindowsOnly: false
+                    )
+                    guard isRecording,
+                          sessionGeneration == expectedGen,
+                          stream === activeStream,
+                          let targetDisplay = shareableContent.displays.first(where: { $0.displayID == targetDisplayID }) else {
+                        return
+                    }
+                    let excludedIDs = currentExcludedWindowNumbers()
+                    let excludedSCWindows = Self.filterExcludedWindows(
+                        from: shareableContent.windows,
+                        excludedWindowNumbers: excludedIDs
+                    )
+                    let updatedFilter = SCContentFilter(display: targetDisplay, excludingWindows: excludedSCWindows)
+                    try await activeStream.updateContentFilter(updatedFilter)
+                } catch {
+                    DiagnosticLogger.shared.log("recording", "refreshContentFilterFailed", details: error.localizedDescription)
+                    return
+                }
+            } else {
+                return
+            }
+
+            if contentFilterRefreshRevision == revisionBeingApplied {
+                break
+            }
+        }
+    }
+
+    private func currentExcludedWindowNumbers() -> Set<CGWindowID> {
+        (activeExcludedWindowNumbersProvider?() ?? []).union(statusHUDController.excludedWindowNumbers())
+    }
 
     var formattedElapsedTime: String {
         RecordingFileNaming.formatElapsedTime(elapsedSeconds)
@@ -3097,6 +3442,7 @@ final class ScreenRecordingManager {
     init() {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             refreshPermissionStatus()
+            installMicrophoneHotplugObservers()
             refreshMicrophones()
         }
     }
@@ -3104,6 +3450,7 @@ final class ScreenRecordingManager {
     isolated deinit {
         elapsedTask?.cancel()
         microphoneDiscoveryTask?.cancel()
+        removeMicrophoneHotplugObservers()
         statusHUDController.dismissImmediately()
     }
 
@@ -3195,49 +3542,36 @@ final class ScreenRecordingManager {
             let errPipe = Pipe()
             proc.standardError = errPipe
 
-            let stateLock = OSAllocatedUnfairLock<(resumed: Bool, stderr: Data)>(
-                initialState: (false, Data())
-            )
-            errPipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                guard !chunk.isEmpty else {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                stateLock.withLock { st in
-                    if st.stderr.count < 4096 {
-                        st.stderr.append(chunk.prefix(4096 - st.stderr.count))
-                    }
-                }
-            }
-
-            let finishOnce: @Sendable (Int32) -> Void = { code in
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let remaining = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-                let payload: (shouldResume: Bool, text: String) = stateLock.withLock { st in
-                    guard !st.resumed else { return (false, "") }
-                    st.resumed = true
-                    if !remaining.isEmpty && st.stderr.count < 4096 {
-                        st.stderr.append(remaining.prefix(4096 - st.stderr.count))
-                    }
-                    let trimmed = String(data: st.stderr, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    return (true, trimmed)
-                }
-                try? errPipe.fileHandleForReading.close()
-                if payload.shouldResume {
-                    continuation.resume(returning: (code, payload.text))
-                }
-            }
-
+            let resumedLock = OSAllocatedUnfairLock(initialState: false)
             proc.terminationHandler = { finished in
-                finishOnce(finished.terminationStatus)
+                let data = (try? errPipe.fileHandleForReading.read(upToCount: 4096)) ?? Data()
+                try? errPipe.fileHandleForReading.close()
+                let shouldResume = resumedLock.withLock { resumed -> Bool in
+                    guard !resumed else { return false }
+                    resumed = true
+                    return true
+                }
+                if shouldResume {
+                    let trimmed = String(data: data, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    continuation.resume(returning: (finished.terminationStatus, trimmed))
+                }
             }
             do {
                 try proc.run()
+                try? errPipe.fileHandleForWriting.close()
             } catch {
                 proc.terminationHandler = nil
-                finishOnce(-1)
+                try? errPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForReading.close()
+                let shouldResume = resumedLock.withLock { resumed -> Bool in
+                    guard !resumed else { return false }
+                    resumed = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: (-1, ""))
+                }
             }
         }
 
@@ -3270,14 +3604,104 @@ final class ScreenRecordingManager {
         _ = await resetStaleScreenCapturePermission(rePrompt: true)
     }
 
+    func installMicrophoneHotplugObservers(
+        notificationCenter: NotificationCenter = .default,
+        installCoreAudioListeners: Bool = true
+    ) {
+        removeMicrophoneHotplugObservers()
+        microphoneObserverCenter = notificationCenter
+
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            let token = notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                if let device = notification.object as? AVCaptureDevice,
+                   !device.hasMediaType(.audio) {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.refreshMicrophones()
+                }
+            }
+            microphoneNotificationObservers.append(token)
+        }
+
+        guard installCoreAudioListeners else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshMicrophones()
+            }
+        }
+        var defaultInputAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultInputAddr,
+            DispatchQueue.main,
+            block
+        )
+        _ = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            DispatchQueue.main,
+            block
+        )
+        coreAudioHotplugListenerBlock = block
+    }
+
+    func removeMicrophoneHotplugObservers() {
+        if let center = microphoneObserverCenter {
+            for token in microphoneNotificationObservers {
+                center.removeObserver(token)
+            }
+        }
+        microphoneNotificationObservers.removeAll()
+        microphoneObserverCenter = nil
+
+        if let block = coreAudioHotplugListenerBlock {
+            coreAudioHotplugListenerBlock = nil
+            var defaultInputAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var devicesAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &defaultInputAddr,
+                DispatchQueue.main,
+                block
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &devicesAddr,
+                DispatchQueue.main,
+                block
+            )
+        }
+    }
+
     func refreshMicrophones() {
         microphoneDiscoveryTask?.cancel()
+        let discoverer = microphoneDiscoverer
         microphoneDiscoveryTask = Task { @MainActor [weak self] in
             let devices = await Task.detached(priority: .utility) {
-                Self.discoverMicrophones()
+                discoverer()
             }.value
             guard !Task.isCancelled, let self else { return }
-            self.availableMicrophones = devices
+            if self.availableMicrophones != devices {
+                self.availableMicrophones = devices
+            }
         }
     }
 
@@ -3309,7 +3733,7 @@ final class ScreenRecordingManager {
         virtualDisplayManager: VirtualDisplayManager?,
         excludedWindowNumbers: @escaping @MainActor () -> Set<CGWindowID>
     ) async {
-        if isRecording {
+        if isRecording || state == .starting {
             await stopRecording()
         } else if !isBusy {
             await startRecording(
@@ -3329,10 +3753,22 @@ final class ScreenRecordingManager {
 
         sessionGeneration &+= 1
         let expectedGen = sessionGeneration
+        isStartInFlight = true
+        defer {
+            isStartInFlight = false
+            let waiters = startUnwindWaiters
+            startUnwindWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
         lastError = nil
+        elapsedSeconds = 0
+        recordedFileSizeBytes = 0
         state = .starting
         activeConfig = configuration
+        activeExcludedWindowNumbersProvider = excludedWindowNumbers
         virtualDisplayManagerRef = virtualDisplayManager
         autoEnabledVirtualDisplay = false
         autoVirtualDisplayGeneration = nil
@@ -3532,7 +3968,7 @@ final class ScreenRecordingManager {
 
         // 9. Build SCContentFilter excluding ScreenScribble UI chrome (Toolbar, Settings, Status Pill, etc.)
         //    while keeping CanvasPanel, BoardBackdropPanel, KeystrokeHUDPanel, and CameraOverlayPanel visible.
-        let excludedIDs = excludedWindowNumbers().union(statusHUDController.excludedWindowNumbers())
+        let excludedIDs = currentExcludedWindowNumbers()
         let excludedSCWindows = Self.filterExcludedWindows(
             from: shareableContent.windows,
             excludedWindowNumbers: excludedIDs
@@ -3614,6 +4050,10 @@ final class ScreenRecordingManager {
         state = .recording(startedAt: startedAt, fileURL: outputURL, width: pixelSize.width, height: pixelSize.height)
         elapsedSeconds = 0
         recordedFileSizeBytes = 0
+        onRecordingActiveChanged?(true)
+        // Re-refresh content filter once capture is live in case any chrome window was excluded/created in `onRecordingActiveChanged(true)`.
+        await refreshContentFilterIfRecording()
+        guard self.sessionGeneration == expectedGen, self.isRecording else { return }
         startElapsedTimer(outputURL: outputURL, generation: expectedGen)
         statusHUDController.show(.started, targetDisplayID: targetDisplay.displayID)
     }
@@ -3623,19 +4063,34 @@ final class ScreenRecordingManager {
         let wasActivelyRecording = isRecording
         let stoppedDisplayID = activeTargetDisplayID
         sessionGeneration &+= 1
-        guard let activeStream = stream else {
-            cleanupSession(resetToIdle: true)
-            return
-        }
-
         state = .stopping
         stopElapsedTimer()
         DiagnosticLogger.shared.log("recording", "stopRequested")
 
-        do {
-            try await activeStream.stopCapture()
-        } catch {
-            DiagnosticLogger.shared.log("recording", "stopCaptureWarning", details: error.localizedDescription)
+        // L8: If called during `.starting` (before `self.stream` is assigned), wait for the in-flight
+        // `startRecording` task to unwind any half-started stream, writer, and temporary virtual display
+        // before resetting state to `.idle`.
+        if stream == nil && stopCaptureHookForTesting == nil {
+            if isStartInFlight {
+                await withCheckedContinuation { continuation in
+                    startUnwindWaiters.append(continuation)
+                }
+            }
+            if let writerRef = assetWriter {
+                _ = await writerRef.finish()
+            }
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: false)
+            return
+        }
+
+        if let activeStream = stream {
+            do {
+                try await activeStream.stopCapture()
+            } catch {
+                DiagnosticLogger.shared.log("recording", "stopCaptureWarning", details: error.localizedDescription)
+            }
+        } else if let stopHook = stopCaptureHookForTesting {
+            await stopHook()
         }
 
         // Capture has stopped immediately; show the fading transparent pill without blocking file flush.
@@ -3645,37 +4100,34 @@ final class ScreenRecordingManager {
 
         let writerRef = assetWriter
         let shouldReveal = activeConfig?.revealOnFinish ?? false
-        let stoppingURL = currentRecordingURL
         var finalResult: Result<URL, Error>?
         if let writerRef {
             finalResult = await writerRef.finish()
         }
-        if let stoppingURL {
-            await refreshFinalFileSizeOnStop(outputURL: stoppingURL)
-        }
-
-        cleanupSession(resetToIdle: true)
 
         switch finalResult {
-        case .success(let savedURL):
-            if FileManager.default.fileExists(atPath: savedURL.path) {
-                lastRecordingURL = savedURL
-                DiagnosticLogger.shared.log("recording", "saved", details: "file=\(savedURL.lastPathComponent)")
-                if shouldReveal {
-                    NSWorkspace.shared.activateFileViewerSelecting([savedURL])
-                }
+        case .success(let savedURL) where FileManager.default.fileExists(atPath: savedURL.path):
+            await refreshFinalFileSizeOnStop(outputURL: savedURL)
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: true)
+            lastRecordingURL = savedURL
+            DiagnosticLogger.shared.log("recording", "saved", details: "file=\(savedURL.lastPathComponent)")
+            if shouldReveal {
+                fileRevealer(savedURL)
             }
+        case .success:
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: false)
         case .failure(let error):
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: false)
             lastError = error.localizedDescription
             DiagnosticLogger.shared.log("recording", "finishFailed", details: error.localizedDescription)
         case .none:
-            break
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: false)
         }
     }
 
     func revealLastRecording() {
         guard let url = lastRecordingURL, FileManager.default.fileExists(atPath: url.path) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        fileRevealer(url)
     }
 
     func openRecordingsFolder(directoryURL: URL) {
@@ -3684,6 +4136,13 @@ final class ScreenRecordingManager {
     }
 
     // MARK: - Error / Unexpected Stop Handlers
+
+    nonisolated static func isUserInitiatedStreamStop(_ error: Error?) -> Bool {
+        guard let error else { return true }
+        let nsError = error as NSError
+        return nsError.domain == SCStreamErrorDomain
+            && nsError.code == SCStreamError.userStopped.rawValue
+    }
 
     private func handleWriterFailure(error: Error, generation expectedGen: UInt64) async {
         guard sessionGeneration == expectedGen, (isRecording || state == .starting) else { return }
@@ -3695,19 +4154,22 @@ final class ScreenRecordingManager {
         DiagnosticLogger.shared.log("recording", "writerFailed", details: message)
         if let activeStream = stream {
             try? await activeStream.stopCapture()
+        } else if let stopHook = stopCaptureHookForTesting {
+            await stopHook()
         }
         if let writerRef = assetWriter {
             _ = await writerRef.finish()
         }
         lastError = message
-        cleanupSession(resetToIdle: false)
-        state = .error(message)
+        cleanupSession(finalState: .error(message), preserveRecordedFileSize: false)
     }
 
     private func handleStreamDidStop(error: Error?, generation expectedGen: UInt64) async {
         guard sessionGeneration == expectedGen, (isRecording || state == .starting) else { return }
         let wasActivelyRecording = isRecording
         let stoppedDisplayID = activeTargetDisplayID
+        let shouldReveal = activeConfig?.revealOnFinish ?? false
+        let userStopped = Self.isUserInitiatedStreamStop(error)
         sessionGeneration &+= 1
         state = .stopping
         stopElapsedTimer()
@@ -3716,24 +4178,99 @@ final class ScreenRecordingManager {
             statusHUDController.show(.stopped, targetDisplayID: stoppedDisplayID)
         }
 
-        if let error {
+        if userStopped {
+            DiagnosticLogger.shared.log("recording", "streamStoppedByUser")
+        } else if let error {
             let message = "Recording stopped: \(error.localizedDescription)"
             DiagnosticLogger.shared.log("recording", "streamStopped", details: message)
             lastError = message
         }
+
         let writerRef = assetWriter
-        let stoppingURL = currentRecordingURL
         var savedURL: URL?
         if let writerRef, case .success(let url) = await writerRef.finish() {
             savedURL = url
         }
-        if let stoppingURL {
-            await refreshFinalFileSizeOnStop(outputURL: stoppingURL)
-        }
-        cleanupSession(resetToIdle: true)
+
         if let savedURL, FileManager.default.fileExists(atPath: savedURL.path) {
+            await refreshFinalFileSizeOnStop(outputURL: savedURL)
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: true)
             lastRecordingURL = savedURL
+            DiagnosticLogger.shared.log("recording", "saved", details: "file=\(savedURL.lastPathComponent)")
+            if shouldReveal && userStopped {
+                fileRevealer(savedURL)
+            }
+        } else {
+            cleanupSession(finalState: .idle, preserveRecordedFileSize: false)
         }
+    }
+
+    // MARK: - Internal Test Lifecycle Hooks (Deterministic H2 & L8 Verification Without TCC Prompts)
+
+    @discardableResult
+    func attachTestRecordingSession(
+        configuration: RecordingConfigurationSnapshot,
+        writer: RecordingAssetWriter,
+        targetDisplayID: CGDirectDisplayID = CGMainDisplayID(),
+        excludedWindowNumbers: @escaping @MainActor () -> Set<CGWindowID>,
+        stopCaptureHook: (@MainActor () async -> Void)? = nil
+    ) -> UInt64 {
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        lastError = nil
+        elapsedSeconds = 0
+        recordedFileSizeBytes = 0
+        activeConfig = configuration
+        activeExcludedWindowNumbersProvider = excludedWindowNumbers
+        assetWriter = writer
+        currentRecordingURL = writer.outputURL
+        activeTargetDisplayID = targetDisplayID
+        stopCaptureHookForTesting = stopCaptureHook ?? {}
+        statusHUDController.prepareWindowForCaptureExclusion()
+        state = .recording(
+            startedAt: Date(),
+            fileURL: writer.outputURL,
+            width: writer.encodingSpec.pixelSize.width,
+            height: writer.encodingSpec.pixelSize.height
+        )
+        onRecordingActiveChanged?(true)
+        return gen
+    }
+
+    func simulateStartingSessionForTesting(
+        configuration: RecordingConfigurationSnapshot,
+        unwindWork: @escaping @MainActor () async -> Void
+    ) async {
+        guard !isRecording, !isBusy else { return }
+        sessionGeneration &+= 1
+        isStartInFlight = true
+        defer {
+            isStartInFlight = false
+            let waiters = startUnwindWaiters
+            startUnwindWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        lastError = nil
+        elapsedSeconds = 0
+        recordedFileSizeBytes = 0
+        state = .starting
+        activeConfig = configuration
+        await unwindWork()
+    }
+
+    func simulateStreamDidStopForTesting(error: Error?, generation: UInt64) async {
+        await handleStreamDidStop(error: error, generation: generation)
+    }
+
+    func simulateWriterFailureForTesting(error: Error, generation: UInt64) async {
+        await handleWriterFailure(error: error, generation: generation)
+    }
+
+    func simulateStartFailureForTesting(message: String) {
+        state = .starting
+        failStart(message: message)
     }
 
     // MARK: - Timer & Cleanup
@@ -3790,8 +4327,7 @@ final class ScreenRecordingManager {
     private func failStart(message: String) {
         DiagnosticLogger.shared.log("recording", "startFailed", details: message)
         lastError = message
-        cleanupSession(resetToIdle: false)
-        state = .error(message)
+        cleanupSession(finalState: .error(message), preserveRecordedFileSize: false)
     }
 
     private func restoreAutoVirtualDisplayIfNeeded(forGeneration generation: UInt64? = nil) {
@@ -3805,22 +4341,25 @@ final class ScreenRecordingManager {
         }
     }
 
-    private func cleanupSession(resetToIdle: Bool) {
+    private func cleanupSession(finalState: RecordingState, preserveRecordedFileSize: Bool) {
         stopElapsedTimer()
         stream = nil
+        stopCaptureHookForTesting = nil
         assetWriter = nil
         streamBridge = nil
         currentRecordingURL = nil
         activeTargetDisplayID = nil
         activeDisplayName = nil
         activeResolutionLabel = nil
+        activeExcludedWindowNumbersProvider = nil
         elapsedSeconds = 0
-        recordedFileSizeBytes = 0
+        if !preserveRecordedFileSize {
+            recordedFileSizeBytes = 0
+        }
         restoreAutoVirtualDisplayIfNeeded()
         activeConfig = nil
-        if resetToIdle {
-            state = .idle
-        }
+        state = finalState
+        onRecordingActiveChanged?(false)
     }
 
     // MARK: - Pure Resolution & Display Selection Helpers (Testable)

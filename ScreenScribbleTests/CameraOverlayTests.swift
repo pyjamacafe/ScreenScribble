@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import os
 import XCTest
 @testable import ScreenScribble
 
@@ -268,6 +269,28 @@ final class CameraOverlayTests: XCTestCase {
             isTucked: true
         )
         XCTAssertEqual(boardOffTucked, CanvasPanel.floatingOverlayLevel)
+
+        // H14: Full-screen camera never drops below .statusBar (stays at floatingOverlayLevel even when hover == .off)
+        let transparentOffFullScreen = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .transparent,
+            optionKeyHeld: false,
+            isTucked: false,
+            isFullScreen: true
+        )
+        XCTAssertEqual(transparentOffFullScreen, CanvasPanel.floatingOverlayLevel)
+        XCTAssertGreaterThanOrEqual(transparentOffFullScreen.rawValue, NSWindow.Level.statusBar.rawValue)
+
+        let boardOffFullScreen = CameraOverlayPanel.targetWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .whiteboard,
+            optionKeyHeld: false,
+            isTucked: false,
+            isFullScreen: true
+        )
+        XCTAssertEqual(boardOffFullScreen, CanvasPanel.floatingOverlayLevel)
     }
 
     func testCameraTuckEdgeDetectionAndFrameGeometry() {
@@ -623,16 +646,11 @@ final class CameraOverlayTests: XCTestCase {
 
     @MainActor
     func testStatusBarCamerasSubmenuShowsOnlySelectedCamerasWithIcons() {
-        let controller = AppController()
-        let prevSelected = controller.state.selectedCameraIDs
-        let prevEnabled = controller.state.enabledCameraIDs
-        let prevNames = controller.state.knownCameraNames
-        defer {
-            controller.state.selectedCameraIDs = prevSelected
-            controller.state.enabledCameraIDs = prevEnabled
-            controller.state.knownCameraNames = prevNames
-        }
+        let suiteName = "com.screenscribble.tests.statuscameras.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let controller = AppController(state: SessionState(defaults: defaults))
         let menuController = StatusBarMenuController(controller: controller)
 
         // 1. Empty selection -> shows empty state and Settings shortcut, never arbitrary unselected devices.
@@ -1301,5 +1319,414 @@ final class CameraOverlayTests: XCTestCase {
         }
         XCTAssertLessThanOrEqual(CameraCaptionStyle.cachedFontCountForTesting, 64)
         XCTAssertLessThanOrEqual(CameraCaptionStyle.cachedLayoutCountForTesting, 128)
+    }
+
+    func testC2FrameRateCapGuardsPreventObjectiveCExceptions() {
+        let range15To60 = CameraFrameDurationRange(
+            minFrameDuration: CMTime(value: 1, timescale: 60),
+            maxFrameDuration: CMTime(value: 1, timescale: 15)
+        )
+        let target30 = CMTime(value: 1, timescale: 30)
+
+        // 1. Standard 60 fps webcam with currentMax = 1/60 -> updates max first to 1/30, then min to 1/30.
+        let standardPlan = CameraCaptureManager.resolveFrameRateCapPlan(
+            CameraFrameRateCapSnapshot(
+                maxFPS: 30,
+                isAutoVideoFrameRateEnabled: false,
+                isVideoFrameDurationLocked: false,
+                isFollowingExternalSyncDevice: false,
+                currentMinFrameDuration: CMTime(value: 1, timescale: 60),
+                currentMaxFrameDuration: CMTime(value: 1, timescale: 60),
+                supportedRanges: [range15To60]
+            )
+        )
+        XCTAssertEqual(standardPlan, CameraFrameRateCapPlan(minFrameDuration: target30, maxFrameDuration: target30))
+
+        // 2. Auto Low-Light FPS enabled -> must skip (setting duration throws NSInvalidArgumentException).
+        XCTAssertNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: true,
+                    isVideoFrameDurationLocked: false,
+                    isFollowingExternalSyncDevice: false,
+                    supportedRanges: [range15To60]
+                )
+            )
+        )
+
+        // 3. Video frame duration locked or following external sync device -> must skip.
+        XCTAssertNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: false,
+                    isVideoFrameDurationLocked: true,
+                    isFollowingExternalSyncDevice: false,
+                    supportedRanges: [range15To60]
+                )
+            )
+        )
+        XCTAssertNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: false,
+                    isVideoFrameDurationLocked: false,
+                    isFollowingExternalSyncDevice: true,
+                    supportedRanges: [range15To60]
+                )
+            )
+        )
+
+        // 4. Portrait Effect / system video effect restricting range to <= 24 fps -> must skip 1/30.
+        let portrait24Only = CameraFrameDurationRange(
+            minFrameDuration: CMTime(value: 1, timescale: 24),
+            maxFrameDuration: CMTime(value: 1, timescale: 15)
+        )
+        XCTAssertNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: false,
+                    isVideoFrameDurationLocked: false,
+                    isFollowingExternalSyncDevice: false,
+                    supportedRanges: [range15To60],
+                    activeEffectRanges: [portrait24Only]
+                )
+            )
+        )
+        XCTAssertNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: false,
+                    isVideoFrameDurationLocked: false,
+                    isFollowingExternalSyncDevice: false,
+                    supportedRanges: [range15To60],
+                    activeEffectRanges: [nil]
+                )
+            )
+        )
+
+        // 5. Portrait Effect supporting 30 fps (1/30...1/15) -> allowed.
+        let portrait30 = CameraFrameDurationRange(
+            minFrameDuration: CMTime(value: 1, timescale: 30),
+            maxFrameDuration: CMTime(value: 1, timescale: 15)
+        )
+        XCTAssertNotNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: false,
+                    isVideoFrameDurationLocked: false,
+                    isFollowingExternalSyncDevice: false,
+                    supportedRanges: [range15To60],
+                    activeEffectRanges: [portrait30]
+                )
+            )
+        )
+
+        // 6. Camera already running at <= 30 fps (e.g. 24 fps) -> no write needed.
+        XCTAssertNil(
+            CameraCaptureManager.resolveFrameRateCapPlan(
+                CameraFrameRateCapSnapshot(
+                    maxFPS: 30,
+                    isAutoVideoFrameRateEnabled: false,
+                    isVideoFrameDurationLocked: false,
+                    isFollowingExternalSyncDevice: false,
+                    currentMinFrameDuration: CMTime(value: 1, timescale: 24),
+                    supportedRanges: [range15To60]
+                )
+            )
+        )
+    }
+
+    @MainActor
+    func testH14UpdateWindowLevelNeverDropsFullScreenCameraBelowStatusBar() {
+        let session = AVCaptureSession()
+        var profile = CameraDeviceProfile.default
+        profile.hoverBehavior = .off
+        profile.optionDoubleClickFullScreen = true
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-h14",
+            cameraName: "Keynote Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        // Before full-screen: transparent annotations + hover OFF sits below strokes (< .statusBar).
+        _ = panel.updateWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .transparent,
+            optionKeyHeld: false
+        )
+        XCTAssertEqual(panel.level, CanvasPanel.transparentCameraUnderStrokesLevel)
+
+        // Enter full-screen and release Option: level must promote to floatingOverlayLevel (>= .statusBar).
+        panel.enterFullScreen(in: NSRect(x: 0, y: 0, width: 1440, height: 900), animated: false)
+        _ = panel.updateWindowLevel(
+            hoverBehavior: .off,
+            isOverlayVisible: true,
+            boardMode: .transparent,
+            optionKeyHeld: false
+        )
+        XCTAssertEqual(panel.level, CanvasPanel.floatingOverlayLevel)
+        XCTAssertGreaterThanOrEqual(panel.level.rawValue, NSWindow.Level.statusBar.rawValue)
+    }
+
+    @MainActor
+    func testM7TuckedPanelOnlyInterceptsClicksInsidePeekingHandle() {
+        let session = AVCaptureSession()
+        var profile = CameraDeviceProfile.default
+        profile.width = 320
+        profile.aspectRatio = .ratio16x9
+        profile.caption = CameraCaptionStyle(text: "Speaker")
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-m7",
+            cameraName: "Speaker Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        panel.setFrame(CameraSmartPosition.bottomRight.frame(for: profile.overlaySize, in: visible), display: false)
+        panel.tuck(to: .right, in: visible, animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(panel.isTucked)
+        XCTAssertTrue(panel.overlayContentView.isVideoHostHiddenForTesting)
+        XCTAssertFalse(panel.overlayContentView.isCaptionVisible)
+
+        let handleRect = panel.overlayContentView.tuckHandleFrameInContent
+        XCTAssertEqual(handleRect.minX, 0, accuracy: 0.5)
+        XCTAssertEqual(handleRect.width, CameraTuckEdge.handlePeekWidth, accuracy: 0.5)
+
+        let insideHandle = NSPoint(x: handleRect.midX, y: handleRect.midY)
+        let aboveHandleOnEdge = NSPoint(x: handleRect.midX, y: min(panel.frame.height - 2, handleRect.maxY + 12))
+        let belowHandleOnEdge = NSPoint(x: handleRect.midX, y: max(2, handleRect.minY - 12))
+        let offScreenBody = NSPoint(x: handleRect.maxX + 80, y: handleRect.midY)
+
+        XCTAssertNotNil(panel.overlayContentView.hitTest(insideHandle))
+        XCTAssertNil(panel.overlayContentView.hitTest(aboveHandleOnEdge))
+        XCTAssertNil(panel.overlayContentView.hitTest(belowHandleOnEdge))
+        XCTAssertNil(panel.overlayContentView.hitTest(offScreenBody))
+
+        // MouseDown & context menu outside the handle while tucked are ignored completely.
+        let outsideMouseDown = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: offScreenBody,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 10,
+            clickCount: 1,
+            pressure: 1
+        )!
+        panel.overlayContentView.mouseDown(with: outsideMouseDown)
+        XCTAssertFalse(panel.isDragging)
+        XCTAssertNil(panel.overlayContentView.menu(for: outsideMouseDown))
+
+        let insideRightClick = NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: insideHandle,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 11,
+            clickCount: 1,
+            pressure: 1
+        )!
+        XCTAssertNotNil(panel.overlayContentView.menu(for: insideRightClick))
+    }
+
+    @MainActor
+    func testM8UntuckPreservesSmartCornerPresetAndEnterFullScreenWhileTuckedRestoresOnScreenFrame() {
+        let session = AVCaptureSession()
+        let profile = CameraDeviceProfile.default
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-m8",
+            cameraName: "Corner Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let screenFrame = NSRect(x: 0, y: 0, width: 1440, height: 925)
+        let bottomRightFrame = CameraSmartPosition.bottomRight.frame(for: profile.overlaySize, in: visible)
+
+        // 1. Camera at .bottomRight -> tucked -> untucked: commits snappedPosition == .bottomRight (not nil customOrigin).
+        panel.setFrame(bottomRightFrame, display: false)
+        var committedOrigin: NSPoint?
+        var committedPreset: CameraSmartPosition?
+        panel.onPositionCommitted = { origin, preset in
+            committedOrigin = origin
+            committedPreset = preset
+        }
+
+        panel.tuck(to: .right, in: visible, animated: false)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        panel.untuck(in: visible, animated: false)
+        XCTAssertEqual(committedPreset, .bottomRight)
+        XCTAssertEqual(committedOrigin, bottomRightFrame.origin)
+        XCTAssertEqual(panel.frame, bottomRightFrame)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        // Free-dragged mid-edge Y away from corners stays unsnapped (nil preset).
+        panel.setFrame(NSRect(x: bottomRightFrame.minX, y: 170, width: bottomRightFrame.width, height: bottomRightFrame.height), display: false)
+        panel.tuck(to: .right, in: visible, animated: false)
+        panel.untuck(in: visible, animated: false)
+        XCTAssertNil(committedPreset)
+        XCTAssertEqual(committedOrigin?.y ?? 0, 170, accuracy: 0.5)
+
+        // 2. Entering full-screen directly while tucked saves the untucked on-screen frame and restores click-through.
+        panel.setFrame(bottomRightFrame, display: false)
+        panel.tuck(to: .right, in: visible, animated: false)
+        XCTAssertTrue(panel.isTucked)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        panel.enterFullScreen(in: screenFrame, animated: false)
+        XCTAssertFalse(panel.isTucked)
+        XCTAssertTrue(panel.isFullScreen)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertEqual(panel.preFullScreenFrame, bottomRightFrame)
+
+        panel.exitFullScreen(fallbackVisibleFrame: visible, expectedSize: profile.overlaySize, animated: false)
+        XCTAssertFalse(panel.isFullScreen)
+        XCTAssertEqual(panel.frame, bottomRightFrame)
+    }
+
+    @MainActor
+    func testM10CoalescedAsyncDiscoveryAndSingleFeatheredMaskRebuildOnResize() async {
+        // 1. CameraCaptureManager coalesces rapid refreshDevices() calls without blocking @MainActor.
+        let callCount = OSAllocatedUnfairLock(initialState: 0)
+        let syntheticCam = CameraDeviceInfo(id: "cam-mock-1", name: "Mock Studio Cam", isExternal: true)
+        let manager = CameraCaptureManager {
+            callCount.withLock { $0 += 1 }
+            return ([syntheticCam], syntheticCam.id)
+        }
+        await manager.waitForPendingDeviceRefresh()
+        XCTAssertEqual(manager.availableDevices, [syntheticCam])
+        XCTAssertEqual(callCount.withLock { $0 }, 1)
+
+        // Immediate follow-up refreshDevices() calls (as in performCameraOverlaySync after discovery completes)
+        // coalesce to zero redundant DiscoverySession invocations.
+        manager.refreshDevices()
+        manager.refreshDevices()
+        await manager.waitForPendingDeviceRefresh()
+        XCTAssertEqual(callCount.withLock { $0 }, 1)
+
+        // 2. Changing feathered profile shape + width before resizing panel builds the CGImage mask ONCE (not twice).
+        let session = AVCaptureSession()
+        var profile = CameraDeviceProfile.default
+        profile.edgeStyle = .feathered
+        profile.shape = .roundedRect
+        profile.width = 240
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-m10",
+            cameraName: "Perf Cam",
+            session: session,
+            profile: profile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        let baselineRebuilds = panel.overlayContentView.featheredMaskRebuildCountForTesting
+
+        var updated = profile
+        updated.shape = .circle
+        updated.width = 360
+        panel.apply(profile: updated)
+        panel.updateFrame(NSRect(origin: .zero, size: updated.overlaySize), animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(panel.overlayContentView.featheredMaskRebuildCountForTesting, baselineRebuilds + 1)
+    }
+
+    @MainActor
+    func testL9ProportionalPortraitFittingLeadingWhitespaceCaptionAndAnimatedTuckAlpha() {
+        // 1. Portrait 9:16 @ 560 pt (560x996) on a 720p screen scales width & height proportionally
+        // and never jumps back to 996 pt when dragged off a corner preset.
+        let screen720p = NSRect(x: 0, y: 0, width: 1280, height: 695)
+        var portraitProfile = CameraDeviceProfile.default
+        portraitProfile.aspectRatio = .ratio9x16
+        portraitProfile.width = 560
+        let rawSize = portraitProfile.overlaySize
+        XCTAssertEqual(rawSize, CGSize(width: 560, height: 996))
+
+        let anchored = CameraSmartPosition.bottomRight.frame(for: rawSize, in: screen720p)
+        XCTAssertLessThanOrEqual(anchored.height, screen720p.height - 48)
+        XCTAssertEqual(anchored.width / anchored.height, 9.0 / 16.0, accuracy: 0.01)
+
+        let midScreenDrop = CameraSmartPosition.snappedFrame(
+            from: NSPoint(x: 220, y: 24),
+            size: rawSize,
+            in: screen720p
+        )
+        XCTAssertNil(midScreenDrop.snappedPosition)
+        XCTAssertEqual(midScreenDrop.frame.size, anchored.size)
+
+        // 2. >=120 leading spaces never produce an empty caption pill, while preserving visible text after leading spaces.
+        let spacesOnly = CameraCaptionStyle(text: String(repeating: " ", count: 140))
+        XCTAssertEqual(spacesOnly.measuredLayout(forVideoWidth: 280, edgeStyle: .clean), .empty)
+
+        let leadingSpacesThenName = CameraCaptionStyle(text: String(repeating: " ", count: 130) + "Keynote Host")
+        let clampedWithName = leadingSpacesThenName.clamped()
+        XCTAssertEqual(clampedWithName.trimmedText, "Keynote Host")
+        XCTAssertGreaterThan(leadingSpacesThenName.measuredLayout(forVideoWidth: 280, edgeStyle: .clean).pillSize.height, 0)
+
+        // Short in-progress typing with a trailing space (<= 120 chars) keeps the trailing space intact.
+        XCTAssertEqual(CameraCaptionStyle(text: "Dr. ").clamped().text, "Dr. ")
+
+        // 3. Animated untuck does not snap captionPillView.alphaValue to 1.0 synchronously during layout().
+        let session = AVCaptureSession()
+        var captionedProfile = CameraDeviceProfile.default
+        captionedProfile.caption = CameraCaptionStyle(text: "Live Presenter")
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-l9",
+            cameraName: "Caption Cam",
+            session: session,
+            profile: captionedProfile
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        panel.setFrame(CameraSmartPosition.bottomRight.frame(for: captionedProfile.overlaySize, in: visible), display: false)
+        panel.tuck(to: .right, in: visible, animated: false)
+        XCTAssertEqual(panel.overlayContentView.captionAlphaForTesting, 0.0, accuracy: 0.001)
+
+        // Trigger animated untuck followed immediately by a synchronous layout pass:
+        // before L9 fix, layoutLayersAndMasks snapped captionPillView.alphaValue directly to 1.0 on every layout().
+        panel.overlayContentView.setTuckedEdge(nil, animated: true)
+        panel.overlayContentView.setCaptionAlphaForTesting(0.42)
+        panel.overlayContentView.layout()
+        XCTAssertTrue(panel.overlayContentView.isCaptionVisible)
+        XCTAssertEqual(panel.overlayContentView.captionAlphaForTesting, 0.42, accuracy: 0.001)
     }
 }

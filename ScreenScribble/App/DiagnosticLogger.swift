@@ -236,6 +236,18 @@ final class DiagnosticLogger {
         )
     }
 
+    isolated deinit {
+        if isEnabled {
+            flushSuppressedContinuousSummaryIfNeeded()
+            resetThrottleState()
+        }
+        removeMonitors()
+        let writer = fileWriter
+        writeQueue.sync {
+            writer.close()
+        }
+    }
+
     // MARK: - Enable / Disable
 
     func setEnabled(_ enabled: Bool, state: SessionState? = nil, installEventMonitors: Bool = true) {

@@ -1,61 +1,130 @@
+import AppKit
 import CoreGraphics
 import XCTest
 @testable import ScreenScribble
 
 final class FocusGeometryTests: XCTestCase {
-    func testCenteredSpotlightPartitionsScreenWithZeroGapsOrOverlaps() {
-        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let layout = FocusCutoutLayout.compute(bounds: bounds, center: CGPoint(x: 960.4, y: 540.3), radius: 120.2)
+    // `FocusCutoutLayout` (the old 5-strip layout) was dead code in production and has been removed together with
+    // its 3 tests; the tests below exercise the real `FocusSpotlightLayer` and `AnnotationCanvasView` Focus paths.
 
-        // Snapped to exact integer coordinates
-        XCTAssertEqual(layout.centerTileFrame, CGRect(x: 840, y: 420, width: 240, height: 240))
-        XCTAssertEqual(layout.bottomStrip, CGRect(x: 0, y: 0, width: 1920, height: 420))
-        XCTAssertEqual(layout.topStrip, CGRect(x: 0, y: 660, width: 1920, height: 420))
-        XCTAssertEqual(layout.leftStrip, CGRect(x: 0, y: 420, width: 840, height: 240))
-        XCTAssertEqual(layout.rightStrip, CGRect(x: 1080, y: 420, width: 840, height: 240))
-
-        // Sum of areas must equal exact full-screen area (zero overlap, zero gaps)
-        let totalArea = area(layout.centerTileFrame)
-            + area(layout.topStrip)
-            + area(layout.bottomStrip)
-            + area(layout.leftStrip)
-            + area(layout.rightStrip)
-        XCTAssertEqual(totalArea, area(bounds), accuracy: 0.001)
+    @MainActor
+    private func makeFocusCanvasInWindow(
+        state: SessionState,
+        frame: NSRect = NSRect(x: 0, y: 0, width: 1200, height: 800)
+    ) -> (AnnotationCanvasView, NSWindow) {
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.setFrameOrigin(frame.origin)
+        let canvas = AnnotationCanvasView(frame: NSRect(origin: .zero, size: frame.size), state: state)
+        window.contentView = canvas
+        canvas.frame = NSRect(origin: .zero, size: frame.size)
+        return (canvas, window)
     }
 
-    func testCornerSpotlightClampsStripsCleanlyWithoutNegativeDimensions() {
-        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let layout = FocusCutoutLayout.compute(bounds: bounds, center: CGPoint(x: 20, y: 15), radius: 100)
-
-        XCTAssertEqual(layout.bottomStrip.height, 0)
-        XCTAssertEqual(layout.leftStrip.width, 0)
-        XCTAssertGreaterThan(layout.topStrip.height, 0)
-        XCTAssertGreaterThan(layout.rightStrip.width, 0)
-
-        // Intersected visible area of tile + 4 strips must still cover 100% of screen bounds
-        let visibleTile = layout.centerTileFrame.intersection(bounds)
-        let totalVisibleArea = area(visibleTile)
-            + area(layout.topStrip)
-            + area(layout.bottomStrip)
-            + area(layout.leftStrip)
-            + area(layout.rightStrip)
-        XCTAssertEqual(totalVisibleArea, area(bounds), accuracy: 0.001)
+    @MainActor
+    private func makeFocusState(_ suiteName: String) -> (SessionState, UserDefaults) {
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = .transparent
+        state.selectTool(.focus)
+        return (state, defaults)
     }
 
-    func testSeamlessOverlapLayoutExpandsCenterTileAndEliminatesEdgeGaps() {
-        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-        let layout = FocusCutoutLayout.compute(bounds: bounds, center: CGPoint(x: 500, y: 400), radius: 100, overlap: 2)
+    /// M11(1): Apple Pencil hover delivered through the global `.mouseMoved` monitor must be treated as stylus input:
+    /// it keeps sticky Pencil Lock engaged instead of being counted as a 4-step Mac mouse glide that unlocks it.
+    @MainActor
+    func testGlobalFocusStylusHoverKeepsStickyPencilLockAndMouseGlideStillUnlocks() {
+        let suiteName = "com.screenscribble.tests.focusglobalstylus.\(UUID().uuidString)"
+        let (state, defaults) = makeFocusState(suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (canvas, window) = makeFocusCanvasInWindow(state: state)
+        defer { window.close() }
 
-        // Center tile has 2pt opaque rim beyond radius 100 on all 4 sides
-        XCTAssertEqual(layout.centerTileFrame, CGRect(x: 398, y: 298, width: 204, height: 204))
-        // Strips overlap into that opaque rim (top starts at 500 <= tile.maxY 502, bottom ends at 300 >= tile.minY 298)
-        XCTAssertLessThan(layout.topStrip.minY, layout.centerTileFrame.maxY)
-        XCTAssertGreaterThan(layout.bottomStrip.maxY, layout.centerTileFrame.minY)
-        XCTAssertGreaterThan(layout.leftStrip.maxX, layout.centerTileFrame.minX)
-        XCTAssertLessThan(layout.rightStrip.minX, layout.centerTileFrame.maxX)
-        // Left/right strips also overlap top/bottom strips vertically
-        XCTAssertLessThan(layout.leftStrip.minY, layout.bottomStrip.maxY)
-        XCTAssertGreaterThan(layout.leftStrip.maxY, layout.topStrip.minY)
+        canvas.handleTabletProximity(isEntering: true, at: 10.0)
+        XCTAssertTrue(canvas.isStickyPencilLockEngaged)
+
+        // Smooth 15 pt Pencil hover steps well past the 1.5 s grace window (would unlock if treated as mouse glide).
+        for i in 0..<8 {
+            canvas.handleGlobalFocusMouseMoved(
+                screenPoint: NSPoint(x: 300 + CGFloat(i) * 15, y: 300),
+                timestamp: 12.0 + Double(i) * 0.02,
+                isStylus: true
+            )
+        }
+        XCTAssertTrue(canvas.isStickyPencilLockEngaged, "Global Pencil hover must never unlock sticky Pencil Lock")
+        XCTAssertTrue(canvas.isFocusSpotlightVisible, "Global Pencil hover should drive the Focus spotlight")
+
+        // A genuine smooth Mac mouse glide after the grace window still unlocks it.
+        for i in 0..<8 {
+            canvas.handleGlobalFocusMouseMoved(
+                screenPoint: NSPoint(x: 300 + CGFloat(i) * 15, y: 400),
+                timestamp: 20.0 + Double(i) * 0.02,
+                isStylus: false
+            )
+        }
+        XCTAssertFalse(canvas.isStickyPencilLockEngaged, "Smooth mouse glide should still unlock sticky Pencil Lock")
+    }
+
+    /// M11(1): a rejected / off-display global delivery must not claim its timestamp and swallow the same-timestamp
+    /// local Pencil hover this display should render.
+    @MainActor
+    func testRejectedGlobalFocusEventDoesNotSwallowSameTimestampLocalHover() async throws {
+        let suiteName = "com.screenscribble.tests.focusglobalts.\(UUID().uuidString)"
+        let (state, defaults) = makeFocusState(suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (canvas, window) = makeFocusCanvasInWindow(state: state)
+        defer { window.close() }
+
+        canvas.handleGlobalFocusMouseMoved(screenPoint: NSPoint(x: -4000, y: -4000), timestamp: 30.0, isStylus: false)
+        XCTAssertFalse(canvas.isFocusSpotlightVisible)
+
+        canvas.handlePointerMoved(at: CGPoint(x: 320, y: 280), isStylus: true, timestamp: 30.0)
+        XCTAssertTrue(canvas.isFocusSpotlightVisible, "Same-timestamp local Pencil hover must not be deduplicated away")
+        XCTAssertEqual(canvas.currentFocusTileFrame.midX, 320, accuracy: 1.0)
+        XCTAssertEqual(canvas.currentFocusTileFrame.midY, 280, accuracy: 1.0)
+
+        // The accepted local event DID claim timestamp 30.0, so a duplicate global delivery is ignored.
+        canvas.handleGlobalFocusMouseMoved(screenPoint: NSPoint(x: 600, y: 600), timestamp: 30.0, isStylus: true)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(canvas.currentFocusTileFrame.midX, 320, accuracy: 1.0)
+    }
+
+    /// M11(2): trackpad momentum scroll delivered to this display after the cursor left it must not resize/redraw Focus.
+    @MainActor
+    func testFocusScrollWheelIgnoresOffDisplayMomentumEvents() throws {
+        let suiteName = "com.screenscribble.tests.focusscroll.\(UUID().uuidString)"
+        let (state, defaults) = makeFocusState(suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (canvas, window) = makeFocusCanvasInWindow(state: state)
+        defer { window.close() }
+
+        canvas.handlePointerMoved(at: CGPoint(x: 300, y: 300), isStylus: false, timestamp: 40.0)
+        XCTAssertTrue(canvas.isFocusSpotlightVisible)
+        let radiusBefore = state.focusRadius
+        let tileBefore = canvas.currentFocusTileFrame
+
+        func makeScroll(atCGLocation location: CGPoint) throws -> NSEvent {
+            let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 12, wheel2: 0, wheel3: 0))
+            cg.location = location
+            return try XCTUnwrap(NSEvent(cgEvent: cg))
+        }
+
+        // Far off this display (negative AppKit coordinates).
+        let offDisplay = try makeScroll(atCGLocation: CGPoint(x: -6000, y: 60000))
+        XCTAssertFalse(canvas.bounds.contains(canvas.convert(offDisplay.locationInWindow, from: nil)))
+        canvas.scrollWheel(with: offDisplay)
+        XCTAssertEqual(state.focusRadius, radiusBefore, accuracy: 0.001, "Off-display momentum must not resize Focus")
+        XCTAssertEqual(canvas.currentFocusTileFrame, tileBefore, "Off-display momentum must not move/black out Focus")
+        XCTAssertTrue(canvas.isFocusSpotlightVisible)
+
+        // Positive control: an in-bounds scroll still adjusts the radius.
+        let mainHeight = NSScreen.screens.first?.frame.height ?? 0
+        guard mainHeight > 0 else { return }
+        let inside = try makeScroll(atCGLocation: CGPoint(x: 300, y: mainHeight - 300))
+        guard canvas.bounds.contains(canvas.convert(inside.locationInWindow, from: nil)), abs(inside.scrollingDeltaY) > 0.01 else { return }
+        canvas.scrollWheel(with: inside)
+        XCTAssertNotEqual(state.focusRadius, radiusBefore, accuracy: 0.001)
     }
 
     @MainActor

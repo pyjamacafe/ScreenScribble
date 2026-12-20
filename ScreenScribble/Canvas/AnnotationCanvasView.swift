@@ -20,11 +20,14 @@ final class AnnotationCanvasView: NSView {
         case clearAll(strokes: [StrokeSnapshot], fills: [FillSnapshot])
     }
 
+    /// One live Sharpie glow tier. Baked 128-point chunks are consolidated into a SINGLE `bakedLayer` whose path is
+    /// shared by all 4 tiers, so each `allowsGroupOpacity` tier composites a constant 2 sublayers (baked + tail)
+    /// into its offscreen pass no matter how long the stroke grows (instead of N full-bounds chunk layers per tier).
     private final class SharpieLiveTier {
         let groupLayer = CALayer()
-        let chunkContainer = CALayer()
+        let bakedLayer = CAShapeLayer()
         let tailLayer = CAShapeLayer()
-        var chunkLayers: [CAShapeLayer] = []
+        var bakedChunkCount: Int = 0
         let baseOpacity: Float
         let widthMultiplier: CGFloat
         let minWidth: CGFloat
@@ -54,6 +57,8 @@ final class AnnotationCanvasView: NSView {
 
     private var pendingFloodFillTask: Task<Void, Never>?
     private var pendingFloodFillTaskID: UInt64 = 0
+    /// Accumulated baked Sharpie chunks (shared immutable copy assigned to every tier's `bakedLayer`).
+    private var activeSharpieBakedPath = CGMutablePath()
 
     private let state: SessionState
     let displayPersistentID: String
@@ -96,6 +101,9 @@ final class AnnotationCanvasView: NSView {
     private(set) var boardPanOffset: CGPoint = .zero
     private var lastGridSignature: String = ""
     private var lastAppliedBoardPaletteSignature: String?
+    /// Last board-surface activation applied by `syncBoardMode()` (`nil` until the first sync), so selection and
+    /// board panning are only reset when the active surface genuinely changes (not on tool/pattern/theme refreshes).
+    private var lastSyncedBoardSurfaceActive: Bool?
     private var isPanningBoard: Bool = false
     private var lastPanViewPoint: CGPoint?
     /// When `true`, an external `BoardBackdropPanel` renders the opaque whiteboard/blackboard backdrop
@@ -140,6 +148,7 @@ final class AnnotationCanvasView: NSView {
     private var pendingErasedBatch: [(stroke: StrokeSnapshot, index: Int)] = []
     private var pendingErasedFills: [(fill: FillSnapshot, index: Int)] = []
     private var activeGestureSurface: SurfaceStorage?
+    private var activeGestureTool: AnnotationTool?
     private var activeGestureColor: CGColor?
     private var activeGestureLineWidth: CGFloat = 0
     private var activeGesturePresetIndex: Int = -1
@@ -210,6 +219,20 @@ final class AnnotationCanvasView: NSView {
     var onHistoryStateChanged: (() -> Void)?
     var onPassiveStateChanged: (() -> Void)?
 
+    /// [v2 contract] Monotonic counter bumped on EVERY `boardSurface` content mutation (commit, async fill,
+    /// erase, move, delete, undo, redo, clear). `OverlayWindowManager` compares it against the last persisted
+    /// generation to decide whether `.wb` auto-save is dirty, independent of the current `state.boardMode`.
+    private(set) var boardContentGeneration: UInt64 = 0
+
+    /// [v2 contract] `true` when EITHER surface (screen or board) still holds strokes, fills, fading Sharpies,
+    /// or undo/redo history. Panels must never be retired while this is `true`.
+    var hasAnyRetainedContent: Bool {
+        !screenSurface.strokes.isEmpty || !screenSurface.fills.isEmpty || !screenSurface.fadingSharpies.isEmpty
+            || !screenSurface.undoStack.isEmpty || !screenSurface.redoStack.isEmpty
+            || !boardSurface.strokes.isEmpty || !boardSurface.fills.isEmpty || !boardSurface.fadingSharpies.isEmpty
+            || !boardSurface.undoStack.isEmpty || !boardSurface.redoStack.isEmpty
+    }
+
     var hasStrokes: Bool { !activeSurface.strokes.isEmpty || !activeSurface.fills.isEmpty || !activeSurface.fadingSharpies.isEmpty }
     var hasBoardStrokes: Bool { !boardSurface.strokes.isEmpty || !boardSurface.fills.isEmpty }
     var boardStrokes: [CommittedStroke] { boardSurface.strokes }
@@ -225,7 +248,16 @@ final class AnnotationCanvasView: NSView {
     var activePenChunkCountForTesting: Int { activePenChunkLayers.count }
     var activePenAllowsGroupOpacityForTesting: Bool { activePenLayer.allowsGroupOpacity }
     var activePenOpacityForTesting: Float { activePenLayer.opacity }
-    var activeSharpieChunkCountsForTesting: [Int] { activeSharpieTiers.map { $0.chunkLayers.count } }
+    var activeSharpieChunkCountsForTesting: [Int] { activeSharpieTiers.map { $0.bakedChunkCount } }
+    var activeSharpieTierSublayerCountsForTesting: [Int] { activeSharpieTiers.map { $0.groupLayer.sublayers?.count ?? 0 } }
+    var isMovingSelectionForTesting: Bool { isMovingSelection }
+    var isMarqueeSelectingForTesting: Bool { isMarqueeSelecting }
+    var selectionOverlayPathBoundsForTesting: CGRect? { selectionOverlayLayer.path?.boundingBoxOfPath }
+    var selectionOverlayTransformForTesting: CATransform3D { selectionOverlayLayer.transform }
+    var screenFadingSharpieCountForTesting: Int { screenSurface.fadingSharpies.count }
+    var isPanningBoardForTesting: Bool { isPanningBoard }
+    var isDroppedMouseUpWatchdogArmedForTesting: Bool { droppedMouseUpWatchdogWork != nil }
+    func beginBoardPanForTesting() { isPanningBoard = isBoardSurfaceActive }
     var activeSharpieTierOpacitiesForTesting: [Float] { activeSharpieTiers.map { $0.groupLayer.opacity } }
     var activeSharpieAllowsGroupOpacityForTesting: [Bool] { activeSharpieTiers.map { $0.groupLayer.allowsGroupOpacity } }
     var activeSharpieShouldRasterizeForTesting: Bool { activeSharpieLayer.shouldRasterize }
@@ -336,15 +368,17 @@ final class AnnotationCanvasView: NSView {
             tier.groupLayer.allowsGroupOpacity = true
             tier.groupLayer.opacity = tier.baseOpacity
             tier.groupLayer.contentsScale = initialScale
-            tier.chunkContainer.actions = noLayerActions
-            tier.chunkContainer.masksToBounds = false
-            tier.chunkContainer.contentsScale = initialScale
+            tier.bakedLayer.actions = Self.penChunkLayerActions
+            tier.bakedLayer.contentsScale = initialScale
+            tier.bakedLayer.fillColor = nil
+            tier.bakedLayer.lineCap = .round
+            tier.bakedLayer.lineJoin = .round
             tier.tailLayer.actions = Self.penChunkLayerActions
             tier.tailLayer.contentsScale = initialScale
             tier.tailLayer.fillColor = nil
             tier.tailLayer.lineCap = .round
             tier.tailLayer.lineJoin = .round
-            tier.groupLayer.addSublayer(tier.chunkContainer)
+            tier.groupLayer.addSublayer(tier.bakedLayer)
             tier.groupLayer.addSublayer(tier.tailLayer)
             activeSharpieLayer.addSublayer(tier.groupLayer)
         }
@@ -392,11 +426,8 @@ final class AnnotationCanvasView: NSView {
         activeSharpieLayer.contentsScale = scale
         for tier in activeSharpieTiers {
             tier.groupLayer.contentsScale = scale
-            tier.chunkContainer.contentsScale = scale
+            tier.bakedLayer.contentsScale = scale
             tier.tailLayer.contentsScale = scale
-            for chunk in tier.chunkLayers {
-                chunk.contentsScale = scale
-            }
         }
         selectionOverlayLayer.contentsScale = scale
         selectionMarqueeLayer.contentsScale = scale
@@ -413,6 +444,13 @@ final class AnnotationCanvasView: NSView {
             }
         }
         CATransaction.commit()
+        if isBoardSurfaceActive, !usesExternalBoardBackdrop, state.boardPattern != .none {
+            // Re-render the grid tile at the new backing scale (signature includes `contentsScale`).
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            updateBoardGridPatternIfNeeded()
+            CATransaction.commit()
+        }
         if state.activeTool == .focus && state.isOverlayVisible {
             focusSpotlightLayer.updateAppearance(
                 radius: state.focusRadius,
@@ -448,11 +486,8 @@ final class AnnotationCanvasView: NSView {
         activeSharpieLayer.position = center
         for tier in activeSharpieTiers {
             tier.groupLayer.frame = activeSharpieLayer.bounds
-            tier.chunkContainer.frame = tier.groupLayer.bounds
+            tier.bakedLayer.frame = tier.groupLayer.bounds
             tier.tailLayer.frame = tier.groupLayer.bounds
-            for chunk in tier.chunkLayers {
-                chunk.frame = tier.chunkContainer.bounds
-            }
         }
         selectionOverlayLayer.bounds = bounds
         selectionOverlayLayer.position = center
@@ -467,14 +502,22 @@ final class AnnotationCanvasView: NSView {
     // MARK: - Synchronization with SessionState
 
     func syncBoardMode() {
-        if isDrawingActive {
+        let isBoard = isBoardSurfaceActive
+        let surfaceChanged = lastSyncedBoardSurfaceActive != isBoard
+        lastSyncedBoardSurfaceActive = isBoard
+        if isDrawingActive, surfaceChanged || (activeGestureTool != nil && activeGestureTool != state.activeTool) {
+            // Tool switches mid-gesture must still commit the in-flight stroke/move with its originating tool.
             finishActiveGestureIfNeeded()
         }
-        clearSelection()
-        isPanningBoard = false
-        lastPanViewPoint = nil
+        if surfaceChanged {
+            // Only a genuine Screen <-> Board surface switch commits in-flight gestures, drops the selection
+            // (which belongs to the old surface) and aborts a board pan. Tool switches, `B` grid-pattern cycling
+            // and live Light/Dark theme refreshes keep the current selection and pan intact.
+            clearSelection()
+            isPanningBoard = false
+            lastPanViewPoint = nil
+        }
 
-        let isBoard = isBoardSurfaceActive
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if usesExternalBoardBackdrop || !isBoard {
@@ -520,9 +563,11 @@ final class AnnotationCanvasView: NSView {
 
     private func updateBoardGridPatternIfNeeded() {
         let pattern = state.boardPattern
-        let signature = "\(state.boardMode.rawValue)_\(pattern.rawValue)"
+        let scale = window?.backingScaleFactor ?? 2.0
+        let signature = "\(state.boardMode.rawValue)_\(pattern.rawValue)_\(scale)"
         guard lastGridSignature != signature else { return }
         lastGridSignature = signature
+        boardGridLayer.contentsScale = scale
 
         guard pattern != .none else {
             boardGridLayer.backgroundColor = NSColor.clear.cgColor
@@ -765,6 +810,12 @@ final class AnnotationCanvasView: NSView {
         lastEraserPoint = nil
         pendingErasedBatch.removeAll()
         pendingErasedFills.removeAll()
+        // Discard in-flight flood fills: they were computed for a session the user just dismissed and must never
+        // commit later onto a hidden (or since-edited) surface.
+        pendingFloodFillTask?.cancel()
+        pendingFloodFillTask = nil
+        screenSurface.fillGeneration &+= 1
+        boardSurface.fillGeneration &+= 1
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -788,6 +839,21 @@ final class AnnotationCanvasView: NSView {
     }
 
     // MARK: - Clear / Undo / Redo
+
+    /// Records a committed content mutation on `surface`.
+    /// - Bumps `surface.fillGeneration` so any in-flight async flood fill computed against the old barriers is
+    ///   discarded (except for flood-fill commits themselves, which never change barrier geometry, so consecutive
+    ///   fill clicks keep chaining in FIFO order).
+    /// - Bumps `boardContentGeneration` for every `boardSurface` mutation so `.wb` auto-save dirty tracking works
+    ///   regardless of the currently displayed board mode.
+    private func noteSurfaceContentMutation(_ surface: SurfaceStorage, invalidatesPendingFills: Bool = true) {
+        if invalidatesPendingFills {
+            surface.fillGeneration &+= 1
+        }
+        if surface === boardSurface {
+            boardContentGeneration &+= 1
+        }
+    }
 
     private func pushUndo(_ action: UndoAction, in surface: SurfaceStorage) {
         surface.undoStack.append(action)
@@ -842,6 +908,9 @@ final class AnnotationCanvasView: NSView {
         let hasContent = !surface.strokes.isEmpty || !surface.fills.isEmpty || !surface.fadingSharpies.isEmpty
         let hasHistory = !surface.undoStack.isEmpty || !surface.redoStack.isEmpty
         guard hasContent || (!recordUndo && hasHistory) else { return }
+        if surface === boardSurface, !surface.strokes.isEmpty || !surface.fills.isEmpty {
+            boardContentGeneration &+= 1
+        }
         if recordUndo && (!surface.strokes.isEmpty || !surface.fills.isEmpty) {
             pushUndo(
                 .clearAll(
@@ -878,12 +947,37 @@ final class AnnotationCanvasView: NSView {
     }
 
     func clearSelection() {
+        // Escape / tool switch DURING a selection drag: the selected layers were shifted visually while their
+        // geometry stays put until mouseUp. Snap the layers back onto their geometry and cancel the gesture so
+        // nothing is left visually stranded away from its hit-test/eraser/export coordinates ("ghost strokes").
+        if isMovingSelection {
+            let surface = activeGestureSurface ?? activeSurface
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for stroke in surface.strokes where selectedStrokeIDs.contains(stroke.id) {
+                stroke.layer.frame = stroke.boundingBox
+            }
+            for fill in surface.fills where selectedFillIDs.contains(fill.id) {
+                fill.layer.frame = fill.boundingBox
+            }
+            CATransaction.commit()
+            isMovingSelection = false
+            lastMoveWorldPoint = nil
+            cumulativeMoveDelta = .zero
+        }
+        if isMarqueeSelecting {
+            isMarqueeSelecting = false
+            marqueeStartWorldPoint = nil
+        }
         selectedStrokeIDs.removeAll()
         selectedFillIDs.removeAll()
         lastSelectionOverlayBox = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         selectionOverlayLayer.path = nil
+        selectionOverlayLayer.transform = isBoardSurfaceActive
+            ? CATransform3DMakeTranslation(boardPanOffset.x, boardPanOffset.y, 0)
+            : CATransform3DIdentity
         selectionMarqueeLayer.path = nil
         CATransaction.commit()
     }
@@ -920,6 +1014,7 @@ final class AnnotationCanvasView: NSView {
 
         clearSelection()
         guard !removedStrokes.isEmpty || !removedFills.isEmpty else { return false }
+        noteSurfaceContentMutation(surface)
         pushUndo(.eraseElements(strokes: removedStrokes, fills: removedFills), in: surface)
         surface.redoStack.removeAll()
         onHistoryStateChanged?()
@@ -985,8 +1080,8 @@ final class AnnotationCanvasView: NSView {
     func undo() {
         finishActiveGestureIfNeeded()
         let surface = activeSurface
-        surface.fillGeneration &+= 1
         guard let action = surface.undoStack.popLast() else { return }
+        noteSurfaceContentMutation(surface)
         let scale = window?.backingScaleFactor ?? 2.0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1079,8 +1174,8 @@ final class AnnotationCanvasView: NSView {
     func redo() {
         finishActiveGestureIfNeeded()
         let surface = activeSurface
-        surface.fillGeneration &+= 1
         guard let action = surface.redoStack.popLast() else { return }
+        noteSurfaceContentMutation(surface)
         let scale = window?.backingScaleFactor ?? 2.0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1222,6 +1317,7 @@ final class AnnotationCanvasView: NSView {
             activeGestureHandedOffFromStylus = false
             ignoredNonStylusTouchDuringStylusGesture = false
             activeGestureSurface = nil
+            activeGestureTool = nil
             activeGestureColor = nil
             activeGestureLineWidth = 0
             activeGesturePresetIndex = -1
@@ -1258,6 +1354,7 @@ final class AnnotationCanvasView: NSView {
             surface.committedStrokesLayer.addSublayer(committed.layer)
             clearActivePenLayers()
             CATransaction.commit()
+            noteSurfaceContentMutation(surface)
             pushUndo(.addStroke(committed.snapshot), in: surface)
             surface.redoStack.removeAll()
             onHistoryStateChanged?()
@@ -1295,6 +1392,7 @@ final class AnnotationCanvasView: NSView {
                 surface.committedStrokesLayer.addSublayer(committed.layer)
                 clearActiveSharpieLayers()
                 CATransaction.commit()
+                noteSurfaceContentMutation(surface)
                 pushUndo(.addStroke(committed.snapshot), in: surface)
                 surface.redoStack.removeAll()
                 onHistoryStateChanged?()
@@ -1361,6 +1459,7 @@ final class AnnotationCanvasView: NSView {
             lastSelectionOverlayBox = nil
             updateSelectionOverlayPath()
             if didMove {
+                noteSurfaceContentMutation(surface)
                 pushUndo(.moveElements(strokeIDs: selectedStrokeIDs, fillIDs: selectedFillIDs, delta: delta), in: surface)
                 surface.redoStack.removeAll()
                 onHistoryStateChanged?()
@@ -1458,6 +1557,15 @@ final class AnnotationCanvasView: NSView {
         droppedMouseUpWatchdogDeadline = 0
     }
 
+    /// Disarms the dropped-mouseUp watchdog once the gesture has fully recovered (palm lifted AND the stylus
+    /// owns the gesture again). Otherwise 120Hz Pencil drags would stop extending the deadline and the stale
+    /// watchdog would chop the still-active stroke in half.
+    private func cancelDroppedMouseUpWatchdogIfRecovered() {
+        guard !ignoredNonStylusTouchDuringStylusGesture, !activeGestureHandedOffFromStylus else { return }
+        guard droppedMouseUpWatchdogWork != nil || droppedMouseUpWatchdogDeadline != 0 else { return }
+        cancelDroppedMouseUpWatchdog()
+    }
+
     /// Arms a one-shot watchdog ONLY while an active Pen/Sharpie stroke has hit a Sidecar palm
     /// collision or `mouse(0)` downgrade. If Sidecar drops `leftMouseUp` while the user's palm stays
     /// resting on the iPad, this commits the stroke cleanly after `droppedMouseUpWatchdogInterval`
@@ -1476,7 +1584,8 @@ final class AnnotationCanvasView: NSView {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.droppedMouseUpWatchdogWork = nil
-            guard self.isDrawingPen || self.isDrawingSharpie else {
+            guard self.isDrawingPen || self.isDrawingSharpie,
+                  self.ignoredNonStylusTouchDuringStylusGesture || self.activeGestureHandedOffFromStylus else {
                 self.droppedMouseUpWatchdogDeadline = 0
                 return
             }
@@ -1525,6 +1634,7 @@ final class AnnotationCanvasView: NSView {
             if activeGestureHandedOffFromStylus && isGestureActive {
                 activeGestureIsStylus = true
                 activeGestureHandedOffFromStylus = false
+                cancelDroppedMouseUpWatchdogIfRecovered()
             }
             return true
         }
@@ -1570,7 +1680,7 @@ final class AnnotationCanvasView: NSView {
         return false
     }
 
-    private static func isStylusEvent(_ event: NSEvent) -> Bool {
+    static func isStylusEvent(_ event: NSEvent) -> Bool {
         switch event.type {
         case .tabletPoint, .tabletProximity:
             return true
@@ -1711,6 +1821,7 @@ final class AnnotationCanvasView: NSView {
                 if activeGestureHandedOffFromStylus && isGestureActive {
                     activeGestureIsStylus = true
                     activeGestureHandedOffFromStylus = false
+                    cancelDroppedMouseUpWatchdogIfRecovered()
                 }
             } else if !activeGestureHandedOffFromStylus {
                 if isDisplayPencilOnly || isStickyPencilLocked {
@@ -1866,6 +1977,7 @@ final class AnnotationCanvasView: NSView {
             let stylusElapsed = lastStylusEventTimestamp.map { timestamp - $0 } ?? 0
             if stylusElapsed < Self.staleStylusGestureInterval {
                 ignoredNonStylusTouchDuringStylusGesture = false
+                cancelDroppedMouseUpWatchdogIfRecovered()
                 DiagnosticLogger.shared.log("canvas", "ignorePalmMouseUp", details: String(format: "ts=%.3f", timestamp))
                 return
             }
@@ -1890,6 +2002,8 @@ final class AnnotationCanvasView: NSView {
         activeGestureIsStylus = isStylus
         activeGestureHandedOffFromStylus = false
         ignoredNonStylusTouchDuringStylusGesture = false
+        cancelDroppedMouseUpWatchdog()
+        activeGestureTool = state.activeTool
         if isStylus {
             activeStylusStartTimestamp = timestamp
             activeStylusStartPoint = pt
@@ -1976,7 +2090,9 @@ final class AnnotationCanvasView: NSView {
                 tier.strokeColor = tierColor
                 tier.lineWidth = tierWidth
                 tier.groupLayer.contentsScale = scale
-                tier.chunkContainer.contentsScale = scale
+                tier.bakedLayer.contentsScale = scale
+                tier.bakedLayer.strokeColor = tierColor
+                tier.bakedLayer.lineWidth = tierWidth
                 tier.tailLayer.contentsScale = scale
                 tier.tailLayer.strokeColor = tierColor
                 tier.tailLayer.lineWidth = tierWidth
@@ -2164,12 +2280,15 @@ final class AnnotationCanvasView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        if state.activeTool == .focus {
+        if state.activeTool == .focus, state.boardMode == .transparent {
+            let pt = convert(event.locationInWindow, from: nil)
+            // Trackpad momentum keeps flowing to this window after the cursor moved to another display:
+            // never resize/redraw Focus here for an off-display point (it would black out this display).
+            guard bounds.contains(pt) else { return }
             guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: event.timestamp) else { return }
             let delta = event.scrollingDeltaY
             guard abs(delta) > 0.01 else { return }
             let step = event.hasPreciseScrollingDeltas ? delta * 0.65 : delta * 8.0
-            let pt = convert(event.locationInWindow, from: nil)
             isCoalescingFocusScroll = true
             state.adjustFocusRadius(by: step)
             isCoalescingFocusScroll = false
@@ -2254,13 +2373,14 @@ final class AnnotationCanvasView: NSView {
 
     private func clearActiveSharpieLayers() {
         for tier in activeSharpieTiers {
-            for chunk in tier.chunkLayers {
-                chunk.removeFromSuperlayer()
-            }
-            tier.chunkLayers.removeAll(keepingCapacity: true)
+            tier.bakedLayer.path = nil
+            tier.bakedChunkCount = 0
             tier.tailLayer.path = nil
             tier.strokeColor = nil
             tier.lineWidth = 0
+        }
+        if !activeSharpieBakedPath.isEmpty {
+            activeSharpieBakedPath = CGMutablePath()
         }
         activeSharpieLayer.isHidden = true
         activeChunkPath = CGMutablePath()
@@ -2335,17 +2455,14 @@ final class AnnotationCanvasView: NSView {
     }
 
     private func bakeCurrentActiveSharpieChunk(path: CGPath) {
-        let frozenPath = path.copy() ?? path
+        // Append into ONE accumulated path shared by all 4 tiers (tier colors are opaque and the tier group applies
+        // opacity, so overlapping chunk joins inside a single shape layer render identically to separate chunks).
+        // Runs once per 128 decimated points, never per drag event.
+        activeSharpieBakedPath.addPath(path)
+        let frozenPath = activeSharpieBakedPath.copy() ?? activeSharpieBakedPath
         for tier in activeSharpieTiers {
-            let chunk = makeChunkShapeLayer(
-                path: frozenPath,
-                frame: tier.chunkContainer.bounds,
-                contentsScale: tier.tailLayer.contentsScale,
-                strokeColor: tier.strokeColor,
-                lineWidth: tier.lineWidth
-            )
-            tier.chunkContainer.addSublayer(chunk)
-            tier.chunkLayers.append(chunk)
+            tier.bakedLayer.path = frozenPath
+            tier.bakedChunkCount += 1
         }
     }
 
@@ -2468,6 +2585,8 @@ final class AnnotationCanvasView: NSView {
         guard worldPoint.x.isFinite, worldPoint.y.isFinite else { return }
         let surface = activeSurface
         let isBoard = (surface === boardSurface)
+        // Capture the board theme BEFORE `await`: the user may toggle Blackboard -> Transparent -> ... mid-fill.
+        let targetBoardMode = state.boardMode
         let expectedGeneration = surface.fillGeneration
         let gapTolerance = state.fillGapTolerance
         let fillOpacity = state.fillOpacity
@@ -2509,8 +2628,17 @@ final class AnnotationCanvasView: NSView {
                 return
             }
             let resolvedColor: CGColor
-            if isBoard, presetIndex >= 0, presetIndex < self.state.boardPalette.count {
-                resolvedColor = self.state.boardPalette[presetIndex].cgColor
+            if isBoard, presetIndex >= 0 {
+                // Resolve against the board theme the board surface is (or was last) displayed with, never the
+                // Light palette that `state.boardPalette` returns while Transparent mode is active.
+                let currentMode = self.state.boardMode
+                let resolveMode: BoardMode = currentMode != .transparent ? currentMode : targetBoardMode
+                let palette = self.state.palette(for: resolveMode)
+                resolvedColor = palette.indices.contains(presetIndex) ? palette[presetIndex].cgColor : fillColor
+                if currentMode == .transparent {
+                    // Force the next board activation to re-resolve every preset element against its live theme.
+                    self.lastAppliedBoardPaletteSignature = nil
+                }
             } else {
                 resolvedColor = fillColor
             }
@@ -2548,14 +2676,21 @@ final class AnnotationCanvasView: NSView {
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            var removedSelectedFill = false
             for item in replacedFills {
                 let removed = surface.fills.remove(at: item.index)
                 removed.layer.removeFromSuperlayer()
-                self.selectedFillIDs.remove(item.fill.id)
+                if self.selectedFillIDs.remove(item.fill.id) != nil {
+                    removedSelectedFill = true
+                }
             }
             surface.fills.append(fill)
             surface.committedFillsLayer.addSublayer(fill.layer)
             CATransaction.commit()
+            if removedSelectedFill {
+                self.updateSelectionOverlayPath()
+            }
+            self.noteSurfaceContentMutation(surface, invalidatesPendingFills: false)
 
             if replacedFills.isEmpty {
                 self.pushUndo(.addFill(fill.snapshot), in: surface)
@@ -2638,20 +2773,27 @@ final class AnnotationCanvasView: NSView {
                 CATransaction.setDisableActions(true)
                 let removedFill = surface.fills.remove(at: fillIdx)
                 removedFill.layer.removeFromSuperlayer()
-                selectedFillIDs.remove(removedFill.id)
+                let wasSelected = selectedFillIDs.remove(removedFill.id) != nil
                 CATransaction.commit()
                 pendingErasedFills.append((fill: removedFill.snapshot, index: fillIdx))
+                noteSurfaceContentMutation(surface)
+                if wasSelected {
+                    updateSelectionOverlayPath()
+                }
                 onPassiveStateChanged?()
             }
             return
         }
 
+        var removedSelectedStroke = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for idx in hitIndices.reversed() {
             let removed = surface.strokes.remove(at: idx)
             removed.layer.removeFromSuperlayer()
-            selectedStrokeIDs.remove(removed.id)
+            if selectedStrokeIDs.remove(removed.id) != nil {
+                removedSelectedStroke = true
+            }
             pendingErasedBatch.append((stroke: removed.snapshot, index: idx))
         }
         for idx in fadingHitIndices.reversed() {
@@ -2660,6 +2802,12 @@ final class AnnotationCanvasView: NSView {
             removed.layer.removeFromSuperlayer()
         }
         CATransaction.commit()
+        if !hitIndices.isEmpty {
+            noteSurfaceContentMutation(surface)
+        }
+        if removedSelectedStroke {
+            updateSelectionOverlayPath()
+        }
         onPassiveStateChanged?()
     }
 
@@ -2695,20 +2843,31 @@ final class AnnotationCanvasView: NSView {
 
     /// Updates Focus spotlight from the global `.mouseMoved` monitor when ScreenScribble is a
     /// non-activating overlay (so Focus follows the natural cursor without needing to click).
-    func handleGlobalFocusMouseMoved(screenPoint: NSPoint, timestamp: TimeInterval) {
+    func handleGlobalFocusMouseMoved(screenPoint: NSPoint, timestamp: TimeInterval, isStylus: Bool = false) {
         guard state.activeTool == .focus, state.isOverlayVisible else { return }
         if timestamp > 0 && timestamp == lastFocusEventTimestamp {
             return
         }
-        guard shouldAcceptFocusHoverOrScroll(isStylus: false, at: timestamp) else { return }
-        if timestamp > 0 {
-            lastFocusEventTimestamp = timestamp
-        }
+        guard shouldAcceptFocusHoverOrScroll(isStylus: isStylus, at: timestamp) else { return }
 
         let localPoint = localPointFromScreen(screenPoint)
         if bounds.contains(localPoint) {
-            let allowHover = recordNonStylusHoverGlide(at: localPoint, timestamp: timestamp)
-            guard allowHover else { return }
+            if isStylus {
+                // Apple Pencil hover (Sidecar `.tabletPoint` mouseMoved) re-arms sticky Pencil Lock and must
+                // never be counted as a Mac mouse glide (which would falsely unlock palm rejection).
+                isStylusInProximity = true
+                isStickyPencilLocked = true
+                lastStylusPoint = localPoint
+                resetNonStylusGlideTracker()
+            } else {
+                let allowHover = recordNonStylusHoverGlide(at: localPoint, timestamp: timestamp)
+                guard allowHover else { return }
+            }
+            // Only an ACCEPTED event claims its timestamp, so a rejected/off-display delivery never swallows
+            // the same-timestamp local `mouseMoved` (or stylus hover) that this display should render.
+            if timestamp > 0 {
+                lastFocusEventTimestamp = timestamp
+            }
             updateFocus(at: localPoint)
         } else if NSScreen.screens.count > 1, !focusSpotlightLayer.isHidden {
             cancelPendingFocusFlush()

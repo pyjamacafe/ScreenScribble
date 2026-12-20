@@ -168,7 +168,100 @@ enum StrokeGeometry {
         return path
     }
 
-    /// Checks whether a point (with eraser radius) hits a stroke's decimated polyline.
+    /// Spans longer than this (pt) are hit-tested against the actual rendered midpoint quadratic Bézier instead
+    /// of the raw control chords (fast corner flicks can bow up to `span / 8` away from the chords).
+    static let curvedHitTestSpanThreshold: CGFloat = 64.0
+    private static let curvedHitTestFlatteningStep: CGFloat = 8.0
+    private static let curvedHitTestMaxSubdivisions: Int = 32
+
+    /// Visits the line segments approximating the stroke as it is RENDERED by `buildSmoothedPath`
+    /// (`p0 → m1`, quads `m_i →(p_i)→ m_{i+1}`, `m_{n-1} → p_{n-1}`). Quads whose neighbouring spans are all
+    /// `<= curvedHitTestSpanThreshold` are visited as their two control chords, which is exactly the raw
+    /// polyline (zero extra cost for normal 120Hz input); longer quads are flattened along the true curve.
+    /// Returns `true` as soon as `body` returns `true`. Allocation-free.
+    static func anyRenderedSegment(
+        of points: [CGPoint],
+        _ body: (CGPoint, CGPoint) -> Bool
+    ) -> Bool {
+        let n = points.count
+        guard n >= 2 else { return false }
+        if n == 2 {
+            let a = points[0], b = points[1]
+            guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { return false }
+            return body(a, b)
+        }
+        let thresholdSq = curvedHitTestSpanThreshold * curvedHitTestSpanThreshold
+        for i in 1..<n {
+            let a = points[i - 1]
+            let b = points[i]
+            guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { continue }
+            // Each raw span `a→b` is rendered as: second half of the quad at `a` (or a straight line from p0)
+            // followed by first half of the quad at `b` (or a straight line into the final point).
+            let mid = midpoint(a, b)
+            let spanIsLong = distanceSquared(a, b) > thresholdSq
+
+            // First half: from `a`'s side to the span midpoint.
+            if i == 1 {
+                if body(a, mid) { return true }
+            } else {
+                let prev = points[i - 2]
+                let prevIsLong = prev.x.isFinite && prev.y.isFinite && distanceSquared(prev, a) > thresholdSq
+                if (spanIsLong || prevIsLong) && prev.x.isFinite && prev.y.isFinite {
+                    // Second half (t in 0.5...1) of the quad from mid(prev,a) via control `a` to `mid`.
+                    if anyQuadSegment(from: midpoint(prev, a), control: a, to: mid, tStart: 0.5, body) { return true }
+                } else if body(a, mid) {
+                    return true
+                }
+            }
+
+            // Second half: from the span midpoint to `b`'s side.
+            if i == n - 1 {
+                if body(mid, b) { return true }
+            } else {
+                let next = points[i + 1]
+                let nextIsLong = next.x.isFinite && next.y.isFinite && distanceSquared(b, next) > thresholdSq
+                if (spanIsLong || nextIsLong) && next.x.isFinite && next.y.isFinite {
+                    // First half (t in 0...0.5) of the quad from `mid` via control `b` to mid(b,next).
+                    if anyQuadSegment(from: mid, control: b, to: midpoint(b, next), tEnd: 0.5, body) { return true }
+                } else if body(mid, b) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Flattens the `[tStart, tEnd]` portion of a quadratic Bézier into chords and feeds them to `body`.
+    private static func anyQuadSegment(
+        from p0: CGPoint,
+        control c: CGPoint,
+        to p2: CGPoint,
+        tStart: CGFloat = 0,
+        tEnd: CGFloat = 1,
+        _ body: (CGPoint, CGPoint) -> Bool
+    ) -> Bool {
+        let controlLength = (hypot(c.x - p0.x, c.y - p0.y) + hypot(p2.x - c.x, p2.y - c.y)) * (tEnd - tStart)
+        guard controlLength.isFinite else { return false }
+        let steps = max(1, min(curvedHitTestMaxSubdivisions, Int((controlLength / curvedHitTestFlatteningStep).rounded(.up))))
+        @inline(__always)
+        func eval(_ t: CGFloat) -> CGPoint {
+            let u = 1 - t
+            return CGPoint(
+                x: u * u * p0.x + 2 * u * t * c.x + t * t * p2.x,
+                y: u * u * p0.y + 2 * u * t * c.y + t * t * p2.y
+            )
+        }
+        var prev = eval(tStart)
+        for s in 1...steps {
+            let t = tStart + (tEnd - tStart) * CGFloat(s) / CGFloat(steps)
+            let curr = eval(t)
+            if body(prev, curr) { return true }
+            prev = curr
+        }
+        return false
+    }
+
+    /// Checks whether a point (with eraser radius) hits a stroke's rendered (smoothed) path.
     static func hitsPolyline(
         points: [CGPoint],
         boundingBox: CGRect,
@@ -194,15 +287,9 @@ enum StrokeGeometry {
             return distanceSquared(first, point) <= thresholdSq
         }
 
-        for i in 1..<points.count {
-            let a = points[i - 1]
-            let b = points[i]
-            guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { continue }
-            if pointToSegmentDistanceSquared(point: point, segmentStart: a, segmentEnd: b) <= thresholdSq {
-                return true
-            }
+        return anyRenderedSegment(of: points) { a, b in
+            pointToSegmentDistanceSquared(point: point, segmentStart: a, segmentEnd: b) <= thresholdSq
         }
-        return false
     }
 
     /// Checks whether an eraser drag segment intersects a stroke (prevents skipping thin strokes on fast sweeps).
@@ -250,15 +337,9 @@ enum StrokeGeometry {
             return pointToSegmentDistanceSquared(point: first, segmentStart: start, segmentEnd: end) <= thresholdSq
         }
 
-        for i in 1..<points.count {
-            let a = points[i - 1]
-            let b = points[i]
-            guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { continue }
-            if segmentToSegmentDistanceSquared(start, end, a, b) <= thresholdSq {
-                return true
-            }
+        return anyRenderedSegment(of: points) { a, b in
+            segmentToSegmentDistanceSquared(start, end, a, b) <= thresholdSq
         }
-        return false
     }
 }
 
@@ -369,6 +450,7 @@ final class SharpieStrokeLayer: CALayer {
 
         coreLayer.strokeColor = CGColor(red: 1, green: 1, blue: 1, alpha: 0.94)
         coreLayer.lineWidth = max(1.8, lineWidth * 0.40)
+        updateRasterizationPolicy()
     }
 
     func updateContentsScale(_ scale: CGFloat) {
@@ -378,6 +460,34 @@ final class SharpieStrokeLayer: CALayer {
         midHaloLayer.contentsScale = scale
         beamLayer.contentsScale = scale
         coreLayer.contentsScale = scale
+        updateRasterizationPolicy()
+    }
+
+    /// Largest committed-Sharpie offscreen bitmap side (px) worth caching via `shouldRasterize`.
+    nonisolated static let maxRasterizedPixelDimension: CGFloat = 4096
+    /// Largest committed-Sharpie offscreen bitmap area (px²) worth caching via `shouldRasterize` (2048 × 2048).
+    nonisolated static let maxRasterizedPixelArea: CGFloat = 2048 * 2048
+
+    /// `true` when a committed Sharpie of `size` points at `scale` is small enough to rasterize once into an
+    /// offscreen cache. Huge strokes (full-screen diagonals, multi-thousand-point Whiteboard sweeps) would
+    /// allocate tens of MB of VRAM each or exceed Metal's 16,384 px texture limit, so they fall back to the
+    /// 4 vector `CAShapeLayer`s instead.
+    nonisolated static func shouldRasterize(size: CGSize, scale: CGFloat) -> Bool {
+        guard size.width.isFinite, size.height.isFinite, scale.isFinite, scale > 0 else { return false }
+        let pxW = max(0, size.width) * scale
+        let pxH = max(0, size.height) * scale
+        return max(pxW, pxH) <= maxRasterizedPixelDimension && pxW * pxH <= maxRasterizedPixelArea
+    }
+
+    /// Re-evaluates `shouldRasterize` for the current bounds and backing scale.
+    func updateRasterizationPolicy() {
+        let enable = Self.shouldRasterize(size: bounds.size, scale: contentsScale)
+        if shouldRasterize != enable {
+            shouldRasterize = enable
+        }
+        if enable, rasterizationScale != contentsScale {
+            rasterizationScale = contentsScale
+        }
     }
 
     func setPath(_ path: CGPath?) {
@@ -500,8 +610,7 @@ final class CommittedStroke {
             sharpie.frame = bounds
             sharpie.configure(color: color, lineWidth: lineWidth, contentsScale: contentsScale)
             sharpie.setPath(localPath)
-            sharpie.shouldRasterize = true
-            sharpie.rasterizationScale = contentsScale
+            sharpie.updateRasterizationPolicy()
             self.layer = sharpie
         }
     }

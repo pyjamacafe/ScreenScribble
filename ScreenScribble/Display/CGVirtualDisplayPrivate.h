@@ -9,12 +9,13 @@
 #ifndef CGVirtualDisplayPrivate_h
 #define CGVirtualDisplayPrivate_h
 
+#import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_SWIFT_SENDABLE void (^SSVirtualDisplayTerminationHandler)(id _Nullable display, NSError * _Nullable error);
+typedef NS_SWIFT_SENDABLE void (^SSVirtualDisplayTerminationHandler)(void * _Nullable context);
 
 @protocol SSVirtualDisplayModeProtocol <NSObject>
 
@@ -31,14 +32,14 @@ typedef NS_SWIFT_SENDABLE void (^SSVirtualDisplayTerminationHandler)(id _Nullabl
 @protocol SSVirtualDisplaySettingsProtocol <NSObject>
 
 @property (nonatomic) unsigned int hiDPI;
-@property (retain, nonatomic) NSArray<id> *modes;
+@property (retain, nonatomic, nullable) NSArray<id> *modes;
 
 @end
 
 @protocol SSVirtualDisplayDescriptorProtocol <NSObject>
 
-@property (retain, nonatomic) dispatch_queue_t queue;
-@property (retain, nonatomic) NSString *name;
+@property (retain, nonatomic, nullable) dispatch_queue_t queue;
+@property (retain, nonatomic, nullable) NSString *name;
 @property (nonatomic) unsigned int maxPixelsWide;
 @property (nonatomic) unsigned int maxPixelsHigh;
 @property (nonatomic) CGSize sizeInMillimeters;
@@ -140,6 +141,30 @@ static inline BOOL SSVirtualDisplayApplySettings(id display, id settings) {
     }
     return [(id<SSVirtualDisplayProtocol>)display applySettings:settings];
 }
+
+/// Invokes a termination handler block using CoreDisplay's exact 1-argument `(block, void *context)` C block ABI.
+static inline void SSInvokeVirtualDisplayTerminationHandler(
+    SSVirtualDisplayTerminationHandler _Nullable handler,
+    void * _Nullable context
+) {
+    if (handler != nil) {
+        handler(context);
+    }
+}
+
+/// Sets `AVAssetWriterInput.expectsMediaDataInRealTime` via Objective-C (where the property remains
+/// non-deprecated in macOS 27.3 `AVAssetWriterInput.h` `#else`, whereas `#if __swift__` marks it deprecated
+/// even though `AVAssetWriter.inputReceiver(for:)` leaves `expectsMediaDataInRealTime == NO` and causes
+/// multi-track live capture with silent/sparse desktop audio to stall after ~1.2s).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+NS_INLINE void SSAssetWriterInputSetExpectsMediaDataInRealTime(
+    AVAssetWriterInput *input,
+    BOOL expectsRealTime
+) {
+    input.expectsMediaDataInRealTime = expectsRealTime;
+}
+#pragma clang diagnostic pop
 
 NS_ASSUME_NONNULL_END
 

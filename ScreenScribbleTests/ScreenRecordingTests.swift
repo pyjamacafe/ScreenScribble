@@ -1,13 +1,80 @@
 import AppKit
 import AVFoundation
+import CoreAudio
 import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import ScreenCaptureKit
 import Testing
 import VideoToolbox
 @testable import ScreenScribble
+
+private final class MockMicrophoneVolumeBackend: MicrophoneVolumeBackend {
+    struct State {
+        var uidToDevice: [String: AudioDeviceID] = [:]
+        var defaultDeviceID: AudioDeviceID = 42
+        var channelsByDevice: [AudioDeviceID: UInt32] = [42: 2]
+        var mutes: [AudioDeviceID: [AudioObjectPropertyElement: Bool]] = [:]
+        var settableMutes: [AudioDeviceID: Set<AudioObjectPropertyElement>] = [:]
+        var volumes: [AudioDeviceID: [AudioObjectPropertySelector: [AudioObjectPropertyElement: Float32]]] = [:]
+        var settableVolumes: [AudioDeviceID: [AudioObjectPropertySelector: Set<AudioObjectPropertyElement>]] = [:]
+    }
+
+    let lock: OSAllocatedUnfairLock<State>
+
+    init(_ configure: (inout State) -> Void = { _ in }) {
+        var initial = State()
+        configure(&initial)
+        self.lock = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    func translateUIDToDevice(_ uid: String) -> AudioDeviceID? {
+        lock.withLock { $0.uidToDevice[uid] }
+    }
+
+    func defaultInputDeviceID() -> AudioDeviceID {
+        lock.withLock { $0.defaultDeviceID }
+    }
+
+    func inputChannelCount(deviceID: AudioDeviceID) -> UInt32 {
+        lock.withLock { $0.channelsByDevice[deviceID] ?? 0 }
+    }
+
+    func readMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool? {
+        lock.withLock { $0.mutes[deviceID]?[element] }
+    }
+
+    func writeMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, muted: Bool) -> Bool {
+        lock.withLock { state in
+            guard state.settableMutes[deviceID]?.contains(element) == true else { return false }
+            state.mutes[deviceID, default: [:]][element] = muted
+            return true
+        }
+    }
+
+    func readVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement
+    ) -> Float32? {
+        lock.withLock { $0.volumes[deviceID]?[selector]?[element] }
+    }
+
+    func writeVolumeScalar(
+        deviceID: AudioDeviceID,
+        selector: AudioObjectPropertySelector,
+        element: AudioObjectPropertyElement,
+        value: Float32
+    ) -> Bool {
+        lock.withLock { state in
+            guard state.settableVolumes[deviceID]?[selector]?.contains(element) == true else { return false }
+            state.volumes[deviceID, default: [:]][selector, default: [:]][element] = value
+            return true
+        }
+    }
+}
 
 struct ScreenRecordingTests {
     @Test func `720p HiDPI virtual screen resolves to crisp 2560x1440 (2K) in nativeHiDPI mode`() {
@@ -312,7 +379,12 @@ struct ScreenRecordingTests {
     }
 
     @Test @MainActor func `status bar menu populates SF Symbol icons on every non-separator menu item`() {
-        let controller = AppController()
+        let suiteName = "com.screenscribble.tests.statusbar.icons.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        let controller = AppController(state: state)
         let menuController = StatusBarMenuController(controller: controller)
         let menu = NSMenu()
         menuController.rebuildMenu(menu)
@@ -336,10 +408,15 @@ struct ScreenRecordingTests {
     }
 
     @Test @MainActor func `StatusBarMenuController does not retain cycle AppController`() {
+        let suiteName = "com.screenscribble.tests.statusbar.retain.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
         weak var weakController: AppController?
         weak var weakMenuController: StatusBarMenuController?
         do {
-            let controller = AppController()
+            let state = SessionState(defaults: defaults, debouncePersistence: false)
+            let controller = AppController(state: state)
             let menuController = StatusBarMenuController(controller: controller)
             let menu = NSMenu()
             menuController.rebuildMenu(menu)
@@ -483,31 +560,68 @@ struct ScreenRecordingTests {
         #expect(ScreenRecordingManager.isBundleAdHocSigned(at: Bundle.main.bundleURL) == true)
     }
 
-    @Test func `MicrophoneInputVolumeController resolves default input and boosts volume without lowering`() {
-        let defaultID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: nil)
-        let fallbackID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: "non-existent-mic-uid-\(UUID().uuidString)")
-        #expect(fallbackID == defaultID)
+    @Test func `MicrophoneInputVolumeController resolves default input, unmutes all channels, and boosts volume without touching live hardware`() {
+        let mainElem = kAudioObjectPropertyElementMain
+        let virtualSel = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+        let scalarSel = kAudioDevicePropertyVolumeScalar
 
-        // Safely verify boost-only behavior if the host has a settable software input volume, restoring immediately.
-        guard defaultID != 0,
-              let originalVolume = MicrophoneInputVolumeController.currentInputVolume(deviceID: defaultID) else {
-            return
-        }
-        defer {
-            _ = MicrophoneInputVolumeController.setInputVolume(deviceID: defaultID, volume: originalVolume)
+        let backend = MockMicrophoneVolumeBackend { st in
+            st.defaultDeviceID = 42
+            st.uidToDevice = ["usb-studio-mic": 99]
+            st.channelsByDevice = [42: 2, 99: 2]
+            // Both master (elementMain = 0) AND per-channel mutes (1, 2) are active (L8.6 regression).
+            st.mutes[42] = [mainElem: true, 1: true, 2: true]
+            st.settableMutes[42] = [mainElem, 1, 2]
+            st.volumes[42] = [virtualSel: [mainElem: 0.35]]
+            st.settableVolumes[42] = [virtualSel: [mainElem]]
+
+            // Device 99 exposes only per-channel scalar volume controls.
+            st.volumes[99] = [scalarSel: [1: 0.40, 2: 0.95]]
+            st.settableVolumes[99] = [scalarSel: [1, 2]]
         }
 
-        if MicrophoneInputVolumeController.setInputVolume(deviceID: defaultID, volume: 0.35) {
-            let result = MicrophoneInputVolumeController.ensureHighInputVolume(deviceUID: nil, targetVolume: 1.0)
-            #expect(result.deviceID == defaultID)
-            #expect(result.didAdjustVolume == true)
-            #expect((result.appliedVolume ?? 0) >= 0.99)
+        let defaultID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: nil, backend: backend)
+        let fallbackID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: "non-existent-mic-uid", backend: backend)
+        let translatedID = MicrophoneInputVolumeController.resolveInputDeviceID(uid: "usb-studio-mic", backend: backend)
+        #expect(defaultID == 42)
+        #expect(fallbackID == 42)
+        #expect(translatedID == 99)
 
-            // Calling with a lower target must never lower an already-higher input volume.
-            let noLower = MicrophoneInputVolumeController.ensureHighInputVolume(deviceUID: nil, targetVolume: 0.50)
-            #expect(noLower.didAdjustVolume == false)
-            #expect((noLower.appliedVolume ?? 0) >= 0.99)
-        }
+        let result = MicrophoneInputVolumeController.ensureHighInputVolume(
+            deviceUID: nil,
+            targetVolume: 1.0,
+            backend: backend
+        )
+        #expect(result.deviceID == 42)
+        #expect(result.previousVolume == 0.35)
+        #expect(result.didAdjustVolume == true)
+        #expect(result.unmuted == true)
+        #expect((result.appliedVolume ?? 0) >= 0.99)
+
+        // Verify BOTH master mute AND per-channel mutes were cleared (L8.6: no early return after elementMain).
+        #expect(backend.readMute(deviceID: 42, element: mainElem) == false)
+        #expect(backend.readMute(deviceID: 42, element: 1) == false)
+        #expect(backend.readMute(deviceID: 42, element: 2) == false)
+
+        // Calling with a lower target must never lower an already-higher input volume.
+        let noLower = MicrophoneInputVolumeController.ensureHighInputVolume(
+            deviceUID: nil,
+            targetVolume: 0.50,
+            backend: backend
+        )
+        #expect(noLower.didAdjustVolume == false)
+        #expect((noLower.appliedVolume ?? 0) >= 0.99)
+
+        // Verify per-channel fallback boosts only channels below target without lowering higher channels.
+        let perChannel = MicrophoneInputVolumeController.ensureHighInputVolume(
+            deviceUID: "usb-studio-mic",
+            targetVolume: 0.90,
+            backend: backend
+        )
+        #expect(perChannel.deviceID == 99)
+        #expect(perChannel.didAdjustVolume == true)
+        #expect(backend.readVolumeScalar(deviceID: 99, selector: scalarSel, element: 1) == 0.90)
+        #expect(backend.readVolumeScalar(deviceID: 99, selector: scalarSel, element: 2) == 0.95)
     }
 
     @Test func `MicrophoneVoiceIsolationProcessor attenuates non-voice tone, compensates PTS, and flushes tail`() throws {
@@ -696,7 +810,10 @@ struct ScreenRecordingTests {
         #expect(hud.currentEvent == .stopped)
         #expect(hud.panel?.alphaValue == RecordingStatusHUDController.peakAlpha)
 
-        try? await Task.sleep(for: .milliseconds(120))
+        // Await fade-out deterministically across parallel @MainActor Swift Testing load.
+        for _ in 0..<140 where hud.isShowing {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(hud.isShowing == false)
         #expect(hud.panel?.alphaValue == 0)
         #expect(hud.panel?.isVisible == false)
@@ -953,7 +1070,7 @@ struct ScreenRecordingTests {
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         #expect(audioTracks.count == 1)
         let track = try #require(audioTracks.first)
-        let peakAmplitude = try decodeMaxAbsAudioAmplitude(asset: asset, track: track)
+        let peakAmplitude = try await decodeMaxAbsAudioAmplitude(asset: asset, track: track)
         #expect(peakAmplitude > 0.20, "Expected audible 24-bit USB mic signal on mixed MP4 Track 1, got peak \(peakAmplitude)")
     }
 
@@ -1028,7 +1145,7 @@ struct ScreenRecordingTests {
         #expect(Int(asbd.mSampleRate.rounded()) == 48_000)
 
         // Decode Track 1 back to PCM and verify the audible mic signal survived into Track 1.
-        let peakAmplitude = try decodeMaxAbsAudioAmplitude(asset: asset, track: track)
+        let peakAmplitude = try await decodeMaxAbsAudioAmplitude(asset: asset, track: track)
         #expect(peakAmplitude > 0.20, "Expected audible mixed microphone signal on Track 1, got peak \(peakAmplitude)")
     }
 
@@ -1284,6 +1401,442 @@ struct ScreenRecordingTests {
         let asset = AVURLAsset(url: savedURL)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         #expect(audioTracks.count == 1)
+    }
+
+    // MARK: - v2.0.0 Audit Regression Tests (H2, H3, M3, M4, L8)
+
+    @Test func `H3: RealtimeStereoAudioMixer decays clockOffsetFrames after post-stall recovery without ping-pong drift`() throws {
+        let mixer = RealtimeStereoAudioMixer()
+        let origin = CMTime(value: 48_000, timescale: 48_000) // t = 1.0s
+        mixer.setOriginPTS(origin)
+
+        let chunkFrames = RealtimeStereoAudioMixer.emitChunkFrames // 960 (20 ms @ 48 kHz)
+        var emitted: [CMSampleBuffer] = []
+
+        // 1. Both streams run in sync for 0.20s (steps 0..<10, frames 0..<9_600).
+        for step in 0..<10 {
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * chunkFrames), timescale: 48_000))
+            let sys = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: 48_000, frameCount: chunkFrames, presentationTime: pts,
+                left: { _ in 0 }, right: { _ in 0 }
+            )
+            let mic = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000, frameCount: chunkFrames, presentationTime: pts,
+                generator: { _ in 0 }
+            )
+            mixer.ingest(sys, source: .system) { emitted.append($0) }
+            mixer.ingest(mic, source: .microphone) { emitted.append($0) }
+        }
+        #expect(mixer.micClockOffsetFrames == 0)
+        #expect(mixer.systemClockOffsetFrames == 0)
+
+        // 2. USB/Bluetooth mic stalls for 1.00s (steps 10..<60 -> t = +0.20s..+1.20s) while system audio
+        //    continues normally, advancing nextEmitSampleIndex past maxHoldbackFrames (600 ms).
+        for step in 10..<60 {
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * chunkFrames), timescale: 48_000))
+            let sys = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: 48_000, frameCount: chunkFrames, presentationTime: pts,
+                left: { _ in 0 }, right: { _ in 0 }
+            )
+            mixer.ingest(sys, source: .system) { emitted.append($0) }
+        }
+
+        // 3. A single delayed pre-stall mic packet arrives with old PTS at step 10 (t = +0.20s),
+        //    behind nextEmitSampleIndex -> triggers skew rescue (`micClockOffsetFrames > 0`).
+        let staleMicPTS = CMTimeAdd(origin, CMTime(value: CMTimeValue(10 * chunkFrames), timescale: 48_000))
+        let staleMic = try makeMonoFloatAudioSampleBuffer(
+            sampleRate: 48_000, frameCount: chunkFrames, presentationTime: staleMicPTS,
+            generator: { _ in 0.05 }
+        )
+        mixer.ingest(staleMic, source: .microphone) { emitted.append($0) }
+        #expect(mixer.micSkewRescues == 1)
+        #expect(mixer.micClockOffsetFrames > 0)
+
+        // 4. Mic recovers back onto the live host clock at step 60 (t = +1.20s), followed by a synchronized
+        //    clap/marker at step 62 (t = +1.24s) on BOTH system (L=+0.40, R=0) and mic (mono=+0.30).
+        for step in 60..<65 {
+            let pts = CMTimeAdd(origin, CMTime(value: CMTimeValue(step * chunkFrames), timescale: 48_000))
+            let isMarker = (step == 62)
+            let sys = try makeStereoInterleavedFloatSampleBuffer(
+                sampleRate: 48_000, frameCount: chunkFrames, presentationTime: pts,
+                left: { _ in isMarker ? 0.40 : 0.0 },
+                right: { _ in 0.0 }
+            )
+            let mic = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000, frameCount: chunkFrames, presentationTime: pts,
+                generator: { _ in isMarker ? 0.30 : 0.0 }
+            )
+            mixer.ingest(sys, source: .system) { emitted.append($0) }
+            mixer.ingest(mic, source: .microphone) { emitted.append($0) }
+        }
+        mixer.flushRemaining { emitted.append($0) }
+
+        // Post-stall recovery must decay micClockOffsetFrames completely back to 0 without triggering system skew rescue.
+        #expect(mixer.micClockOffsetFrames == 0)
+        #expect(mixer.systemClockOffsetFrames == 0)
+        #expect(mixer.systemSkewRescues == 0)
+
+        // Verify the synchronized clap at step 62 landed at exact PTS = origin + 62 * 960 with mixed L=0.70, R=0.30.
+        let expectedMarkerPTS = CMTimeAdd(origin, CMTime(value: CMTimeValue(62 * chunkFrames), timescale: 48_000))
+        let markerChunk = try #require(emitted.first(where: {
+            CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0), expectedMarkerPTS) == 0
+        }))
+        let markerSamples = readInterleavedStereoFloats(in: markerChunk)
+        #expect(markerSamples.count == chunkFrames * 2)
+        #expect(abs(markerSamples[10] - 0.70) < 0.01)
+        #expect(abs(markerSamples[11] - 0.30) < 0.01)
+    }
+
+    @Test func `M4: LinearPCMExtractor and RealtimeStereoAudioMixer safely resize asymmetric stereo buffers`() throws {
+        let extractor = LinearPCMExtractor()
+
+        // 1. Fast-path Float32 stereo with oversized `left` (1024) and empty `right` (0).
+        let floatStereo = try makeStereoInterleavedFloatSampleBuffer(
+            sampleRate: 48_000,
+            frameCount: 480,
+            presentationTime: .zero,
+            left: { _ in 0.35 },
+            right: { _ in -0.45 }
+        )
+        let floatASBD = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(floatStereo)!)?.pointee)
+        var leftOversized = [Float](repeating: 0, count: 1024)
+        var rightEmpty: [Float] = []
+        #expect(extractor.extractStereo(from: floatStereo, asbd: floatASBD, frameCount: 480, left: &leftOversized, right: &rightEmpty) == true)
+        #expect(rightEmpty.count >= 480)
+        #expect(abs(leftOversized[0] - 0.35) < 0.001)
+        #expect(abs(rightEmpty[479] - (-0.45)) < 0.001)
+
+        // 2. Fast-path 24-bit packed stereo with oversized `left` (1024) and undersized `right` (16).
+        let int24Stereo = try makeInterleavedInt24PackedSampleBuffer(
+            sampleRate: 48_000,
+            channels: 2,
+            frameCount: 480,
+            presentationTime: .zero,
+            generator: { _, ch in ch == 0 ? 0.25 : -0.60 }
+        )
+        let int24ASBD = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(int24Stereo)!)?.pointee)
+        var rightSmall = [Float](repeating: 0, count: 16)
+        #expect(extractor.extractStereo(from: int24Stereo, asbd: int24ASBD, frameCount: 480, left: &leftOversized, right: &rightSmall) == true)
+        #expect(rightSmall.count >= 480)
+        #expect(abs(leftOversized[479] - 0.25) < 0.002)
+        #expect(abs(rightSmall[479] - (-0.60)) < 0.002)
+
+        // 3. AudioConverter fallback (big-endian Int16) with oversized `left` (1024) and undersized `right` (8).
+        let bigEndian = try makeBigEndianMonoInt16SampleBuffer(
+            sampleRate: 48_000,
+            frameCount: 480,
+            presentationTime: .zero,
+            value: 0.50
+        )
+        let beASBD = try #require(CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(bigEndian)!)?.pointee)
+        var rightTiny = [Float](repeating: 0, count: 8)
+        #expect(extractor.extractStereo(from: bigEndian, asbd: beASBD, frameCount: 480, left: &leftOversized, right: &rightTiny) == true)
+        #expect(rightTiny.count >= 480)
+        #expect(abs(leftOversized[479] - 0.50) < 0.005)
+        #expect(abs(rightTiny[479] - 0.50) < 0.005)
+    }
+
+    @Test @MainActor func `H2 & L8: ScreenRecordingManager fires onRecordingActiveChanged, refreshes dynamic filter, preserves file size, and handles userStopped and stop-during-starting`() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-h2-l8-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "com.screenscribble.tests.h2l8.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = SessionState(defaults: defaults, debouncePersistence: false)
+        state.recordingSaveDirectoryPath = dir.path
+        state.recordingRevealOnFinish = true
+        let config = state.recordingConfigurationSnapshot()
+
+        let manager = ScreenRecordingManager()
+        defer { manager.statusHUDController.dismissImmediately() }
+
+        var activeTransitions: [Bool] = []
+        manager.onRecordingActiveChanged = { isActive in
+            activeTransitions.append(isActive)
+        }
+
+        var refreshedExclusions: [(CGDirectDisplayID, Set<CGWindowID>)] = []
+        manager.contentFilterUpdaterForTesting = { displayID, excluded in
+            refreshedExclusions.append((displayID, excluded))
+        }
+
+        var revealedURLs: [URL] = []
+        manager.fileRevealer = { url in
+            revealedURLs.append(url)
+        }
+
+        // No-op when idle.
+        await manager.refreshContentFilterIfRecording()
+        #expect(refreshedExclusions.isEmpty)
+
+        // 1. Active session + dynamic chrome window refresh + normal stop preserving final file size (H2 + L8.1).
+        let dynamicChromeIDs = OSAllocatedUnfairLock(initialState: Set<CGWindowID>([101]))
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .h264,
+            colorProfile: .rec709,
+            quality: .standard,
+            use10BitHEVC: false
+        )
+        let url1 = dir.appendingPathComponent("session1.mp4")
+        let writer1 = try RecordingAssetWriter(
+            outputURL: url1,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: false,
+            captureMicrophone: false
+        )
+        try writer1.start()
+        for i in 0..<6 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            _ = writer1.appendPixelBuffer(pb, presentationTime: CMTime(value: CMTimeValue(i), timescale: 30))
+        }
+
+        var stopHookCalled = false
+        _ = manager.attachTestRecordingSession(
+            configuration: config,
+            writer: writer1,
+            targetDisplayID: 777,
+            excludedWindowNumbers: { dynamicChromeIDs.withLock { $0 } },
+            stopCaptureHook: { stopHookCalled = true }
+        )
+        #expect(activeTransitions == [true])
+
+        // Mid-recording: ToolbarPanel (202) and Settings window (303) are created dynamically.
+        dynamicChromeIDs.withLock { $0.formUnion([202, 303]) }
+        await manager.refreshContentFilterIfRecording()
+        #expect(refreshedExclusions.count == 1)
+        #expect(refreshedExclusions[0].0 == 777)
+        #expect(refreshedExclusions[0].1.isSuperset(of: [101, 202, 303]))
+        let hudIDs = manager.statusHUDController.excludedWindowNumbers()
+        #expect(refreshedExclusions[0].1.isSuperset(of: hudIDs))
+
+        await manager.stopRecording(showFeedbackPill: false)
+        #expect(stopHookCalled == true)
+        #expect(manager.state == .idle)
+        #expect(manager.lastRecordingURL == url1)
+        #expect(manager.recordedFileSizeBytes > 0, "L8.1: final recordedFileSizeBytes must not be zeroed by cleanupSession")
+        #expect(revealedURLs == [url1])
+        #expect(activeTransitions == [true, false])
+
+        // 2. Stream stopped by macOS purple menu-bar indicator (`SCStreamError.userStopped` -3808) (L8.2 + H2).
+        let url2 = dir.appendingPathComponent("session2.mp4")
+        let writer2 = try RecordingAssetWriter(
+            outputURL: url2,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: false,
+            captureMicrophone: false
+        )
+        try writer2.start()
+        for i in 0..<6 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            _ = writer2.appendPixelBuffer(pb, presentationTime: CMTime(value: CMTimeValue(i), timescale: 30))
+        }
+        let gen2 = manager.attachTestRecordingSession(
+            configuration: config,
+            writer: writer2,
+            targetDisplayID: 777,
+            excludedWindowNumbers: { dynamicChromeIDs.withLock { $0 } }
+        )
+        let userStoppedError = NSError(domain: SCStreamErrorDomain, code: SCStreamError.userStopped.rawValue)
+        #expect(ScreenRecordingManager.isUserInitiatedStreamStop(userStoppedError) == true)
+        await manager.simulateStreamDidStopForTesting(error: userStoppedError, generation: gen2)
+        #expect(manager.lastError == nil, "L8.2: userStopped (-3808) must not set lastError")
+        #expect(manager.lastRecordingURL == url2)
+        #expect(manager.recordedFileSizeBytes > 0)
+        #expect(revealedURLs == [url1, url2], "L8.2: userStopped (-3808) must honor revealOnFinish")
+        #expect(activeTransitions == [true, false, true, false])
+
+        // 3. Writer failure & start failure both fire onRecordingActiveChanged(false).
+        let url3 = dir.appendingPathComponent("session3.mp4")
+        let writer3 = try RecordingAssetWriter(
+            outputURL: url3,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: false,
+            captureMicrophone: false
+        )
+        let gen3 = manager.attachTestRecordingSession(
+            configuration: config,
+            writer: writer3,
+            targetDisplayID: 777,
+            excludedWindowNumbers: { [] }
+        )
+        await manager.simulateWriterFailureForTesting(
+            error: NSError(domain: "test", code: -99, userInfo: [NSLocalizedDescriptionKey: "Disk full"]),
+            generation: gen3
+        )
+        if case .error = manager.state {} else { Issue.record("Expected .error state on writer failure") }
+        #expect(activeTransitions == [true, false, true, false, true, false])
+
+        manager.simulateStartFailureForTesting(message: "Permission denied")
+        #expect(activeTransitions.last == false)
+
+        // 4. L8.3: stopRecording() called during `.starting` waits for in-flight start to unwind before `.idle`.
+        activeTransitions.removeAll()
+        var startUnwound = false
+        let startTask = Task { @MainActor in
+            await manager.simulateStartingSessionForTesting(configuration: config) {
+                try? await Task.sleep(for: .milliseconds(40))
+                startUnwound = true
+            }
+        }
+        // Yield so `simulateStartingSessionForTesting` enters `.starting`.
+        await Task.yield()
+        #expect(manager.state == .starting)
+        await manager.stopRecording(showFeedbackPill: false)
+        await startTask.value
+        #expect(startUnwound == true)
+        #expect(manager.state == .idle)
+        #expect(activeTransitions == [false])
+    }
+
+    @Test @MainActor func `L8: mid-recording sample-rate switch flushes voice-isolation tail and microphone hotplug observer refreshes list`() async throws {
+        // 1. Mid-recording sample-rate switch (48 kHz -> 16 kHz) flushes buffered 48 kHz tail before reconfiguring.
+        let processor = MicrophoneVoiceIsolationProcessor()
+        var emittedRates: [Double] = []
+        for step in 0..<10 {
+            let pts = CMTime(value: CMTimeValue(step * 960), timescale: 48_000)
+            let buf48 = try makeMonoFloatAudioSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: 960,
+                presentationTime: pts,
+                generator: { i in sin(Float(step * 960 + i) * 0.08) * 0.25 }
+            )
+            let ok = processor.processToMonoBuffer(buf48) { _, rate, _ in
+                emittedRates.append(rate)
+            }
+            #expect(ok == true)
+        }
+        #expect(emittedRates.count == 10)
+
+        // First 16 kHz packet after route switch must emit TWO callbacks: flushed 48 kHz tail + new 16 kHz packet!
+        var switchCallbacks: [(count: Int, rate: Double, pts: CMTime)] = []
+        let switchPTS = CMTime(value: CMTimeValue(10 * 960), timescale: 48_000)
+        let buf16 = try makeMonoFloatAudioSampleBuffer(
+            sampleRate: 16_000,
+            frameCount: 320,
+            presentationTime: switchPTS,
+            generator: { i in sin(Float(i) * 0.15) * 0.25 }
+        )
+        let switchedOK = processor.processToMonoBuffer(buf16) { samples, rate, pts in
+            switchCallbacks.append((samples.count, rate, pts))
+        }
+        #expect(switchedOK == true)
+        #expect(switchCallbacks.count == 2)
+        if switchCallbacks.count == 2 {
+            #expect(switchCallbacks[0].rate == 48_000)
+            #expect(switchCallbacks[0].count > 1_000) // ~92.5 ms tail @ 48 kHz (~4,440 frames)
+            #expect(switchCallbacks[1].rate == 16_000)
+            #expect(switchCallbacks[1].count == 320)
+        }
+
+        // 2. Microphone hotplug notifications trigger `refreshMicrophones()`.
+        let center = NotificationCenter()
+        let manager = ScreenRecordingManager()
+        defer { manager.removeMicrophoneHotplugObservers() }
+
+        let mockState = OSAllocatedUnfairLock(initialState: [
+            RecordingAudioDevice(id: "built-in", name: "MacBook Pro Microphone", isDefault: true)
+        ])
+        manager.microphoneDiscoverer = {
+            mockState.withLock { $0 }
+        }
+        manager.installMicrophoneHotplugObservers(notificationCenter: center, installCoreAudioListeners: false)
+
+        center.post(name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        for _ in 0..<30 where manager.availableMicrophones.count != 1 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(manager.availableMicrophones.map(\.id) == ["built-in"])
+
+        mockState.withLock { devices in
+            devices = [
+                RecordingAudioDevice(id: "usb-mic", name: "USB Studio Mic", isDefault: true),
+                RecordingAudioDevice(id: "built-in", name: "MacBook Pro Microphone", isDefault: false)
+            ]
+        }
+        center.post(name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        for _ in 0..<30 where manager.availableMicrophones.count != 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(manager.availableMicrophones.map(\.id) == ["usb-mic", "built-in"])
+    }
+
+    @Test func `M3: migrated SampleBufferReceiver pipeline writes playable MP4 with voice-isolated tail and survives sparse audio`() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-m3-e2e-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("migrated_receiver_e2e.mp4")
+        let spec = RecordingVideoEncodingSpec(
+            pixelSize: RecordingPixelSize(width: 320, height: 180),
+            frameRate: 30,
+            codec: .hevc,
+            colorProfile: .displayP3,
+            quality: .high,
+            use10BitHEVC: true
+        )
+        let writer = try RecordingAssetWriter(
+            outputURL: url,
+            fileFormat: .mp4,
+            encodingSpec: spec,
+            captureSystemAudio: true,
+            captureMicrophone: true,
+            enableMicrophoneVoiceIsolation: false,
+            separateAudioTracks: true
+        )
+        try await writer.startAsync()
+
+        // Feed 1 audio packet at t=0 and then 50 video frames (1.67s @ 30fps) with sparse audio,
+        // proving real-time receiver configuration never stalls past frame 36, followed by audible audio up to 1.6s.
+        let initialSys = try makeStereoInterleavedFloatSampleBuffer(
+            sampleRate: 48_000,
+            frameCount: 960,
+            presentationTime: .zero,
+            left: { i in sin(Float(i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.40 },
+            right: { i in sin(Float(i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.40 }
+        )
+        let initialMic = try makeMonoFloatAudioSampleBuffer(
+            sampleRate: 48_000,
+            frameCount: 960,
+            presentationTime: .zero,
+            generator: { i in sin(Float(i) * 2.0 * .pi * 330.0 / 48_000.0) * 0.45 }
+        )
+
+        var appendedFrames = 0
+        for index in 0..<50 {
+            let pb = try makeSyntheticPixelBuffer(width: 320, height: 180, pixelFormat: spec.capturePixelFormat)
+            let vPTS = CMTime(value: CMTimeValue(index), timescale: 30)
+            if writer.appendPixelBuffer(pb, presentationTime: vPTS) {
+                appendedFrames += 1
+            }
+            if index == 0 {
+                writer.writerQueue.sync {
+                    writer.appendStreamSampleBuffer(initialSys, of: .audio)
+                    writer.appendStreamSampleBuffer(initialMic, of: .microphone)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(appendedFrames > 40, "Real-time SampleBufferReceiver must not stall at frame 36 during sparse audio gaps (appended \(appendedFrames)/50)")
+
+        let savedURL = try await writer.finish().get()
+        let asset = AVURLAsset(url: savedURL)
+        let isPlayable = try await asset.load(.isPlayable)
+        #expect(isPlayable == true)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(videoTracks.count == 1)
+        #expect(audioTracks.count == 2)
+        let sysPeak = try await decodeMaxAbsAudioAmplitude(asset: asset, track: audioTracks[0])
+        let micPeak = try await decodeMaxAbsAudioAmplitude(asset: asset, track: audioTracks[1])
+        #expect(sysPeak > 0.15)
+        #expect(micPeak > 0.15)
     }
 
     private func makeStereoNonInterleavedFloatSampleBuffer(
@@ -1577,7 +2130,7 @@ struct ScreenRecordingTests {
         return ptr.withMemoryRebound(to: Float.self, capacity: count) { Array(UnsafeBufferPointer(start: $0, count: count)) }
     }
 
-    private func decodeMaxAbsAudioAmplitude(asset: AVURLAsset, track: AVAssetTrack) throws -> Float {
+    private func decodeMaxAbsAudioAmplitude(asset: AVURLAsset, track: AVAssetTrack) async throws -> Float {
         let reader = try AVAssetReader(asset: asset)
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -1587,13 +2140,12 @@ struct ScreenRecordingTests {
             AVLinearPCMIsNonInterleaved: false
         ]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-        reader.add(output)
-        guard reader.startReading() else {
-            throw reader.error ?? NSError(domain: "ScreenRecordingTests", code: -1)
-        }
+        let provider = reader.outputProvider(for: output)
+        try reader.start()
         var peak: Float = 0
-        while let sample = output.copyNextSampleBuffer() {
-            peak = max(peak, maxAbsMonoFloat(in: sample))
+        while let readySample = try await provider.next() {
+            let samplePeak = readySample.withUnsafeSampleBuffer { maxAbsMonoFloat(in: $0) }
+            peak = max(peak, samplePeak)
         }
         return peak
     }

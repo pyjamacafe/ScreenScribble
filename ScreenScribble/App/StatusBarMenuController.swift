@@ -111,10 +111,17 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         controller.updateManager.checkIfStale()
     }
 
+    static let relevantMenuUpdateProperties: NSMenu.Properties = [
+        .propertyItemTitle,
+        .propertyItemImage,
+        .propertyItemKeyEquivalent,
+        .propertyItemEnabled
+    ]
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         let props = menu.propertiesToUpdate
-        if !props.isEmpty && props.isDisjoint(with: [.propertyItemTitle, .propertyItemImage]) && !menu.items.isEmpty {
+        if !props.isEmpty && props.isDisjoint(with: Self.relevantMenuUpdateProperties) && !menu.items.isEmpty {
             return
         }
         controller.state.refreshConnectedDisplays()
@@ -238,6 +245,9 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             action: { [weak controller] in
                 guard let controller else { return }
                 controller.updaterWindowController.present(updateManager: controller.updateManager)
+                Task { @MainActor [weak controller] in
+                    await controller?.recordingManager.refreshContentFilterIfRecording()
+                }
                 if let release = controller.updateManager.availableRelease {
                     Task { [weak controller] in
                         await controller?.updateManager.installAndRelaunch(release)

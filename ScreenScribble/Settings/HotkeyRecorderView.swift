@@ -137,11 +137,28 @@ struct HotkeyRecorderView: View {
     @Binding var shortcut: KeyShortcut
     var defaultShortcut: KeyShortcut = .defaultToggle
     var requiresModifier: Bool = true
+    var actionTitle: String? = nil
     var onSuspendGlobalHotkeys: ((Bool) -> Void)? = nil
 
     @State private var isRecording: Bool = false
     @State private var captureToken: UUID?
     @Namespace private var glassNamespace
+
+    private var recorderAccessibilityLabel: String {
+        if let actionTitle, !actionTitle.isEmpty {
+            return "\(actionTitle) shortcut"
+        }
+        return requiresModifier ? "Shortcut recorder" : "Key shortcut recorder"
+    }
+
+    private var recorderAccessibilityValue: String {
+        if isRecording {
+            return requiresModifier
+                ? "Recording shortcut, press modifier combination or Escape to cancel"
+                : "Recording key, press key or Escape to cancel"
+        }
+        return shortcut.displayString
+    }
 
     var body: some View {
         GlassEffectContainer(spacing: 6) {
@@ -168,6 +185,10 @@ struct HotkeyRecorderView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(recorderAccessibilityLabel)
+                .accessibilityValue(recorderAccessibilityValue)
+                .accessibilityHint(isRecording ? "Press Escape to cancel" : "Click to record a new shortcut")
+                .accessibilityAddTraits(isRecording ? .isSelected : [])
 
                 if shortcut != defaultShortcut {
                     Button {
@@ -184,6 +205,10 @@ struct HotkeyRecorderView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Reset to default (\(defaultShortcut.displayString))")
+                    .accessibilityLabel(
+                        actionTitle.map { "Reset \($0) shortcut to default \(defaultShortcut.displayString)" }
+                            ?? "Reset shortcut to default \(defaultShortcut.displayString)"
+                    )
                 }
             }
         }

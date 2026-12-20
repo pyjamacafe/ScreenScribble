@@ -191,17 +191,43 @@ echo "==> Extracting ${APP_NAME}..."
 ditto -x -k "$LOCAL_ZIP" "${TMP_DIR}/extracted"
 
 EXTRACTED_APP="${TMP_DIR}/extracted/${APP_NAME}"
-if [[ ! -d "$EXTRACTED_APP" || -L "$EXTRACTED_APP" ]]; then
+if [[ ! -d "$EXTRACTED_APP" || -L "$EXTRACTED_APP" || -L "${EXTRACTED_APP}/Contents" || -L "${EXTRACTED_APP}/Contents/MacOS" ]]; then
   echo "Error: ${APP_NAME} not found inside archive." >&2
   exit 1
 fi
 
+EXPECTED_BUNDLE_ID="com.screenscribble.app"
+EXTRACTED_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${EXTRACTED_APP}/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "$EXTRACTED_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]]; then
+  echo "Error: Archive bundle identifier '${EXTRACTED_BUNDLE_ID}' does not match ${EXPECTED_BUNDLE_ID}; refusing to install." >&2
+  exit 1
+fi
+
+# When invoked via sudo, run per-user operations (TCC reset, launch) as the invoking console user.
+CONSOLE_USER=""
+if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  CONSOLE_USER="$SUDO_USER"
+fi
+
+run_as_user() {
+  if [[ -n "$CONSOLE_USER" ]]; then
+    sudo -u "$CONSOLE_USER" "$@"
+  else
+    "$@"
+  fi
+}
+
 echo "==> Installing to ${TARGET_APP}..."
-pkill -x ScreenScribble 2>/dev/null || true
+# SIGTERM is handled gracefully by ScreenScribble (finalizes recordings, flushes whiteboards,
+# restores Dock/Menu Bar), so allow generous time before giving up.
+if pgrep -x ScreenScribble >/dev/null 2>&1; then
+  echo "    Asking ScreenScribble to quit gracefully..."
+  pkill -TERM -x ScreenScribble 2>/dev/null || true
+fi
 wait_count=0
 while pgrep -x ScreenScribble >/dev/null 2>&1; do
-  if [[ "$wait_count" -ge 100 ]]; then
-    echo "Error: ScreenScribble did not exit within 10 seconds. Quit it manually and re-run." >&2
+  if [[ "$wait_count" -ge 300 ]]; then
+    echo "Error: ScreenScribble did not exit within 30 seconds. Quit it manually (finish any recording) and re-run." >&2
     exit 1
   fi
   sleep 0.1
@@ -249,13 +275,11 @@ run_priv /bin/chmod -R a+rX "$TARGET_APP" || true
 run_priv /bin/chmod +x "${TARGET_APP}/Contents/MacOS/"* 2>/dev/null || true
 
 if [[ "$HAD_EXISTING" -eq 1 ]] && /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | /usr/bin/grep '^Signature=adhoc$' >/dev/null; then
-  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${TARGET_APP}/Contents/Info.plist" 2>/dev/null || echo "com.screenscribble.app")"
-  if [[ -n "$BUNDLE_ID" ]]; then
-    echo "==> Resetting stale ad-hoc macOS permissions (Accessibility, Screen Recording, Camera, Microphone)..."
-    for svc in Accessibility ScreenCapture Camera Microphone; do
-      /usr/bin/tccutil reset "$svc" "$BUNDLE_ID" 2>/dev/null || true
-    done
-  fi
+  BUNDLE_ID="$EXPECTED_BUNDLE_ID"
+  echo "==> Resetting stale ad-hoc macOS permissions (Accessibility, Screen Recording, Camera, Microphone)..."
+  for svc in Accessibility ScreenCapture Camera Microphone; do
+    run_as_user /usr/bin/tccutil reset "$svc" "$BUNDLE_ID" 2>/dev/null || true
+  done
 fi
 
 if [[ "$HAD_EXISTING" -eq 1 && ( -e "$BACKUP_APP" || -L "$BACKUP_APP" ) ]]; then
@@ -266,7 +290,7 @@ echo "==> Installed ${TARGET_APP}."
 
 if [[ "${NO_LAUNCH:-0}" != "1" ]]; then
   echo "==> Launching ScreenScribble..."
-  open "$TARGET_APP"
+  run_as_user open "$TARGET_APP"
 fi
 
 echo "Done! Press Cmd+Shift+A to toggle annotations (Cmd+Shift+K for Keystrokes)."

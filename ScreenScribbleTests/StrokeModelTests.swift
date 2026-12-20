@@ -1811,6 +1811,9 @@ final class StrokeModelTests: XCTestCase {
         XCTAssertFalse(canvas.activeSharpieShouldRasterizeForTesting)
         XCTAssertEqual(canvas.activeSharpieAllowsGroupOpacityForTesting, [true, true, true, true])
         XCTAssertEqual(canvas.activeSharpieChunkCountsForTesting, [2, 2, 2, 2])
+        // L2: baked chunks are consolidated into ONE shape layer per tier, so each group-opacity tier composites a
+        // constant 2 sublayers (baked + live tail) regardless of stroke length.
+        XCTAssertEqual(canvas.activeSharpieTierSublayerCountsForTesting, [2, 2, 2, 2])
         let tierOpacities = canvas.activeSharpieTierOpacitiesForTesting
         XCTAssertEqual(tierOpacities.count, 4)
         XCTAssertEqual(tierOpacities[0], 0.14, accuracy: 0.001)
@@ -2085,5 +2088,588 @@ final class StrokeModelTests: XCTestCase {
         let legacyDark = SessionState(defaults: defaults, debouncePersistence: false, systemDarkModeProvider: { false })
         XCTAssertEqual(legacyDark.boardThemePreference, .dark)
         XCTAssertEqual(legacyDark.preferredBoardStyle, .blackboard)
+    }
+
+    // MARK: - v2.0.0 canvas regression tests (H9, H10, H11, H12, M12, M13, L2, L3, boardContentGeneration, PDF)
+
+    @MainActor
+    private func makeCanvasTestState(_ name: String, boardMode: BoardMode = .whiteboard) -> (SessionState, UserDefaults, String) {
+        let suiteName = "com.screenscribble.tests.v2.\(name).\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let state = SessionState(defaults: defaults)
+        state.isOverlayVisible = true
+        state.boardMode = boardMode
+        state.sharpiePersistent = true
+        return (state, defaults, suiteName)
+    }
+
+    @MainActor
+    private func drawPenSquare(on canvas: AnnotationCanvasView, state: SessionState, minX: CGFloat, minY: CGFloat, size: CGFloat, timestamp: TimeInterval) {
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: minX, y: minY), isStylus: false, timestamp: timestamp)
+        canvas.handlePointerDragged(at: CGPoint(x: minX + size, y: minY), isStylus: false, timestamp: timestamp + 0.01)
+        canvas.handlePointerDragged(at: CGPoint(x: minX + size, y: minY + size), isStylus: false, timestamp: timestamp + 0.02)
+        canvas.handlePointerDragged(at: CGPoint(x: minX, y: minY + size), isStylus: false, timestamp: timestamp + 0.03)
+        canvas.handlePointerDragged(at: CGPoint(x: minX, y: minY), isStylus: false, timestamp: timestamp + 0.04)
+        canvas.handlePointerUp(isStylus: false, timestamp: timestamp + 0.05)
+    }
+
+    private func srgbComponents(_ color: CGColor) -> [CGFloat] {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        return color.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? []
+    }
+
+    /// H9: a palm that lands and LIFTS during an Apple Pencil stroke must disarm the dropped-mouseUp watchdog,
+    /// otherwise the still-drawing stroke is chopped in half ~0.45 s later.
+    @MainActor
+    func testPalmReleaseDisarmsDroppedMouseUpWatchdogSoActivePencilStrokeIsNotChopped() async throws {
+        let (state, defaults, suiteName) = makeCanvasTestState("h9", boardMode: .transparent)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        state.selectTool(.pen)
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720), state: state)
+        canvas.droppedMouseUpWatchdogInterval = 0.05
+
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: true, timestamp: 300.00)
+        canvas.handlePointerDragged(at: CGPoint(x: 120, y: 110), isStylus: true, timestamp: 300.02)
+        // Stray palm touch lands far away -> rejected, watchdog armed
+        canvas.handlePointerDown(at: CGPoint(x: 600, y: 500), isStylus: false, timestamp: 300.03)
+        XCTAssertTrue(canvas.isDroppedMouseUpWatchdogArmedForTesting)
+        // Palm lifts -> its mouseUp is ignored AND the watchdog must be disarmed
+        canvas.handlePointerUp(isStylus: false, timestamp: 300.05)
+        XCTAssertFalse(canvas.isDroppedMouseUpWatchdogArmedForTesting, "Watchdog must be cancelled once the palm lifts")
+
+        // Pencil keeps drawing for well over the watchdog interval
+        for i in 1...6 {
+            canvas.handlePointerDragged(at: CGPoint(x: 120 + CGFloat(i) * 20, y: 110), isStylus: true, timestamp: 300.05 + Double(i) * 0.03)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(canvas.screenStrokeCount, 0, "Active Pencil stroke must not be committed (chopped) mid-draw")
+
+        canvas.handlePointerUp(isStylus: true, timestamp: 301.0)
+        XCTAssertEqual(canvas.screenStrokeCount, 1, "Exactly one uninterrupted stroke should be committed")
+
+        // Stylus recovering from a Sidecar mouse(0) downgrade also disarms the watchdog.
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 300), isStylus: true, timestamp: 310.00)
+        canvas.handlePointerDragged(at: CGPoint(x: 100, y: 300), isStylus: false, timestamp: 310.01) // downgrade handoff
+        XCTAssertTrue(canvas.isDroppedMouseUpWatchdogArmedForTesting)
+        canvas.handlePointerDragged(at: CGPoint(x: 140, y: 300), isStylus: true, timestamp: 310.03) // stylus recovers
+        XCTAssertFalse(canvas.isDroppedMouseUpWatchdogArmedForTesting)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(canvas.screenStrokeCount, 1, "Recovered stylus stroke must not be auto-committed by a stale watchdog")
+        canvas.handlePointerUp(isStylus: true, timestamp: 310.5)
+        XCTAssertEqual(canvas.screenStrokeCount, 2)
+    }
+
+    /// H10: Escape (clearSelection) during a selection drag must snap layers back onto their geometry.
+    @MainActor
+    func testClearSelectionMidDragRestoresLayerFramesAndCancelsMoveAndMarquee() {
+        let (state, defaults, suiteName) = makeCanvasTestState("h10")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 100), isStylus: false, timestamp: 1.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+        let stroke = canvas.boardStrokes[0]
+        let originalPoints = stroke.points
+        let originalBox = stroke.boundingBox
+        let undoDepthBefore = canvas.canUndo
+
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 150, y: 100), isStylus: false, timestamp: 2.0)
+        XCTAssertTrue(canvas.isMovingSelectionForTesting)
+        canvas.handlePointerDragged(at: CGPoint(x: 250, y: 200), isStylus: false, timestamp: 2.1)
+        XCTAssertEqual(stroke.layer.frame.minX, originalBox.minX + 100, accuracy: 0.5, "Layer visually follows the drag")
+
+        // Escape mid-drag
+        canvas.clearSelection()
+        XCTAssertFalse(canvas.isMovingSelectionForTesting)
+        XCTAssertFalse(canvas.hasSelection)
+        XCTAssertEqual(stroke.layer.frame, originalBox, "Layer must snap back onto its unchanged geometry")
+        XCTAssertTrue(CATransform3DIsIdentity(canvas.selectionOverlayTransformForTesting), "Selection overlay drag offset must be reset")
+
+        // Further drags + mouseUp neither move nor commit anything
+        canvas.handlePointerDragged(at: CGPoint(x: 300, y: 260), isStylus: false, timestamp: 2.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.3)
+        XCTAssertEqual(stroke.points, originalPoints)
+        XCTAssertEqual(stroke.boundingBox, originalBox)
+        XCTAssertEqual(stroke.layer.frame, originalBox)
+        XCTAssertEqual(canvas.canUndo, undoDepthBefore)
+        canvas.undo()
+        XCTAssertEqual(canvas.boardStrokeCount, 0, "Only the original stroke-add should be on the undo stack (no ghost move)")
+        canvas.redo()
+
+        // Marquee cancelled mid-drag
+        canvas.handlePointerDown(at: CGPoint(x: 600, y: 600), isStylus: false, timestamp: 3.0)
+        XCTAssertTrue(canvas.isMarqueeSelectingForTesting)
+        canvas.handlePointerDragged(at: CGPoint(x: 50, y: 50), isStylus: false, timestamp: 3.1)
+        XCTAssertTrue(canvas.hasSelection)
+        canvas.clearSelection()
+        XCTAssertFalse(canvas.isMarqueeSelectingForTesting)
+        canvas.handlePointerDragged(at: CGPoint(x: 40, y: 40), isStylus: false, timestamp: 3.2)
+        XCTAssertFalse(canvas.hasSelection, "Cancelled marquee must not keep re-selecting on later drags")
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.3)
+        XCTAssertNil(canvas.selectionOverlayPathBoundsForTesting)
+    }
+
+    /// H11: in-flight async flood fills are discarded after overlay hide or a concurrent barrier edit,
+    /// while consecutive fill clicks still chain and commit in FIFO order.
+    @MainActor
+    func testPendingFloodFillIsDiscardedAfterHideOrConcurrentEditButConsecutiveFillsCommit() async {
+        let (state, defaults, suiteName) = makeCanvasTestState("h11gen")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+        drawPenSquare(on: canvas, state: state, minX: 100, minY: 100, size: 160, timestamp: 1.0)
+        drawPenSquare(on: canvas, state: state, minX: 500, minY: 100, size: 160, timestamp: 2.0)
+
+        // 1. Fill then hide immediately -> discarded
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 180, y: 180), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.01)
+        canvas.prepareForHide(autoClear: false)
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 0, "Fill pending across overlay hide must never commit")
+
+        // 2. Fill then a concurrent stroke commit (barrier change) -> discarded
+        state.isOverlayVisible = true
+        canvas.handlePointerDown(at: CGPoint(x: 180, y: 180), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.01)
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 120, y: 180), isStylus: false, timestamp: 4.02)
+        canvas.handlePointerDragged(at: CGPoint(x: 240, y: 180), isStylus: false, timestamp: 4.03)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.04)
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 0, "Fill computed against stale barriers must be discarded")
+
+        // 3. Two consecutive fill clicks both commit in FIFO order
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 180, y: 140), isStylus: false, timestamp: 5.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.01)
+        canvas.handlePointerDown(at: CGPoint(x: 580, y: 180), isStylus: false, timestamp: 5.02)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.03)
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 2, "A flood-fill commit must not invalidate the next queued fill")
+        XCTAssertLessThan(canvas.boardFills[0].boundingBox.midX, canvas.boardFills[1].boundingBox.midX)
+    }
+
+    /// H11(b): toggling Blackboard -> Transparent -> Blackboard while a fill computes must not commit Ink Black.
+    @MainActor
+    func testPendingBoardFillResolvesThemeCapturedBeforeAwaitAcrossTransparentToggle() async {
+        let (state, defaults, suiteName) = makeCanvasTestState("h11theme", boardMode: .blackboard)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+        state.selectedBoardPaletteIndex = 0
+        drawPenSquare(on: canvas, state: state, minX: 200, minY: 200, size: 160, timestamp: 1.0)
+
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.01)
+        state.boardMode = .transparent
+        canvas.syncBoardMode()
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        state.boardMode = .blackboard
+        canvas.syncBoardMode()
+        let expected = srgbComponents(state.palette(for: .blackboard)[0].cgColor)
+        let actual = srgbComponents(canvas.boardFills[0].color)
+        XCTAssertEqual(actual.count, 4)
+        for i in 0..<3 {
+            XCTAssertEqual(actual[i], expected[i], accuracy: 0.01, "Blackboard fill must render Chalk White, not Ink Black")
+        }
+    }
+
+    /// H11(a): erasing a selected fill/stroke must not leave an orphaned dashed selection box.
+    @MainActor
+    func testErasingSelectedElementsUpdatesSelectionOverlay() async {
+        let (state, defaults, suiteName) = makeCanvasTestState("h11sel")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+        drawPenSquare(on: canvas, state: state, minX: 200, minY: 200, size: 160, timestamp: 1.0)
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.01)
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.01)
+        XCTAssertEqual(canvas.selectedFillIDs.count, 1)
+        XCTAssertNotNil(canvas.selectionOverlayPathBoundsForTesting)
+
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.01)
+        XCTAssertEqual(canvas.boardFillCount, 0)
+        XCTAssertNil(canvas.selectionOverlayPathBoundsForTesting, "Erased selected fill must not leave an orphaned marquee")
+
+        // Selected stroke erased -> overlay cleared too
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 280), isStylus: false, timestamp: 5.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.01)
+        XCTAssertEqual(canvas.selectedStrokeIDs.count, 1)
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 280), isStylus: false, timestamp: 6.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 6.01)
+        XCTAssertEqual(canvas.boardStrokeCount, 0)
+        XCTAssertNil(canvas.selectionOverlayPathBoundsForTesting)
+    }
+
+    /// H12: committed Sharpies rasterize only when the offscreen bitmap is small; huge strokes stay vector.
+    @MainActor
+    func testCommittedSharpieRasterizationIsBoundedAndReevaluatedOnScaleChange() {
+        let color = CGColor(srgbRed: 1, green: 0.2, blue: 0.2, alpha: 1)
+        let small = CommittedStroke(kind: .sharpie, points: [CGPoint(x: 0, y: 0), CGPoint(x: 200, y: 60)], lineWidth: 6, color: color, contentsScale: 2.0)
+        XCTAssertTrue(small.layer.shouldRasterize)
+
+        // Full-screen 5K diagonal (~2600 x 1500 pt @ 2x = ~5200 x 3000 px, ~62 MB) -> vector fallback
+        let diagonal = CommittedStroke(kind: .sharpie, points: [CGPoint(x: 0, y: 0), CGPoint(x: 2560, y: 1440)], lineWidth: 6, color: color, contentsScale: 2.0)
+        XCTAssertFalse(diagonal.layer.shouldRasterize)
+        // > 16,384 px Metal limit on the pannable Whiteboard -> vector fallback
+        let wide = CommittedStroke(kind: .sharpie, points: [CGPoint(x: 0, y: 0), CGPoint(x: 9000, y: 0)], lineWidth: 6, color: color, contentsScale: 2.0)
+        XCTAssertFalse(wide.layer.shouldRasterize)
+
+        // 1546 x 46 pt: 3092 px wide @ 2x (cached) but 4638 px @ 3x (vector)
+        let medium = CommittedStroke(kind: .sharpie, points: [CGPoint(x: 0, y: 0), CGPoint(x: 1500, y: 0)], lineWidth: 6, color: color, contentsScale: 2.0)
+        XCTAssertTrue(medium.layer.shouldRasterize)
+        medium.updateContentsScale(3.0)
+        XCTAssertFalse(medium.layer.shouldRasterize)
+        medium.updateContentsScale(2.0)
+        XCTAssertTrue(medium.layer.shouldRasterize)
+        XCTAssertEqual(medium.layer.rasterizationScale, 2.0, accuracy: 0.001)
+
+        // Translating keeps the size-based decision and moves cleanly.
+        small.translate(by: CGPoint(x: 5000, y: 5000))
+        XCTAssertTrue(small.layer.shouldRasterize)
+
+        XCTAssertTrue(SharpieStrokeLayer.shouldRasterize(size: CGSize(width: 1024, height: 1024), scale: 2.0))
+        XCTAssertFalse(SharpieStrokeLayer.shouldRasterize(size: CGSize(width: 1100, height: 1100), scale: 2.0))
+        XCTAssertFalse(SharpieStrokeLayer.shouldRasterize(size: CGSize(width: 2100, height: 10), scale: 2.0))
+    }
+
+    /// M13: tool switches, grid-pattern cycling and theme refreshes keep the selection and an active board pan;
+    /// only a genuine Screen <-> Board surface switch resets them.
+    @MainActor
+    func testSyncBoardModeOnlyResetsSelectionAndPanWhenActiveSurfaceChanges() {
+        let (state, defaults, suiteName) = makeCanvasTestState("m13")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        state.boardPattern = .dots
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 100, y: 100), isStylus: false, timestamp: 1.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 200, y: 100), isStylus: false, timestamp: 1.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 1.2)
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 150, y: 100), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.1)
+        XCTAssertTrue(canvas.hasSelection)
+
+        canvas.beginBoardPanForTesting()
+        XCTAssertTrue(canvas.isPanningBoardForTesting)
+
+        // `B` cycles the grid pattern -> onToolOrBoardChanged -> syncBoardMode
+        state.boardPattern = .grid
+        canvas.syncBoardMode()
+        XCTAssertTrue(canvas.hasSelection, "Pattern change must keep the selection")
+        XCTAssertTrue(canvas.isPanningBoardForTesting, "Pattern change must not abort a board pan")
+
+        // Live Light/Dark theme flip between two board modes keeps the board surface active
+        state.boardMode = .blackboard
+        canvas.syncBoardMode()
+        XCTAssertTrue(canvas.hasSelection, "Board theme refresh must keep the selection")
+        XCTAssertTrue(canvas.isPanningBoardForTesting)
+
+        // Mid-stroke pattern change does NOT chop the stroke
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 300), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 300), isStylus: false, timestamp: 3.1)
+        state.boardPattern = .ruled
+        canvas.syncBoardMode()
+        canvas.handlePointerDragged(at: CGPoint(x: 380, y: 300), isStylus: false, timestamp: 3.2)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.3)
+        XCTAssertEqual(canvas.boardStrokeCount, 2, "Pattern change mid-stroke must not split the stroke")
+        XCTAssertEqual(canvas.boardStrokes[1].points.count, 3)
+
+        // Mid-stroke TOOL change still commits the in-flight stroke with its originating tool
+        canvas.handlePointerDown(at: CGPoint(x: 300, y: 400), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 340, y: 400), isStylus: false, timestamp: 4.1)
+        state.selectTool(.eraser)
+        canvas.syncBoardMode()
+        XCTAssertEqual(canvas.boardStrokeCount, 3)
+
+        // Genuine surface switch resets selection and pan
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 150, y: 100), isStylus: false, timestamp: 5.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.1)
+        XCTAssertTrue(canvas.hasSelection)
+        state.boardMode = .transparent
+        canvas.syncBoardMode()
+        XCTAssertFalse(canvas.hasSelection)
+        XCTAssertFalse(canvas.isPanningBoardForTesting)
+    }
+
+    /// [v2 contract] `boardContentGeneration` bumps on every board-surface content mutation and never for
+    /// screen-surface edits or no-op operations.
+    @MainActor
+    func testBoardContentGenerationBumpsOnEveryBoardMutationOnly() async {
+        let (state, defaults, suiteName) = makeCanvasTestState("boardgen", boardMode: .transparent)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        var last = canvas.boardContentGeneration
+        func assertBumped(_ message: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertGreaterThan(canvas.boardContentGeneration, last, message, file: file, line: line)
+            last = canvas.boardContentGeneration
+        }
+        func assertUnchanged(_ message: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(canvas.boardContentGeneration, last, message, file: file, line: line)
+        }
+
+        // Screen-surface edits never bump
+        drawPenSquare(on: canvas, state: state, minX: 50, minY: 50, size: 60, timestamp: 0.5)
+        canvas.undo()
+        canvas.redo()
+        canvas.clearAll(recordUndo: true)
+        assertUnchanged("Screen-surface edits must not dirty the board")
+
+        state.boardMode = .whiteboard
+        canvas.syncBoardMode()
+        assertUnchanged("Switching surfaces is not a content mutation")
+
+        drawPenSquare(on: canvas, state: state, minX: 200, minY: 200, size: 160, timestamp: 1.0)
+        assertBumped("Pen commit")
+
+        state.selectTool(.sharpie)
+        canvas.handlePointerDown(at: CGPoint(x: 600, y: 600), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 700, y: 620), isStylus: false, timestamp: 2.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.2)
+        assertBumped("Persistent Sharpie commit")
+
+        state.selectTool(.fill)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 3.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 3.01)
+        await canvas.flushPendingFloodFills()
+        XCTAssertEqual(canvas.boardFillCount, 1)
+        assertBumped("Async flood-fill commit")
+
+        state.selectTool(.select)
+        canvas.handlePointerDown(at: CGPoint(x: 650, y: 610), isStylus: false, timestamp: 4.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 750, y: 650), isStylus: false, timestamp: 4.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.2)
+        assertBumped("Selection move commit")
+
+        canvas.handlePointerDown(at: CGPoint(x: 900, y: 100), isStylus: false, timestamp: 4.5)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.6)
+        assertUnchanged("Empty marquee click is not a mutation")
+
+        canvas.handlePointerDown(at: CGPoint(x: 750, y: 650), isStylus: false, timestamp: 4.7)
+        canvas.handlePointerUp(isStylus: false, timestamp: 4.8)
+        XCTAssertTrue(canvas.deleteSelectedStrokes())
+        assertBumped("Delete")
+
+        canvas.undo()
+        assertBumped("Undo")
+        canvas.redo()
+        assertBumped("Redo")
+
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 280, y: 280), isStylus: false, timestamp: 5.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 5.01)
+        XCTAssertEqual(canvas.boardFillCount, 0)
+        assertBumped("Erase fill")
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 280), isStylus: false, timestamp: 6.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 6.01)
+        assertBumped("Erase stroke")
+        canvas.handlePointerDown(at: CGPoint(x: 1100, y: 50), isStylus: false, timestamp: 6.5)
+        canvas.handlePointerUp(isStylus: false, timestamp: 6.51)
+        assertUnchanged("Erasing empty space is not a mutation")
+
+        state.selectTool(.pen)
+        canvas.handlePointerDown(at: CGPoint(x: 400, y: 500), isStylus: false, timestamp: 7.0)
+        canvas.handlePointerDragged(at: CGPoint(x: 480, y: 520), isStylus: false, timestamp: 7.1)
+        canvas.handlePointerUp(isStylus: false, timestamp: 7.2)
+        assertBumped("Pen commit before clear")
+        canvas.clearAll(recordUndo: true)
+        assertBumped("Clear")
+        canvas.clearAll(recordUndo: true)
+        assertUnchanged("Clearing an empty board is not a mutation")
+        canvas.undo()
+        assertBumped("Undo of clear")
+
+        // Board content survives in hidden/transparent mode and clearBoard still bumps
+        state.boardMode = .transparent
+        canvas.syncBoardMode()
+        canvas.clearBoard(recordUndo: false)
+        assertBumped("clearBoard from Transparent mode")
+        canvas.undo()
+        assertUnchanged("Screen-surface undo is not a board mutation")
+    }
+
+    /// Previously untested auto-fading (`sharpiePersistent == false`) Sharpie lifecycle.
+    @MainActor
+    func testAutoFadingSharpieLifecycleEraseHideAndExpiry() async throws {
+        let (state, defaults, suiteName) = makeCanvasTestState("fading", boardMode: .transparent)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        state.sharpiePersistent = false
+        state.sharpieFadeDuration = 0.35
+        state.selectTool(.sharpie)
+        let canvas = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), state: state)
+        canvas.syncBoardMode()
+
+        func drawSharpie(y: CGFloat, ts: TimeInterval) {
+            canvas.handlePointerDown(at: CGPoint(x: 100, y: y), isStylus: false, timestamp: ts)
+            canvas.handlePointerDragged(at: CGPoint(x: 300, y: y), isStylus: false, timestamp: ts + 0.05)
+            canvas.handlePointerUp(isStylus: false, timestamp: ts + 0.1)
+        }
+
+        drawSharpie(y: 100, ts: 1.0)
+        XCTAssertEqual(canvas.screenFadingSharpieCountForTesting, 1)
+        XCTAssertEqual(canvas.screenStrokeCount, 0, "Fading Sharpies are never committed strokes")
+        XCTAssertFalse(canvas.canUndo, "Fading Sharpies never enter undo history")
+        XCTAssertTrue(canvas.hasStrokes)
+        XCTAssertTrue(canvas.hasAnyRetainedContent)
+
+        // Eraser removes a still-fading Sharpie immediately without touching history
+        state.selectTool(.eraser)
+        canvas.handlePointerDown(at: CGPoint(x: 200, y: 100), isStylus: false, timestamp: 2.0)
+        canvas.handlePointerUp(isStylus: false, timestamp: 2.01)
+        XCTAssertEqual(canvas.screenFadingSharpieCountForTesting, 0)
+        XCTAssertFalse(canvas.canUndo)
+
+        // Hiding the overlay drops in-flight fades
+        state.selectTool(.sharpie)
+        drawSharpie(y: 200, ts: 3.0)
+        XCTAssertEqual(canvas.screenFadingSharpieCountForTesting, 1)
+        canvas.prepareForHide(autoClear: false)
+        XCTAssertEqual(canvas.screenFadingSharpieCountForTesting, 0)
+        XCTAssertFalse(canvas.hasAnyRetainedContent)
+
+        // The GPU fade's completion removes the expired Sharpie on its own
+        state.isOverlayVisible = true
+        drawSharpie(y: 300, ts: 4.0)
+        XCTAssertEqual(canvas.screenFadingSharpieCountForTesting, 1)
+        let deadline = Date().addingTimeInterval(3.0)
+        while canvas.screenFadingSharpieCountForTesting > 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(canvas.screenFadingSharpieCountForTesting, 0, "Expired fading Sharpie must be removed after its fade")
+        XCTAssertFalse(canvas.hasStrokes)
+    }
+
+    /// `WhiteboardPDFExporter` coverage: valid single-page vector PDF framing pen, all-tier Sharpie and fills.
+    @MainActor
+    func testWhiteboardPDFExporterProducesValidSinglePagePDFForStrokesAndFills() throws {
+        let black = BoardPaletteColor.defaultLightPalette[0].cgColor
+        let pen = CommittedStroke(kind: .pen, points: [CGPoint(x: -500, y: 300), CGPoint(x: -300, y: 380), CGPoint(x: -100, y: 300)], lineWidth: 4, color: black, presetIndex: 0, contentsScale: 2)
+        let sharpie = CommittedStroke(kind: .sharpie, points: [CGPoint(x: 0, y: 0), CGPoint(x: 400, y: 100)], lineWidth: 6, color: CGColor(srgbRed: 1, green: 0.2, blue: 0.3, alpha: 1), contentsScale: 2)
+        let fill = CommittedFill(contours: [[CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 100), CGPoint(x: 200, y: 200), CGPoint(x: 100, y: 200)]], color: black, opacity: 0.5, presetIndex: 0, contentsScale: 2)
+
+        XCTAssertNil(WhiteboardPDFExporter.exportPDFData(strokes: [], fills: [], boardMode: .whiteboard))
+
+        for mode in [BoardMode.whiteboard, .blackboard, .transparent] {
+            let data = try XCTUnwrap(WhiteboardPDFExporter.exportPDFData(strokes: [pen, sharpie], fills: [fill], boardMode: mode))
+            XCTAssertEqual(String(data: data.prefix(5), encoding: .ascii), "%PDF-")
+            let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+            let document = try XCTUnwrap(CGPDFDocument(provider))
+            XCTAssertEqual(document.numberOfPages, 1)
+            let page = try XCTUnwrap(document.page(at: 1))
+            let box = page.getBoxRect(.mediaBox)
+            // Content spans x -500...400 (+ glow/padding) and y 0...380
+            XCTAssertGreaterThanOrEqual(box.width, 900 + 2 * WhiteboardPDFExporter.pagePadding)
+            XCTAssertGreaterThanOrEqual(box.height, 380 + 2 * WhiteboardPDFExporter.pagePadding)
+            XCTAssertLessThan(box.width, 1300)
+        }
+
+        // Huge far-panned content is scaled down within the max page dimension instead of failing
+        let far = CommittedStroke(kind: .pen, points: [CGPoint(x: -40_000, y: 0), CGPoint(x: 40_000, y: 10)], lineWidth: 4, color: black, contentsScale: 2)
+        let hugeData = try XCTUnwrap(WhiteboardPDFExporter.exportPDFData(strokes: [far], boardMode: .whiteboard))
+        let hugeBox = try XCTUnwrap(CGPDFDocument(try XCTUnwrap(CGDataProvider(data: hugeData as CFData)))?.page(at: 1)).getBoxRect(.mediaBox)
+        XCTAssertLessThanOrEqual(hugeBox.width, 14_400)
+
+        // L3: PDF Sharpie renders the same 4 tiers as the on-screen layer (incl. the outer 3.8x @ 0.14 glow)
+        XCTAssertEqual(WhiteboardPDFExporter.SharpiePDFTier.all.count, 4)
+        XCTAssertEqual(WhiteboardPDFExporter.SharpiePDFTier.all[0].widthMultiplier, 3.8, accuracy: 0.001)
+        XCTAssertEqual(WhiteboardPDFExporter.SharpiePDFTier.all[0].alpha, 0.14, accuracy: 0.001)
+        let layerTiers = ((sharpie.layer as? SharpieStrokeLayer)?.sublayers ?? []).compactMap { $0 as? CAShapeLayer }
+        XCTAssertEqual(layerTiers.count, 4)
+        for (tier, layer) in zip(WhiteboardPDFExporter.SharpiePDFTier.all, layerTiers) {
+            XCTAssertEqual(max(tier.minWidth, 6 * tier.widthMultiplier), layer.lineWidth, accuracy: 0.01)
+            XCTAssertEqual(tier.alpha, layer.strokeColor?.alpha ?? 0, accuracy: 0.01)
+        }
+    }
+
+    /// L3: translucent custom alpha on a default-RGB board swatch keeps its alpha; P3 colors clamp to 0...1.
+    @MainActor
+    func testWBAndPDFPresetMatchingRequiresAlphaAndClampsWideGamut() throws {
+        let opaqueInk = BoardPaletteColor.defaultLightPalette[0].cgColor
+        let translucentInk = try XCTUnwrap(opaqueInk.copy(alpha: 0.5))
+        XCTAssertTrue(BoardPaletteColor.matchesDefaultPresetIncludingAlpha(opaqueInk, at: 0))
+        XCTAssertFalse(BoardPaletteColor.matchesDefaultPresetIncludingAlpha(translucentInk, at: 0))
+
+        let p3Space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let p3Red = try XCTUnwrap(CGColor(colorSpace: p3Space, components: [1, 0, 0, 1]))
+        let strokes = [
+            CommittedStroke(kind: .pen, points: [CGPoint(x: 0, y: 0), CGPoint(x: 50, y: 0)], lineWidth: 4, color: opaqueInk, presetIndex: 0, contentsScale: 2),
+            CommittedStroke(kind: .pen, points: [CGPoint(x: 0, y: 20), CGPoint(x: 50, y: 20)], lineWidth: 4, color: translucentInk, presetIndex: 0, contentsScale: 2),
+            CommittedStroke(kind: .pen, points: [CGPoint(x: 0, y: 40), CGPoint(x: 50, y: 40)], lineWidth: 4, color: p3Red, presetIndex: -1, contentsScale: 2)
+        ]
+        let snapshot = try XCTUnwrap(WhiteboardWBExporter.makeSnapshot(strokes: strokes))
+        XCTAssertEqual(snapshot.strokes[0].presetIndex, 0)
+        XCTAssertEqual(snapshot.strokes[0].color.a, 1.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.strokes[1].presetIndex, -1, "Translucent custom swatch must not collapse onto the opaque preset")
+        XCTAssertEqual(snapshot.strokes[1].color.a, 0.5, accuracy: 0.01)
+        for payload in snapshot.strokes {
+            for component in [payload.color.r, payload.color.g, payload.color.b, payload.color.a] {
+                XCTAssertTrue((0.0...1.0).contains(component), "Exported color component \(component) must be clamped to 0...1")
+            }
+        }
+        XCTAssertNotNil(WhiteboardPDFExporter.exportPDFData(strokes: strokes, boardMode: .blackboard))
+    }
+
+    /// M12: a small closed shape next to one huge Whiteboard line keeps full-resolution fill accuracy, and the
+    /// Euclidean dilation never pushes the fill past a 45-degree stroke's centerline.
+    @MainActor
+    func testFloodFillLocalWindowAccuracyAndIsotropicDiagonalDilation() throws {
+        func square(_ minX: CGFloat, _ minY: CGFloat, _ size: CGFloat) -> FloodFillEngine.BarrierStroke {
+            let pts = [CGPoint(x: minX, y: minY), CGPoint(x: minX + size, y: minY), CGPoint(x: minX + size, y: minY + size),
+                       CGPoint(x: minX, y: minY + size), CGPoint(x: minX, y: minY)]
+            return FloodFillEngine.BarrierStroke(points: pts, boundingBox: StrokeGeometry.boundingBox(for: pts, lineWidth: 4), lineWidth: 4)
+        }
+        let longLinePts = [CGPoint(x: -3000, y: 950), CGPoint(x: 6000, y: 950)]
+        let longLine = FloodFillEngine.BarrierStroke(points: longLinePts, boundingBox: StrokeGeometry.boundingBox(for: longLinePts, lineWidth: 4), lineWidth: 4)
+
+        let contours = try XCTUnwrap(FloodFillEngine.computeContours(at: CGPoint(x: 1050, y: 1050), strokes: [square(1000, 1000, 100), longLine], gapTolerance: 2.5))
+        let box = CommittedFill.computeBoundingBox(for: contours)
+        // Fill should hug the square's centerline (within ~3 pt), not be quantized to ~6 pt grid cells
+        XCTAssertEqual(box.minX, 1000, accuracy: 3.0)
+        XCTAssertEqual(box.maxX, 1100, accuracy: 3.0)
+        XCTAssertEqual(box.minY, 1000, accuracy: 3.0)
+        XCTAssertEqual(box.maxY, 1100, accuracy: 3.0)
+
+        // Diamond (45-degree edges) centred at (500, 500) with L1 radius 120
+        let c = CGPoint(x: 500, y: 500)
+        let r: CGFloat = 120
+        let diamondPts = [CGPoint(x: c.x + r, y: c.y), CGPoint(x: c.x, y: c.y + r), CGPoint(x: c.x - r, y: c.y),
+                          CGPoint(x: c.x, y: c.y - r), CGPoint(x: c.x + r, y: c.y)]
+        let diamond = FloodFillEngine.BarrierStroke(points: diamondPts, boundingBox: StrokeGeometry.boundingBox(for: diamondPts, lineWidth: 3), lineWidth: 3)
+        let diamondContours = try XCTUnwrap(FloodFillEngine.computeContours(at: c, strokes: [diamond], gapTolerance: 2.5))
+        var maxExcess: CGFloat = -.infinity
+        for loop in diamondContours {
+            for p in loop {
+                // Perpendicular distance beyond the centerline of the nearest 45-degree edge
+                let excess = (abs(p.x - c.x) + abs(p.y - c.y) - r) / sqrt(2)
+                maxExcess = max(maxExcess, excess)
+            }
+        }
+        XCTAssertLessThan(maxExcess, 0.25, "Fill must not bleed past a diagonal stroke's centerline (max excess \(maxExcess) pt)")
     }
 }

@@ -131,21 +131,72 @@ private final class CaptureSessionController: @unchecked Sendable {
     }
 
     private static func capFrameRate(of device: AVCaptureDevice, maxFPS: Int32) {
-        let targetDuration = CMTime(value: 1, timescale: maxFPS)
-        let ranges = device.activeFormat.videoSupportedFrameRateRanges
-        guard let matchingRange = ranges.first(where: {
-            $0.minFrameDuration <= targetDuration && targetDuration <= $0.maxFrameDuration
-        }) else {
-            return
-        }
         do {
+            // C2: Acquire exclusive configuration lock BEFORE reading activeFormat or frame-rate lock flags
+            // to eliminate TOCTOU format/effect changes and prevent Objective-C NSInvalidArgumentException.
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
-            let currentMax = device.activeVideoMaxFrameDuration
-            if currentMax.isValid && !currentMax.isIndefinite && currentMax < targetDuration {
-                device.activeVideoMaxFrameDuration = min(targetDuration, matchingRange.maxFrameDuration)
+
+            let format = device.activeFormat
+            let supportedRanges = format.videoSupportedFrameRateRanges.map {
+                CameraFrameDurationRange(minFrameDuration: $0.minFrameDuration, maxFrameDuration: $0.maxFrameDuration)
             }
-            device.activeVideoMinFrameDuration = targetDuration
+
+            var activeEffectRanges: [CameraFrameDurationRange?] = []
+            if device.isPortraitEffectActive {
+                activeEffectRanges.append(
+                    format.videoFrameRateRangeForPortraitEffect.map {
+                        CameraFrameDurationRange(minFrameDuration: $0.minFrameDuration, maxFrameDuration: $0.maxFrameDuration)
+                    }
+                )
+            }
+            if device.isCenterStageActive {
+                activeEffectRanges.append(
+                    format.videoFrameRateRangeForCenterStage.map {
+                        CameraFrameDurationRange(minFrameDuration: $0.minFrameDuration, maxFrameDuration: $0.maxFrameDuration)
+                    }
+                )
+            }
+            if device.isStudioLightActive {
+                activeEffectRanges.append(
+                    format.videoFrameRateRangeForStudioLight.map {
+                        CameraFrameDurationRange(minFrameDuration: $0.minFrameDuration, maxFrameDuration: $0.maxFrameDuration)
+                    }
+                )
+            }
+            if device.isBackgroundReplacementActive {
+                activeEffectRanges.append(
+                    format.videoFrameRateRangeForBackgroundReplacement.map {
+                        CameraFrameDurationRange(minFrameDuration: $0.minFrameDuration, maxFrameDuration: $0.maxFrameDuration)
+                    }
+                )
+            }
+            if !device.reactionEffectsInProgress.isEmpty {
+                activeEffectRanges.append(
+                    format.videoFrameRateRangeForReactionEffectsInProgress.map {
+                        CameraFrameDurationRange(minFrameDuration: $0.minFrameDuration, maxFrameDuration: $0.maxFrameDuration)
+                    }
+                )
+            }
+
+            let snapshot = CameraFrameRateCapSnapshot(
+                maxFPS: maxFPS,
+                isAutoVideoFrameRateEnabled: device.isAutoVideoFrameRateEnabled,
+                isVideoFrameDurationLocked: device.isVideoFrameDurationLocked,
+                isFollowingExternalSyncDevice: device.isFollowingExternalSyncDevice,
+                currentMinFrameDuration: device.activeVideoMinFrameDuration,
+                currentMaxFrameDuration: device.activeVideoMaxFrameDuration,
+                supportedRanges: supportedRanges,
+                activeEffectRanges: activeEffectRanges
+            )
+            guard let plan = CameraCaptureManager.resolveFrameRateCapPlan(snapshot) else {
+                return
+            }
+
+            if let updatedMax = plan.maxFrameDuration {
+                device.activeVideoMaxFrameDuration = updatedMax
+            }
+            device.activeVideoMinFrameDuration = plan.minFrameDuration
         } catch {
             // Non-fatal: some virtual or Continuity cameras lock frame rate externally.
         }
@@ -201,6 +252,36 @@ enum CameraCaptureError: LocalizedError, Sendable {
     }
 }
 
+struct CameraFrameDurationRange: Equatable, Sendable {
+    let minFrameDuration: CMTime
+    let maxFrameDuration: CMTime
+
+    func contains(_ duration: CMTime) -> Bool {
+        guard duration.isValid && !duration.isIndefinite,
+              minFrameDuration.isValid && !minFrameDuration.isIndefinite,
+              maxFrameDuration.isValid && !maxFrameDuration.isIndefinite else {
+            return false
+        }
+        return minFrameDuration <= duration && duration <= maxFrameDuration
+    }
+}
+
+struct CameraFrameRateCapSnapshot: Equatable, Sendable {
+    var maxFPS: Int32
+    var isAutoVideoFrameRateEnabled: Bool
+    var isVideoFrameDurationLocked: Bool
+    var isFollowingExternalSyncDevice: Bool
+    var currentMinFrameDuration: CMTime = .invalid
+    var currentMaxFrameDuration: CMTime = .invalid
+    var supportedRanges: [CameraFrameDurationRange]
+    var activeEffectRanges: [CameraFrameDurationRange?] = []
+}
+
+struct CameraFrameRateCapPlan: Equatable, Sendable {
+    let minFrameDuration: CMTime
+    let maxFrameDuration: CMTime?
+}
+
 /// Manages macOS camera permissions, live device discovery (built-in, USB, Continuity Camera),
 /// and independent background `AVCaptureSession` lifecycles for one or more simultaneous Camera Overlays.
 @Observable
@@ -215,12 +296,18 @@ final class CameraCaptureManager {
 
     @ObservationIgnored var onDevicesChanged: (() -> Void)?
 
+    @ObservationIgnored private let deviceSnapshotProvider: @Sendable () -> (devices: [CameraDeviceInfo], defaultID: String?)
+    @ObservationIgnored private let isUsingCustomSnapshotProvider: Bool
     @ObservationIgnored private var controllers: [String: CaptureSessionController] = [:]
     @ObservationIgnored private var sessionQueuesByDeviceID: [String: DispatchQueue] = [:]
     @ObservationIgnored private var desiredDeviceIDs: [String] = []
     @ObservationIgnored private var restartTasksByDeviceID: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var restartAttemptsByDeviceID: [String: Int] = [:]
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var discoveryPendingNotify: Bool = false
+    @ObservationIgnored private var discoveryPendingReconcile: Bool = false
+    @ObservationIgnored private var hasCompletedInitialDiscovery: Bool = false
+    @ObservationIgnored private var lastDiscoveryUptime: TimeInterval = -.greatestFiniteMagnitude
     @ObservationIgnored private var isSystemSleeping: Bool = false
     @ObservationIgnored private var syncGeneration: UInt64 = 0
     @ObservationIgnored private var connectedObserver: NSObjectProtocol?
@@ -229,8 +316,49 @@ final class CameraCaptureManager {
     @ObservationIgnored private var willSleepObserver: NSObjectProtocol?
     @ObservationIgnored private var didWakeObserver: NSObjectProtocol?
 
+    private static let discoveryCoalesceWindowSeconds: TimeInterval = 1.0
+
     private static var isRunningTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    /// Pure frame-rate cap validation (C2): guards every `AVCaptureDevice` state that throws
+    /// `NSInvalidArgumentException` when setting `activeVideoMinFrameDuration` / `activeVideoMaxFrameDuration`.
+    nonisolated static func resolveFrameRateCapPlan(_ snapshot: CameraFrameRateCapSnapshot) -> CameraFrameRateCapPlan? {
+        guard snapshot.maxFPS > 0,
+              !snapshot.isAutoVideoFrameRateEnabled,
+              !snapshot.isVideoFrameDurationLocked,
+              !snapshot.isFollowingExternalSyncDevice else {
+            return nil
+        }
+
+        let targetDuration = CMTime(value: 1, timescale: snapshot.maxFPS)
+        if snapshot.currentMinFrameDuration.isValid,
+           !snapshot.currentMinFrameDuration.isIndefinite,
+           snapshot.currentMinFrameDuration >= targetDuration {
+            return nil
+        }
+
+        guard snapshot.supportedRanges.contains(where: { $0.contains(targetDuration) }) else {
+            return nil
+        }
+
+        for effectRange in snapshot.activeEffectRanges {
+            guard let effectRange, effectRange.contains(targetDuration) else {
+                return nil
+            }
+        }
+
+        let updatedMax: CMTime?
+        if snapshot.currentMaxFrameDuration.isValid,
+           !snapshot.currentMaxFrameDuration.isIndefinite,
+           snapshot.currentMaxFrameDuration < targetDuration {
+            updatedMax = targetDuration
+        } else {
+            updatedMax = nil
+        }
+
+        return CameraFrameRateCapPlan(minFrameDuration: targetDuration, maxFrameDuration: updatedMax)
     }
 
     var isRunning: Bool {
@@ -253,9 +381,15 @@ final class CameraCaptureManager {
         return availableDevices.first?.id
     }
 
-    init() {
+    init(
+        deviceSnapshotProvider: (@Sendable () -> (devices: [CameraDeviceInfo], defaultID: String?))? = nil
+    ) {
+        self.isUsingCustomSnapshotProvider = (deviceSnapshotProvider != nil)
+        self.deviceSnapshotProvider = deviceSnapshotProvider ?? {
+            CaptureSessionController.discoverVideoDeviceSnapshot()
+        }
         refreshAuthorizationStatus()
-        if !Self.isRunningTests {
+        if !Self.isRunningTests || isUsingCustomSnapshotProvider {
             refreshDevicesAsync(notify: false)
         }
         observeDeviceAndLifecycleChanges()
@@ -294,32 +428,52 @@ final class CameraCaptureManager {
         authorizationStatus = status
     }
 
+    /// Non-blocking device refresh (M10): coalesces back-to-back calls (such as `performCameraOverlaySync`
+    /// running right after `refreshDevicesAsync` finished) and runs CoreMediaIO / Continuity XPC discovery
+    /// off `@MainActor` so UI interactions never stall on device enumeration.
     func refreshDevices() {
-        let snapshot = CaptureSessionController.discoverVideoDeviceSnapshot()
-        if availableDevices != snapshot.devices {
-            availableDevices = snapshot.devices
+        guard !Self.isRunningTests || isUsingCustomSnapshotProvider else { return }
+        if hasCompletedInitialDiscovery,
+           (ProcessInfo.processInfo.systemUptime - lastDiscoveryUptime) < Self.discoveryCoalesceWindowSeconds {
+            return
         }
-        cachedDefaultDeviceID = snapshot.defaultID
+        refreshDevicesAsync(notify: true)
+    }
+
+    func waitForPendingDeviceRefresh() async {
+        await discoveryTask?.value
     }
 
     private func refreshDevicesAsync(notify: Bool, reconcileOnCompletion: Bool = false) {
-        discoveryTask?.cancel()
+        discoveryPendingNotify = discoveryPendingNotify || notify
+        discoveryPendingReconcile = discoveryPendingReconcile || reconcileOnCompletion
+        guard discoveryTask == nil else { return }
+
+        let provider = deviceSnapshotProvider
         discoveryTask = Task { @MainActor [weak self] in
             let snapshot = await Task.detached(priority: .utility) {
-                CaptureSessionController.discoverVideoDeviceSnapshot()
+                provider()
             }.value
             guard !Task.isCancelled, let self else { return }
+            self.discoveryTask = nil
+            let shouldNotify = self.discoveryPendingNotify
+            let shouldReconcile = self.discoveryPendingReconcile
+            self.discoveryPendingNotify = false
+            self.discoveryPendingReconcile = false
+
+            self.hasCompletedInitialDiscovery = true
+            self.lastDiscoveryUptime = ProcessInfo.processInfo.systemUptime
             if self.availableDevices != snapshot.devices {
                 self.availableDevices = snapshot.devices
             }
             self.cachedDefaultDeviceID = snapshot.defaultID
-            if reconcileOnCompletion, !self.isSystemSleeping, !self.desiredDeviceIDs.isEmpty {
+            if shouldReconcile, !self.isSystemSleeping, !self.desiredDeviceIDs.isEmpty {
                 self.refreshAuthorizationStatus()
                 if self.authorizationStatus == .authorized {
                     self.startSessions(for: self.desiredDeviceIDs)
                 }
             }
-            if notify {
+            if shouldNotify {
                 self.onDevicesChanged?()
             }
         }
@@ -360,7 +514,8 @@ final class CameraCaptureManager {
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             refreshAuthorizationStatus()
             if granted {
-                refreshDevices()
+                refreshDevicesAsync(notify: false)
+                await discoveryTask?.value
             }
             return granted
         case .denied, .restricted:

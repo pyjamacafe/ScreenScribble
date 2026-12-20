@@ -56,6 +56,19 @@ final class OverlayWindowManager {
     private var hudOrderOutTask: Task<Void, Never>?
     private weak var cachedHUDTargetScreen: NSScreen?
     private var lastActiveDisplayID: CGDirectDisplayID?
+    /// [v2 contract] Set by `AppController` while a recording is active; toolbar (when `recordingHideToolbar`)
+    /// and other chrome panels created while `true` must use `sharingType = .none`.
+    var excludeChromeFromCapture: Bool = false {
+        didSet {
+            guard excludeChromeFromCapture != oldValue else { return }
+            applyChromeCaptureExclusion()
+        }
+    }
+
+    /// [v2 contract] Fired after a chrome window (e.g. `ToolbarPanel`) is created/ordered in, so an active
+    /// recording can refresh its `SCContentFilter`.
+    var onChromeWindowsChanged: (() -> Void)?
+
     private var screenObserver: NSObjectProtocol?
     private var menuBeginObserver: NSObjectProtocol?
     private var menuEndObserver: NSObjectProtocol?
@@ -70,13 +83,23 @@ final class OverlayWindowManager {
     private var activeBoardSceneIndex: Int = -1
     private var focusGlobalMouseMonitor: Any?
     private var lastGlobalFocusDispatchTime: CFTimeInterval = 0
-    private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval)?
+    private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval, isStylus: Bool)?
     private var pendingGlobalFocusFlush: DispatchWorkItem?
     private static let focusCoalesceInterval: CFTimeInterval = 1.0 / 60.0
     private var currentWhiteboardSessionFileName: String?
     private var pendingWhiteboardAutoSave: DispatchWorkItem?
-    private var boardDirty: Bool = false
+    /// H5: monotonic manager-level board generation. Bumped whenever ANY canvas's `boardContentGeneration`
+    /// changes (independent of the currently displayed `boardMode`), when board scenes change, or when a
+    /// display holding board content is retired. `.wb` auto-save is dirty while it differs from
+    /// `persistedBoardGeneration`, which only advances after a CONFIRMED successful write.
+    private var boardMutationGeneration: UInt64 = 0
+    private var persistedBoardGeneration: UInt64 = 0
+    private var observedBoardContentGenerations: [CGDirectDisplayID: (view: ObjectIdentifier, generation: UInt64)] = [:]
     private var hasPersistedCurrentWhiteboardSession: Bool = false
+    /// Writes a `.wb` snapshot to disk (runs on `autoSaveQueue`). Injectable for tests.
+    var whiteboardSnapshotWriter: @Sendable (WhiteboardWBExporter.WBSnapshot, URL) -> Bool = { snapshot, url in
+        WhiteboardWBExporter.writeWBFile(snapshot: snapshot, to: url)
+    }
     private let autoSaveQueue = DispatchQueue(label: "com.screenscribble.whiteboard.autosave", qos: .utility)
 
     init(state: SessionState) {
@@ -85,9 +108,9 @@ final class OverlayWindowManager {
         observeScreenChanges()
         observeMenuTracking()
         observeSystemAppearanceChanges()
-        registerAppEnabledHotkey()
+        observeRecordingHideToolbar()
+        reconcileActiveGlobalHotkeys()
         if state.isAppEnabled {
-            registerToolGlobalHotkeys()
             syncKeystrokes(promptIfNeeded: false)
             syncCameraOverlay(promptIfNeeded: false)
         }
@@ -160,56 +183,30 @@ final class OverlayWindowManager {
             self.isRecorderSuspendingGlobalHotkeys = suspended
             self.reconcileGlobalHotkeySuspension(wasSuspended: wasSuspended)
         }
-        state.onAppEnabledChanged = { [weak self] enabled in
-            guard let self else { return }
-            guard !self.areGlobalHotkeysSuspended else { return }
-            if enabled {
-                self.registerAppEnabledHotkey()
-                self.registerToolGlobalHotkeys()
-            } else {
-                // Keep the master Activate / Deactivate Tools hotkey active so pressing it again
-                // re-activates ScreenScribble tools cleanly.
-                self.unregisterToolGlobalHotkeys()
-            }
+        // M5: every hotkey-related change reconciles the whole Carbon registration set atomically
+        // (unregister all -> register all from the CURRENT `state.shortcuts`). Registering changed
+        // bindings one-by-one collided with not-yet-unregistered old bindings (`eventHotKeyExistsErr`)
+        // when shortcuts were swapped or reset, leaving primary global hotkeys dead.
+        state.onAppEnabledChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
-        state.onAppEnabledHotkeyChanged = { [weak self] shortcut in
-            guard let self, !self.areGlobalHotkeysSuspended else { return }
-            self.registerAppEnabledHotkey(shortcut: shortcut)
+        state.onAppEnabledHotkeyChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
-        state.onHotkeyChanged = { [weak self] shortcut in
-            guard let self, self.state.isAppEnabled, !self.areGlobalHotkeysSuspended else { return }
-            self.hotkeyManager.register(id: HotkeyID.toggleOverlay, shortcut: shortcut) { [weak self] in
-                DiagnosticLogger.shared.log("hotkey", "toggleOverlay", details: "shortcut=\(shortcut.displayString)")
-                self?.toggleOverlay()
-            }
+        state.onHotkeyChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
-        state.onKeystrokesHotkeyChanged = { [weak self] shortcut in
-            guard let self, self.state.isAppEnabled, !self.areGlobalHotkeysSuspended else { return }
-            self.hotkeyManager.register(id: HotkeyID.toggleKeystrokes, shortcut: shortcut) { [weak self] in
-                DiagnosticLogger.shared.log("hotkey", "toggleKeystrokes", details: "shortcut=\(shortcut.displayString)")
-                self?.state.toggleKeystrokes()
-            }
+        state.onKeystrokesHotkeyChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
-        state.onCameraHotkeyChanged = { [weak self] shortcut in
-            guard let self, self.state.isAppEnabled, !self.areGlobalHotkeysSuspended else { return }
-            self.hotkeyManager.register(id: HotkeyID.toggleCamera, shortcut: shortcut) { [weak self] in
-                DiagnosticLogger.shared.log("hotkey", "toggleCamera", details: "shortcut=\(shortcut.displayString)")
-                self?.state.toggleCameraOverlay()
-            }
+        state.onCameraHotkeyChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
-        state.onCameraCyclePositionHotkeyChanged = { [weak self] shortcut in
-            guard let self, self.state.isAppEnabled, !self.areGlobalHotkeysSuspended else { return }
-            self.hotkeyManager.register(id: HotkeyID.cycleCameraPosition, shortcut: shortcut) { [weak self] in
-                DiagnosticLogger.shared.log("hotkey", "cycleCameraPosition", details: "shortcut=\(shortcut.displayString)")
-                self?.state.cycleAllCameraPositions()
-            }
+        state.onCameraCyclePositionHotkeyChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
-        state.onRecordingHotkeyChanged = { [weak self] shortcut in
-            guard let self, self.state.isAppEnabled, !self.areGlobalHotkeysSuspended else { return }
-            self.hotkeyManager.register(id: HotkeyID.toggleRecording, shortcut: shortcut) { [weak self] in
-                DiagnosticLogger.shared.log("hotkey", "toggleRecording", details: "shortcut=\(shortcut.displayString)")
-                self?.state.toggleRecording()
-            }
+        state.onRecordingHotkeyChanged = { [weak self] _ in
+            self?.reconcileActiveGlobalHotkeys()
         }
         keystrokeStore.onEntriesChanged = { [weak self] in
             self?.syncKeystrokeHUDPanel()
@@ -234,18 +231,24 @@ final class OverlayWindowManager {
     private func reconcileGlobalHotkeySuspension(wasSuspended: Bool) {
         let isNowSuspended = areGlobalHotkeysSuspended
         guard wasSuspended != isNowSuspended else { return }
-        if isNowSuspended {
-            hotkeyManager.unregisterAll()
-        } else {
-            registerAppEnabledHotkey()
-            if state.isAppEnabled {
-                registerToolGlobalHotkeys()
-            }
+        reconcileActiveGlobalHotkeys()
+    }
+
+    /// Atomically rebuilds the Carbon global hotkey set from the current `state.shortcuts`:
+    /// unregisters EVERY active binding first, then registers the master Activate/Deactivate hotkey
+    /// plus (when tools are enabled) all tool hotkeys. Suspension (shortcut recorder / Keyboard
+    /// Cleaning Mode) leaves everything unregistered.
+    func reconcileActiveGlobalHotkeys() {
+        hotkeyManager.unregisterAll()
+        guard !areGlobalHotkeysSuspended else { return }
+        registerAppEnabledHotkey()
+        if state.isAppEnabled {
+            registerToolGlobalHotkeys()
         }
     }
 
-    private func registerAppEnabledHotkey(shortcut: KeyShortcut? = nil) {
-        let resolvedShortcut = shortcut ?? state.shortcut(for: .toggleAppEnabled)
+    private func registerAppEnabledHotkey() {
+        let resolvedShortcut = state.shortcut(for: .toggleAppEnabled)
         hotkeyManager.register(id: HotkeyID.toggleAppEnabled, shortcut: resolvedShortcut) { [weak self] in
             DiagnosticLogger.shared.log("hotkey", "toggleAppEnabled", details: "shortcut=\(resolvedShortcut.displayString)")
             self?.state.toggleAppEnabled()
@@ -277,12 +280,6 @@ final class OverlayWindowManager {
         hotkeyManager.register(id: HotkeyID.toggleRecording, shortcut: recShortcut) { [weak self] in
             DiagnosticLogger.shared.log("hotkey", "toggleRecording", details: "shortcut=\(recShortcut.displayString)")
             self?.state.toggleRecording()
-        }
-    }
-
-    private func unregisterToolGlobalHotkeys() {
-        for id in HotkeyID.toolIDs {
-            hotkeyManager.unregister(id: id)
         }
     }
 
@@ -334,6 +331,13 @@ final class OverlayWindowManager {
     private func handleMenuTrackingChanged(active: Bool) {
         guard isMenuTracking != active else { return }
         isMenuTracking = active
+        // M6: AppKit suppresses `.flagsChanged` monitors while an NSMenu is tracking, so an Option
+        // release during a camera context menu / status-bar menu is never observed. Re-sample the
+        // live modifier state when tracking ends — regardless of annotation visibility — so cameras
+        // never stay mouse-interactive with a stale `lastOptionKeyHeld`.
+        if !active, state.showCameraOverlay {
+            evaluateCameraHoverState()
+        }
         guard state.isOverlayVisible else { return }
 
         if active {
@@ -430,14 +434,17 @@ final class OverlayWindowManager {
         toolbarPanel = nil
     }
 
-    /// Releases backing stores for hidden canvas panels that carry no strokes/fills, all hidden
-    /// backdrop panels, and any hidden floating toolbar panel (all recreated lazily on demand).
+    /// Releases backing stores for hidden canvas panels that retain NO content on either surface,
+    /// all hidden backdrop panels, and any hidden floating toolbar panel (all recreated lazily on demand).
+    /// H1: gated on `hasAnyRetainedContent` (screen AND board surfaces, incl. undo/redo history) — `hasStrokes`
+    /// only inspects the ACTIVE surface, so hiding from Whiteboard mode used to destroy screen annotations.
     func retireEmptyPanels() {
         guard !state.isOverlayVisible else { return }
         let emptyIDs = canvasPanels.compactMap { id, entry -> CGDirectDisplayID? in
-            (!entry.view.hasStrokes && !entry.view.hasBoardStrokes) ? id : nil
+            entry.view.hasAnyRetainedContent ? nil : id
         }
         for id in emptyIDs {
+            observedBoardContentGenerations.removeValue(forKey: id)
             if let entry = canvasPanels.removeValue(forKey: id) {
                 entry.panel.orderOut(nil)
                 entry.panel.contentView = nil
@@ -515,13 +522,15 @@ final class OverlayWindowManager {
             focusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
                 let ts = event.timestamp
                 let loc = NSEvent.mouseLocation
+                // M11: carry the real stylus flag (Apple Pencil / Sidecar hover) through coalescing.
+                let isStylus = AnnotationCanvasView.isStylusEvent(event)
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts)
+                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts, isStylus: isStylus)
                     }
                 } else {
                     DispatchQueue.main.async { [weak self] in
-                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts)
+                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts, isStylus: isStylus)
                     }
                 }
             }
@@ -540,7 +549,7 @@ final class OverlayWindowManager {
         pendingGlobalFocusPoint = nil
     }
 
-    private func coalesceGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval) {
+    private func coalesceGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval, isStylus: Bool) {
         let now = CACurrentMediaTime()
         let elapsed = now - lastGlobalFocusDispatchTime
         if elapsed >= Self.focusCoalesceInterval {
@@ -548,11 +557,11 @@ final class OverlayWindowManager {
             pendingGlobalFocusFlush = nil
             pendingGlobalFocusPoint = nil
             lastGlobalFocusDispatchTime = now
-            handleGlobalFocusMouseMoved(at: screenPoint, timestamp: timestamp)
+            handleGlobalFocusMouseMoved(at: screenPoint, timestamp: timestamp, isStylus: isStylus)
             return
         }
 
-        pendingGlobalFocusPoint = (screenPoint, timestamp)
+        pendingGlobalFocusPoint = (screenPoint, timestamp, isStylus)
         guard pendingGlobalFocusFlush == nil else { return }
         let delay = Self.focusCoalesceInterval - elapsed
         let work = DispatchWorkItem { [weak self] in
@@ -561,16 +570,16 @@ final class OverlayWindowManager {
             guard let pending = self.pendingGlobalFocusPoint else { return }
             self.pendingGlobalFocusPoint = nil
             self.lastGlobalFocusDispatchTime = CACurrentMediaTime()
-            self.handleGlobalFocusMouseMoved(at: pending.point, timestamp: pending.timestamp)
+            self.handleGlobalFocusMouseMoved(at: pending.point, timestamp: pending.timestamp, isStylus: pending.isStylus)
         }
         pendingGlobalFocusFlush = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func handleGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval) {
+    private func handleGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval, isStylus: Bool) {
         guard state.isOverlayVisible, state.activeTool == .focus else { return }
         for entry in canvasPanels.values {
-            entry.view.handleGlobalFocusMouseMoved(screenPoint: screenPoint, timestamp: timestamp)
+            entry.view.handleGlobalFocusMouseMoved(screenPoint: screenPoint, timestamp: timestamp, isStylus: isStylus)
         }
     }
 
@@ -627,45 +636,69 @@ final class OverlayWindowManager {
                     backdrop.setFrame(screen.frame, display: state.isOverlayVisible && state.boardMode != .transparent)
                 }
             } else if createMissingPanels {
-                let panel = CanvasPanel(screenFrame: screen.frame)
-                let canvasView = AnnotationCanvasView(
-                    frame: NSRect(origin: .zero, size: screen.frame.size),
-                    state: state,
+                installCanvasPanel(
+                    displayID: id,
+                    screenFrame: screen.frame,
                     displayPersistentID: DisplayInfo.persistentIdentifier(for: id)
                 )
-                canvasView.usesExternalBoardBackdrop = true
-                canvasView.onBoardBackdropChanged = { [weak self] panOffset in
-                    self?.syncBoardBackdropPanel(for: id, panOffset: panOffset)
-                }
-                canvasView.autoresizingMask = [.width, .height]
-                canvasView.onHistoryStateChanged = { [weak self] in
-                    guard let self else { return }
-                    self.lastActiveDisplayID = id
-                    if self.state.boardMode != .transparent {
-                        self.boardDirty = true
-                    }
-                    self.refreshHistoryState(scheduleAutoSave: true)
-                }
-                canvasView.onPassiveStateChanged = { [weak self] in
-                    self?.refreshHistoryState(scheduleAutoSave: false)
-                }
-                panel.contentView = canvasView
-                panel.onKeyDown = { [weak self] event in
-                    self?.handleCanvasKeyEvent(event, on: id) ?? false
-                }
-                canvasPanels[id] = (panel, canvasView)
             }
         }
 
-        // Flush unsaved whiteboard content before retiring any disconnected/excluded panel that holds board strokes.
-        let retiredIDs = canvasPanels.keys.filter { !activeIDs.contains($0) }
-        if retiredIDs.contains(where: { canvasPanels[$0]?.view.hasBoardStrokes == true }) {
-            flushWhiteboardAutoSave(rotateSession: false)
+        retireCanvasPanels(canvasPanels.keys.filter { !activeIDs.contains($0) })
+        refreshHistoryState(scheduleAutoSave: false)
+    }
+
+    @discardableResult
+    private func installCanvasPanel(
+        displayID id: CGDirectDisplayID,
+        screenFrame: NSRect,
+        displayPersistentID: String
+    ) -> AnnotationCanvasView {
+        let panel = CanvasPanel(screenFrame: screenFrame)
+        let canvasView = AnnotationCanvasView(
+            frame: NSRect(origin: .zero, size: screenFrame.size),
+            state: state,
+            displayPersistentID: displayPersistentID
+        )
+        canvasView.usesExternalBoardBackdrop = true
+        canvasView.onBoardBackdropChanged = { [weak self] panOffset in
+            self?.syncBoardBackdropPanel(for: id, panOffset: panOffset)
+        }
+        canvasView.autoresizingMask = [.width, .height]
+        canvasView.onHistoryStateChanged = { [weak self] in
+            guard let self else { return }
+            self.lastActiveDisplayID = id
+            // H5: board dirtiness is derived from `boardContentGeneration` inside `refreshHistoryState`,
+            // never from the (possibly already switched) `state.boardMode`.
+            self.refreshHistoryState(scheduleAutoSave: true)
+        }
+        canvasView.onPassiveStateChanged = { [weak self] in
+            self?.refreshHistoryState(scheduleAutoSave: false)
+        }
+        panel.contentView = canvasView
+        panel.onKeyDown = { [weak self] event in
+            self?.handleCanvasKeyEvent(event, on: id) ?? false
+        }
+        canvasPanels[id] = (panel, canvasView)
+        observedBoardContentGenerations[id] = (ObjectIdentifier(canvasView), canvasView.boardContentGeneration)
+        return canvasView
+    }
+
+    /// Retires canvas panels for disconnected / user-excluded displays. H4: when any of them holds board
+    /// content, the COMPLETE multi-display board is flushed into the current `.wb` session first and the
+    /// session is rotated, so later auto-saves of the remaining displays can never overwrite the rescued file.
+    private func retireCanvasPanels(_ retiredIDs: [CGDirectDisplayID]) {
+        guard !retiredIDs.isEmpty else { return }
+        let retiresBoardContent = retiredIDs.contains { canvasPanels[$0]?.view.hasBoardStrokes == true }
+        if retiresBoardContent {
+            syncBoardMutationGeneration()
+            flushWhiteboardAutoSave(rotateSession: true)
         }
 
         // Safely retire panels for disconnected OR user-excluded displays (business as usual on excluded screens).
         for id in retiredIDs {
             guard let entry = canvasPanels.removeValue(forKey: id) else { continue }
+            observedBoardContentGenerations.removeValue(forKey: id)
             entry.view.prepareForHide(autoClear: true)
             entry.panel.orderOut(nil)
             entry.panel.contentView = nil
@@ -676,12 +709,78 @@ final class OverlayWindowManager {
                 backdrop.close()
             }
         }
-        refreshHistoryState(scheduleAutoSave: false)
+        if retiresBoardContent {
+            // Remaining displays' board content starts a fresh session file and must be saved again.
+            boardMutationGeneration &+= 1
+        }
     }
 
-    private func ensureToolbarPanel() {
-        guard toolbarPanel == nil else { return }
-        toolbarPanel = ToolbarPanel(state: state)
+    // MARK: - Test Seams
+
+    /// Installs a hidden canvas panel for `displayID` without ordering it on screen (tests only).
+    @discardableResult
+    func installCanvasPanelForTesting(displayID: CGDirectDisplayID, frame: NSRect) -> AnnotationCanvasView {
+        installCanvasPanel(displayID: displayID, screenFrame: frame, displayPersistentID: "test-display-\(displayID)")
+    }
+
+    /// Canvas views of every live panel keyed by display ID (tests / diagnostics).
+    var canvasViewsByDisplayID: [CGDirectDisplayID: AnnotationCanvasView] {
+        canvasPanels.mapValues(\.view)
+    }
+
+    /// Returns `true` when a new `ToolbarPanel` was created.
+    @discardableResult
+    private func ensureToolbarPanel() -> Bool {
+        guard toolbarPanel == nil else { return false }
+        let panel = ToolbarPanel(state: state)
+        toolbarPanel = panel
+        applyChromeCaptureExclusion()
+        return true
+    }
+
+    /// `true` when the floating toolbar must be invisible to screen capture (H2): a recording is active
+    /// AND "Hide Floating Toolbar in Recording" is on.
+    var shouldExcludeToolbarFromCapture: Bool {
+        excludeChromeFromCapture && state.recordingHideToolbar
+    }
+
+    /// [v2 contract] Applies `sharingType` to chrome panels based on `excludeChromeFromCapture`.
+    /// `.none` keeps a toolbar created mid-recording out of the stream even before the recording's
+    /// `SCContentFilter` is refreshed via `onChromeWindowsChanged`.
+    func applyChromeCaptureExclusion() {
+        let sharing: NSWindow.SharingType = shouldExcludeToolbarFromCapture ? .none : .readOnly
+        if let toolbarPanel, toolbarPanel.sharingType != sharing {
+            toolbarPanel.sharingType = sharing
+        }
+    }
+
+    /// Re-applies toolbar capture exclusion (and refreshes an active recording's filter) whenever the
+    /// "Hide Floating Toolbar in Recording" preference flips mid-recording.
+    private func observeRecordingHideToolbar() {
+        withObservationTracking {
+            _ = state.recordingHideToolbar
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.applyChromeCaptureExclusion()
+                if self.excludeChromeFromCapture {
+                    self.onChromeWindowsChanged?()
+                }
+                self.observeRecordingHideToolbar()
+            }
+        }
+    }
+
+    /// Current `sharingType` of the floating toolbar (nil when no toolbar exists). Tests / diagnostics.
+    var toolbarSharingType: NSWindow.SharingType? {
+        toolbarPanel?.sharingType
+    }
+
+    /// [v2 contract] Re-syncs features gated on macOS privacy permissions (camera overlays, keystrokes HUD)
+    /// after the user grants access, so pre-created panels never stay black/inert.
+    func resyncPermissionDependentFeatures() {
+        syncKeystrokes(promptIfNeeded: false)
+        syncCameraOverlay(promptIfNeeded: false)
     }
 
     /// Returns ScreenScribble chrome window IDs to exclude from `SCContentFilter` recordings
@@ -950,10 +1049,20 @@ final class OverlayWindowManager {
         for cameraID in newlyCreatedTuckIDs {
             guard let panel = cameraOverlayPanels[cameraID] else { continue }
             let profile = state.profile(for: cameraID)
-            let screen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
-            if let screen {
-                let edge = profile.preferredTuckEdge(in: screen.visibleFrame)
-                panel.tuck(to: edge, in: screen.visibleFrame, animated: false)
+            let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+            if let screen = cameraTargetScreen(containing: center, panelScreen: panel.screen) {
+                let preferred = profile.preferredTuckEdge(in: screen.visibleFrame)
+                // M7: never tuck onto a seam shared with another display (the off-screen part of the
+                // panel would protrude onto the neighbour and swallow clicks there).
+                if let edge = Self.safeTuckEdge(
+                    preferred: preferred,
+                    allowOpposite: true,
+                    panelFrame: panel.frame,
+                    screenFrame: screen.frame,
+                    allScreenFrames: NSScreen.screens.map(\.frame)
+                ) {
+                    panel.tuck(to: edge, in: screen.visibleFrame, animated: false)
+                }
             }
         }
         _ = applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld)
@@ -1049,10 +1158,8 @@ final class OverlayWindowManager {
             let targetScreen: NSScreen?
             if let customOrigin = profile.customOrigin {
                 let customCenter = NSPoint(x: customOrigin.x + size.width * 0.5, y: customOrigin.y + size.height * 0.5)
-                targetScreen = NSScreen.screens.first { NSMouseInRect(customCenter, $0.frame, false) }
-                    ?? preferredEnabledScreen()
-                    ?? NSScreen.main
-                    ?? NSScreen.screens.first
+                // M7: resolve only across user-enabled displays so a camera is never stranded on an excluded one.
+                targetScreen = cameraTargetScreen(containing: customCenter, panelScreen: nil)
             } else {
                 targetScreen = preferredEnabledScreen()
                     ?? screenContainingCursor()
@@ -1327,12 +1434,14 @@ final class OverlayWindowManager {
             desiredLevelForID: { [state, cameraOverlayPanels] id in
                 let profile = state.profile(for: id)
                 let isTucked = cameraOverlayPanels[id]?.isTucked ?? false
+                let isFullScreen = cameraOverlayPanels[id]?.isFullScreen ?? false
                 return CameraOverlayPanel.targetWindowLevel(
                     hoverBehavior: profile.hoverBehavior,
                     isOverlayVisible: state.isOverlayVisible,
                     boardMode: state.boardMode,
                     optionKeyHeld: optionKeyHeld,
-                    isTucked: isTucked
+                    isTucked: isTucked,
+                    isFullScreen: isFullScreen
                 )
             }
         )
@@ -1415,12 +1524,25 @@ final class OverlayWindowManager {
 
         let referenceFrame = panel.isFullScreen ? (panel.preFullScreenFrame ?? panel.frame) : panel.frame
         let center = NSPoint(x: referenceFrame.midX, y: referenceFrame.midY)
-        let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) })
-            ?? panel.screen
-            ?? preferredEnabledScreen()
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let targetScreen else { return }
+        guard let targetScreen = cameraTargetScreen(containing: center, panelScreen: panel.screen) else { return }
+
+        let fallbackEdge = profile.preferredTuckEdge(in: targetScreen.visibleFrame)
+        let nearestEdge = CameraTuckEdge.nearestTuckEdge(
+            for: referenceFrame,
+            in: targetScreen.visibleFrame,
+            fallback: fallbackEdge
+        )
+        // M7: refuse (or redirect to the opposite outer edge) tucks onto a seam shared with another display.
+        guard let edge = Self.safeTuckEdge(
+            preferred: nearestEdge,
+            allowOpposite: true,
+            panelFrame: referenceFrame,
+            screenFrame: targetScreen.frame,
+            allScreenFrames: NSScreen.screens.map(\.frame)
+        ) else {
+            NSSound.beep()
+            return
+        }
 
         if panel.isFullScreen {
             panel.exitFullScreen(
@@ -1430,14 +1552,79 @@ final class OverlayWindowManager {
             )
         }
 
-        let fallbackEdge = profile.preferredTuckEdge(in: targetScreen.visibleFrame)
-        let edge = CameraTuckEdge.nearestTuckEdge(
-            for: panel.frame,
-            in: targetScreen.visibleFrame,
-            fallback: fallbackEdge
-        )
         panel.tuck(to: edge, in: targetScreen.visibleFrame, animated: animated)
         applyCameraZOrder()
+    }
+
+    /// M7: resolves the display a camera belongs to across user-ENABLED displays only, preferring the
+    /// enabled display containing `point`, then the panel's current (enabled) screen, then the preferred
+    /// enabled screen. Falls back to any screen only when no display is enabled at all.
+    private func cameraTargetScreen(containing point: NSPoint, panelScreen: NSScreen?) -> NSScreen? {
+        let enabled = enabledScreens()
+        if let hit = enabled.first(where: { NSMouseInRect(point, $0.frame, false) }) {
+            return hit
+        }
+        if let panelScreen {
+            let panelID = DisplayInfo.displayID(for: panelScreen)
+            if let match = enabled.first(where: { DisplayInfo.displayID(for: $0) == panelID }) {
+                return match
+            }
+        }
+        if !enabled.isEmpty {
+            // Nearest enabled display to `point` keeps the camera close to where it was.
+            return enabled.min { lhs, rhs in
+                Self.squaredDistance(from: point, to: lhs.frame) < Self.squaredDistance(from: point, to: rhs.frame)
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    nonisolated private static func squaredDistance(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
+    }
+
+    /// `true` when another display physically borders `screenFrame` on `edge` within the vertical span
+    /// of `panelFrame` (a tucked panel's off-screen portion would protrude onto that neighbour).
+    nonisolated static func tuckEdgeHasNeighbor(
+        _ edge: CameraTuckEdge,
+        panelFrame: NSRect,
+        screenFrame: NSRect,
+        allScreenFrames: [NSRect]
+    ) -> Bool {
+        let tolerance: CGFloat = 4
+        return allScreenFrames.contains { other in
+            guard other != screenFrame else { return false }
+            let verticalOverlap = min(other.maxY, panelFrame.maxY) - max(other.minY, panelFrame.minY)
+            guard verticalOverlap > 0 else { return false }
+            switch edge {
+            case .left:
+                return abs(other.maxX - screenFrame.minX) <= tolerance
+            case .right:
+                return abs(other.minX - screenFrame.maxX) <= tolerance
+            }
+        }
+    }
+
+    /// Returns `preferred` when it is an outer (non-shared) edge, otherwise the opposite edge when
+    /// `allowOpposite` and that one is outer, otherwise `nil` (refuse the tuck).
+    nonisolated static func safeTuckEdge(
+        preferred: CameraTuckEdge,
+        allowOpposite: Bool,
+        panelFrame: NSRect,
+        screenFrame: NSRect,
+        allScreenFrames: [NSRect]
+    ) -> CameraTuckEdge? {
+        if !tuckEdgeHasNeighbor(preferred, panelFrame: panelFrame, screenFrame: screenFrame, allScreenFrames: allScreenFrames) {
+            return preferred
+        }
+        guard allowOpposite else { return nil }
+        let opposite: CameraTuckEdge = (preferred == .left) ? .right : .left
+        if !tuckEdgeHasNeighbor(opposite, panelFrame: panelFrame, screenFrame: screenFrame, allScreenFrames: allScreenFrames) {
+            return opposite
+        }
+        return nil
     }
 
     private func toggleCameraFullScreen(for cameraID: String, animated: Bool) {
@@ -1464,14 +1651,12 @@ final class OverlayWindowManager {
                 )
             }
             let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
-            let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(center, $0.frame, false) })
-                ?? panel.screen
-                ?? preferredEnabledScreen()
-                ?? NSScreen.main
-                ?? NSScreen.screens.first
-            guard let targetScreen else { return }
+            guard let targetScreen = cameraTargetScreen(containing: center, panelScreen: panel.screen) else { return }
             panel.enterFullScreen(in: targetScreen.frame, animated: animated)
         }
+        // H14: full-screen state feeds `targetWindowLevel(isFullScreen:)`, so re-apply levels now
+        // (a full-screen camera must never drop below `.statusBar` / the menu bar).
+        _ = applyEffectiveCameraWindowLevels(optionKeyHeld: NSEvent.modifierFlags.contains(.option))
         evaluateCameraHoverState()
         applyCameraZOrder()
     }
@@ -1490,8 +1675,22 @@ final class OverlayWindowManager {
             var profile = state.profile(for: cameraID)
             profile.layerIndex = index
             state.setProfile(profile, for: cameraID)
-        case .tuck(let edge):
+        case .tuck(let requestedEdge):
             guard let panel = cameraOverlayPanels[cameraID] else { return }
+            let referenceFrame = panel.isFullScreen ? (panel.preFullScreenFrame ?? panel.frame) : panel.frame
+            let center = NSPoint(x: referenceFrame.midX, y: referenceFrame.midY)
+            guard let screen = cameraTargetScreen(containing: center, panelScreen: panel.screen) else { return }
+            // M7: an explicitly requested edge that borders another display is refused (no silent redirect).
+            guard let edge = Self.safeTuckEdge(
+                preferred: requestedEdge,
+                allowOpposite: false,
+                panelFrame: referenceFrame,
+                screenFrame: screen.frame,
+                allScreenFrames: NSScreen.screens.map(\.frame)
+            ) else {
+                NSSound.beep()
+                return
+            }
             if panel.isFullScreen {
                 let profile = state.profile(for: cameraID)
                 let fallbackScreen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
@@ -1501,10 +1700,7 @@ final class OverlayWindowManager {
                     animated: false
                 )
             }
-            let screen = panel.screen ?? preferredEnabledScreen() ?? NSScreen.main ?? NSScreen.screens.first
-            if let screen {
-                panel.tuck(to: edge, in: screen.visibleFrame, animated: true)
-            }
+            panel.tuck(to: edge, in: screen.visibleFrame, animated: true)
         case .untuck:
             cameraOverlayPanels[cameraID]?.untuck(animated: true)
         case .toggleFullScreen:
@@ -1542,21 +1738,33 @@ final class OverlayWindowManager {
 
     // MARK: - Synchronization
 
+    /// The toolbar panel is shown when the user enabled it, and ALWAYS (as a compact exit pill) while an
+    /// opaque board hides the Menu Bar and Dock (M16) so mouse / stylus-only users always have a way out.
+    var shouldShowToolbarPanel: Bool {
+        state.isOverlayVisible && (state.isToolbarVisible || state.boardMode != .transparent)
+    }
+
     private func syncToolbarVisibility() {
-        guard state.isOverlayVisible && state.isToolbarVisible,
+        guard shouldShowToolbarPanel,
               let screen = preferredEnabledScreen() else {
             retireToolbarPanel()
             return
         }
 
-        ensureToolbarPanel()
+        let created = ensureToolbarPanel()
         guard let toolbarPanel else { return }
-        if !toolbarPanel.isVisible || !screen.frame.intersects(toolbarPanel.frame) {
+        let wasVisible = toolbarPanel.isVisible
+        applyChromeCaptureExclusion()
+        if !wasVisible || !screen.frame.intersects(toolbarPanel.frame) {
             toolbarPanel.positionAtBottomCenter(of: screen)
         } else {
             toolbarPanel.clampToVisibleFrame(fallbackScreen: screen)
         }
         toolbarPanel.orderFrontRegardless()
+        if created || !wasVisible {
+            // H2: a new toolbar CGWindowID exists — let an active recording refresh its content filter.
+            onChromeWindowsChanged?()
+        }
     }
 
     private func syncAllCanvases() {
@@ -1566,8 +1774,8 @@ final class OverlayWindowManager {
             entry.view.syncBoardMode()
             entry.view.syncToolAndFocusState(cursorScreenPoint: cursorLocation)
         }
-        if state.isOverlayVisible && state.isToolbarVisible {
-            toolbarPanel?.orderFrontRegardless()
+        if state.isOverlayVisible {
+            syncToolbarVisibility()
         }
         syncCameraWindowLevels()
         syncFocusGlobalMouseMonitor()
@@ -1591,9 +1799,6 @@ final class OverlayWindowManager {
     // MARK: - Canvas Commands
 
     private func clearAllCanvases() {
-        if state.boardMode != .transparent {
-            boardDirty = true
-        }
         for entry in canvasPanels.values {
             entry.view.clearAll(recordUndo: true)
         }
@@ -1604,18 +1809,26 @@ final class OverlayWindowManager {
         canvasPanels.values.contains { $0.view.hasBoardStrokes }
     }
 
+    /// H4: board strokes from EVERY display's canvas (secondary monitors, Sidecar), in a deterministic
+    /// display order. Never short-circuits on the active display, which silently dropped other displays.
     func collectBoardStrokes() -> [CommittedStroke] {
-        if let active = activeCanvasView(), active.hasBoardStrokes {
-            return active.boardStrokes
-        }
-        return canvasPanels.values.flatMap { $0.view.boardStrokes }
+        orderedCanvasViews().flatMap { $0.boardStrokes }
     }
 
+    /// H4: board fills from EVERY display's canvas, independent of where strokes live.
     func collectBoardFills() -> [CommittedFill] {
-        if let active = activeCanvasView(), active.hasBoardStrokes {
-            return active.boardFills
+        orderedCanvasViews().flatMap { $0.boardFills }
+    }
+
+    /// Canvas views ordered deterministically: the active display first, then the rest by display ID.
+    private func orderedCanvasViews() -> [AnnotationCanvasView] {
+        let activeID = lastActiveDisplayID.flatMap { canvasPanels[$0] != nil ? $0 : nil }
+        let sortedIDs = canvasPanels.keys.sorted { lhs, rhs in
+            if lhs == activeID { return rhs != activeID }
+            if rhs == activeID { return false }
+            return lhs < rhs
         }
-        return canvasPanels.values.flatMap { $0.view.boardFills }
+        return sortedIDs.compactMap { canvasPanels[$0]?.view }
     }
 
     func captureBoardScene() {
@@ -1633,7 +1846,7 @@ final class OverlayWindowManager {
         )
         state.boardScenes.append(scene)
         activeBoardSceneIndex = state.boardScenes.count - 1
-        boardDirty = true
+        boardMutationGeneration &+= 1
         scheduleWhiteboardAutoSave()
     }
 
@@ -1668,7 +1881,7 @@ final class OverlayWindowManager {
         if activeBoardSceneIndex >= state.boardScenes.count {
             activeBoardSceneIndex = state.boardScenes.count - 1
         }
-        boardDirty = true
+        boardMutationGeneration &+= 1
         scheduleWhiteboardAutoSave()
     }
 
@@ -1685,14 +1898,60 @@ final class OverlayWindowManager {
         for entry in canvasPanels.values {
             entry.view.clearBoard(recordUndo: recordUndo)
         }
-        boardDirty = false
+        // The cleared board has nothing left to persist into the (rotated) session.
+        persistedBoardGeneration = syncBoardMutationGeneration()
         hasPersistedCurrentWhiteboardSession = false
         refreshHistoryState(scheduleAutoSave: false)
     }
 
+    /// H5: folds every canvas's `boardContentGeneration` into the monotonic `boardMutationGeneration`
+    /// and returns it. Detects board mutations regardless of the currently displayed `boardMode`.
+    @discardableResult
+    private func syncBoardMutationGeneration() -> UInt64 {
+        var changed = false
+        for (id, entry) in canvasPanels {
+            let viewID = ObjectIdentifier(entry.view)
+            let generation = entry.view.boardContentGeneration
+            if let seen = observedBoardContentGenerations[id], seen.view == viewID {
+                if seen.generation != generation { changed = true }
+            } else if generation != 0 {
+                changed = true
+            }
+            observedBoardContentGenerations[id] = (viewID, generation)
+        }
+        if changed {
+            boardMutationGeneration &+= 1
+        }
+        return boardMutationGeneration
+    }
+
+    /// `true` while board strokes/fills/scenes changed since the last CONFIRMED `.wb` write.
+    var hasUnsavedBoardChanges: Bool {
+        syncBoardMutationGeneration() != persistedBoardGeneration
+    }
+
+    private var hasBoardContentToSave: Bool {
+        hasBoardStrokes || !state.boardScenes.isEmpty
+    }
+
+    private func makeWhiteboardSnapshot() -> WhiteboardWBExporter.WBSnapshot? {
+        let strokes = collectBoardStrokes()
+        let fills = collectBoardFills()
+        let scenes = state.boardScenes
+        guard !strokes.isEmpty || !fills.isEmpty || !scenes.isEmpty else { return nil }
+        let exportMode: BoardMode = (state.boardMode == .transparent) ? state.preferredBoardStyle : state.boardMode
+        return WhiteboardWBExporter.makeSnapshot(
+            strokes: strokes,
+            fills: fills,
+            boardMode: exportMode,
+            palette: state.palette(for: exportMode),
+            scenes: scenes
+        )
+    }
+
     func scheduleWhiteboardAutoSave() {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        guard state.whiteboardAutoSaveEnabled, boardDirty, (hasBoardStrokes || !state.boardScenes.isEmpty) else { return }
+        guard state.whiteboardAutoSaveEnabled, hasUnsavedBoardChanges, hasBoardContentToSave else { return }
 
         pendingWhiteboardAutoSave?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1702,42 +1961,36 @@ final class OverlayWindowManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
-    private func performAsyncWhiteboardAutoSave() {
+    /// Writes the current board to the session `.wb` file on `autoSaveQueue`. The board is marked persisted
+    /// ONLY after the write is confirmed, and only up to the generation that was actually written.
+    func performAsyncWhiteboardAutoSave() {
         pendingWhiteboardAutoSave = nil
-        guard state.whiteboardAutoSaveEnabled, boardDirty else { return }
+        guard state.whiteboardAutoSaveEnabled else { return }
+        let generation = syncBoardMutationGeneration()
+        guard generation != persistedBoardGeneration else { return }
 
-        let strokes = collectBoardStrokes()
-        let fills = collectBoardFills()
-        let scenes = state.boardScenes
-        guard !strokes.isEmpty || !fills.isEmpty || !scenes.isEmpty else {
-            boardDirty = false
+        guard let snapshot = makeWhiteboardSnapshot() else {
+            if !hasBoardContentToSave {
+                persistedBoardGeneration = generation
+            }
             return
         }
-
-        let exportMode: BoardMode = (state.boardMode == .transparent) ? state.preferredBoardStyle : state.boardMode
-        let palette = state.palette(for: exportMode)
-        guard let snapshot = WhiteboardWBExporter.makeSnapshot(
-            strokes: strokes,
-            fills: fills,
-            boardMode: exportMode,
-            palette: palette,
-            scenes: scenes
-        ) else { return }
 
         let fileName = currentWhiteboardSessionFileName ?? WhiteboardWBExporter.defaultFileName()
         currentWhiteboardSessionFileName = fileName
         let fileURL = state.resolvedWhiteboardSaveDirectoryURL.appendingPathComponent(fileName)
-        boardDirty = false
+        let writer = whiteboardSnapshotWriter
 
         autoSaveQueue.async { [weak self] in
-            let ok = WhiteboardWBExporter.writeWBFile(snapshot: snapshot, to: fileURL)
+            let ok = writer(snapshot, fileURL)
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.currentWhiteboardSessionFileName == fileName else { return }
                     if ok {
                         self.hasPersistedCurrentWhiteboardSession = true
+                        self.persistedBoardGeneration = max(self.persistedBoardGeneration, generation)
                     } else {
-                        self.boardDirty = true
+                        DiagnosticLogger.shared.log("whiteboard", "autoSaveFailed", details: "file=\(fileName)")
                     }
                 }
             }
@@ -1750,22 +2003,24 @@ final class OverlayWindowManager {
         pendingWhiteboardAutoSave = nil
 
         // Drain any in-flight background write so disk state is consistent before returning or rotating.
+        // Its main-thread completion may not have run yet, so `persistedBoardGeneration` can only lag
+        // (never lead) — a lag merely causes a redundant synchronous rewrite below, never a skipped one.
         autoSaveQueue.sync {}
+        let generation = syncBoardMutationGeneration()
 
         guard state.whiteboardAutoSaveEnabled else {
             if rotateSession {
                 currentWhiteboardSessionFileName = nil
                 hasPersistedCurrentWhiteboardSession = false
-                boardDirty = false
+                persistedBoardGeneration = generation
             }
             return nil
         }
 
-        let strokes = collectBoardStrokes()
-        let fills = collectBoardFills()
-        let scenes = state.boardScenes
-        guard !strokes.isEmpty || !fills.isEmpty || !scenes.isEmpty else {
-            boardDirty = false
+        guard let snapshot = makeWhiteboardSnapshot() else {
+            if !hasBoardContentToSave {
+                persistedBoardGeneration = generation
+            }
             if rotateSession {
                 currentWhiteboardSessionFileName = nil
                 hasPersistedCurrentWhiteboardSession = false
@@ -1778,12 +2033,13 @@ final class OverlayWindowManager {
         let fileURL = state.resolvedWhiteboardSaveDirectoryURL.appendingPathComponent(fileName)
 
         let ok: Bool
-        if !boardDirty && hasPersistedCurrentWhiteboardSession && FileManager.default.fileExists(atPath: fileURL.path) {
+        if generation == persistedBoardGeneration && hasPersistedCurrentWhiteboardSession
+            && FileManager.default.fileExists(atPath: fileURL.path) {
             ok = true
         } else {
-            ok = WhiteboardWBExporter.writeWBFile(strokes: strokes, fills: fills, scenes: scenes, to: fileURL)
+            ok = whiteboardSnapshotWriter(snapshot, fileURL)
             if ok {
-                boardDirty = false
+                persistedBoardGeneration = generation
                 hasPersistedCurrentWhiteboardSession = true
             }
         }
@@ -1834,9 +2090,6 @@ final class OverlayWindowManager {
             anyUndoable.undo()
             performed = true
         }
-        if performed && state.boardMode != .transparent {
-            boardDirty = true
-        }
         refreshHistoryState(scheduleAutoSave: performed)
     }
 
@@ -1848,9 +2101,6 @@ final class OverlayWindowManager {
         } else if let anyRedoable = canvasPanels.values.first(where: { $0.view.canRedo })?.view {
             anyRedoable.redo()
             performed = true
-        }
-        if performed && state.boardMode != .transparent {
-            boardDirty = true
         }
         refreshHistoryState(scheduleAutoSave: performed)
     }
@@ -1876,7 +2126,9 @@ final class OverlayWindowManager {
         if state.canUndo != canUndo { state.canUndo = canUndo }
         if state.canRedo != canRedo { state.canRedo = canRedo }
 
-        if scheduleAutoSave && boardDirty && (hasBoardStrokes || !state.boardScenes.isEmpty) {
+        // Always fold canvas generations in so board mutations are never missed (H5).
+        let hasUnsaved = hasUnsavedBoardChanges
+        if scheduleAutoSave && hasUnsaved && (hasBoardStrokes || !state.boardScenes.isEmpty) {
             scheduleWhiteboardAutoSave()
         }
     }
@@ -1997,9 +2249,6 @@ final class OverlayWindowManager {
         if event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete) {
             guard !event.isARepeat else { return true }
             if let active = activeCanvasView(), active.deleteSelectedStrokes() {
-                if state.boardMode != .transparent {
-                    boardDirty = true
-                }
                 refreshHistoryState(scheduleAutoSave: true)
                 return true
             }
@@ -2013,13 +2262,18 @@ final class OverlayWindowManager {
             return true
         }
 
-        if event.keyCode == UInt16(kVK_ANSI_Equal) || event.keyCode == UInt16(kVK_ANSI_KeypadPlus) {
-            state.increasePenWidth()
-            return true
-        }
-        if event.keyCode == UInt16(kVK_ANSI_Minus) || event.keyCode == UInt16(kVK_ANSI_KeypadMinus) {
-            state.decreasePenWidth()
-            return true
+        // L7: only plain / Shift-modified `-` `=` adjust pen width; ⌃/⌥ chords must fall through
+        // (`.numericPad` / `.function` are hardware flags on keypad keys, not user modifiers).
+        let userModifiers = flags.subtracting([.numericPad, .function, .capsLock])
+        if userModifiers.isEmpty || userModifiers == .shift {
+            if event.keyCode == UInt16(kVK_ANSI_Equal) || event.keyCode == UInt16(kVK_ANSI_KeypadPlus) {
+                state.increasePenWidth()
+                return true
+            }
+            if event.keyCode == UInt16(kVK_ANSI_Minus) || event.keyCode == UInt16(kVK_ANSI_KeypadMinus) {
+                state.decreasePenWidth()
+                return true
+            }
         }
 
         guard flags.isEmpty || flags == .shift,

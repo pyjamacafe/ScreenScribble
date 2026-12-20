@@ -6,6 +6,12 @@ import SwiftUI
 /// SwiftUI layout work during 120Hz canvas drawing.
 final class ToolbarPanel: NSPanel {
     private var hasPositionedInitially = false
+    /// L5: horizontal center the user chose (initial bottom-center placement or a manual drag). Drawer
+    /// open/close resizes anchor on THIS center — the clamped on-screen center of a wide drawer near a
+    /// screen edge is never written back, so closing the drawer returns the capsule to where it was.
+    private(set) var preferredHorizontalCenter: CGFloat?
+    private var isApplyingProgrammaticFrame = false
+    private var moveObserver: NSObjectProtocol?
 
     init(state: SessionState) {
         super.init(
@@ -15,7 +21,7 @@ final class ToolbarPanel: NSPanel {
             defer: false
         )
 
-        level = CanvasPanel.floatingOverlayLevel
+        level = CanvasPanel.presenterChromeLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
@@ -30,6 +36,34 @@ final class ToolbarPanel: NSPanel {
         }
         let hosting = NSHostingView(rootView: rootView)
         contentView = hosting
+
+        moveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: self,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWindowDidMove()
+            }
+        }
+    }
+
+    isolated deinit {
+        if let moveObserver {
+            NotificationCenter.default.removeObserver(moveObserver)
+        }
+    }
+
+    /// Records the user's drag target (window-background drags) as the preferred center.
+    private func handleWindowDidMove() {
+        guard !isApplyingProgrammaticFrame, hasPositionedInitially else { return }
+        preferredHorizontalCenter = frame.midX
+    }
+
+    private func applyFrame(_ rect: NSRect, display: Bool) {
+        isApplyingProgrammaticFrame = true
+        setFrame(rect, display: display)
+        isApplyingProgrammaticFrame = false
     }
 
     override var canBecomeKey: Bool { false }
@@ -48,15 +82,35 @@ final class ToolbarPanel: NSPanel {
             height: height
         )
         hasPositionedInitially = true
-        setFrame(Self.clampedFrame(candidate, within: visible), display: true)
+        preferredHorizontalCenter = visible.midX
+        applyFrame(Self.clampedFrame(candidate, within: visible), display: true)
     }
 
     func clampToVisibleFrame(fallbackScreen: NSScreen) {
         let visible = (screen ?? fallbackScreen).visibleFrame
         let clamped = Self.clampedFrame(frame, within: visible)
         if clamped != frame {
-            setFrame(clamped, display: true)
+            applyFrame(clamped, display: true)
         }
+    }
+
+    /// Frame for a content resize: bottom edge stays put, horizontally centered on `preferredCenterX`
+    /// (falling back to the current center), clamped into `visible`.
+    static func resizedFrame(
+        currentFrame: NSRect,
+        targetSize: CGSize,
+        preferredCenterX: CGFloat?,
+        visible: NSRect?
+    ) -> NSRect {
+        let centerX = preferredCenterX ?? currentFrame.midX
+        let candidate = NSRect(
+            x: round(centerX - targetSize.width * 0.5),
+            y: round(currentFrame.minY),
+            width: targetSize.width,
+            height: targetSize.height
+        )
+        guard let visible else { return candidate }
+        return clampedFrame(candidate, within: visible)
     }
 
     static func clampedFrame(_ candidate: NSRect, within visible: NSRect, inset: CGFloat = 8) -> NSRect {
@@ -92,19 +146,14 @@ final class ToolbarPanel: NSPanel {
         guard abs(frame.width - targetWidth) > 0.5 || abs(frame.height - targetHeight) > 0.5 else { return }
 
         if hasPositionedInitially {
-            let candidate = NSRect(
-                x: round(frame.midX - targetWidth * 0.5),
-                y: round(frame.minY),
-                width: targetWidth,
-                height: targetHeight
+            let target = Self.resizedFrame(
+                currentFrame: frame,
+                targetSize: CGSize(width: targetWidth, height: targetHeight),
+                preferredCenterX: preferredHorizontalCenter,
+                visible: (screen ?? NSScreen.main)?.visibleFrame
             )
-            let target: NSRect
-            if let visible = (screen ?? NSScreen.main)?.visibleFrame {
-                target = Self.clampedFrame(candidate, within: visible)
-            } else {
-                target = candidate
-            }
-            setFrame(target, display: false)
+            // L5: `display: true` so the resized glass capsule redraws in the same pass (no stale frame).
+            applyFrame(target, display: true)
         } else {
             setContentSize(NSSize(width: targetWidth, height: targetHeight))
         }

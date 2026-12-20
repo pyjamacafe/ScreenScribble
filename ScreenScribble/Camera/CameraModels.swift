@@ -322,7 +322,15 @@ struct CameraCaptionStyle: Codable, Hashable, Sendable {
     }
 
     func clamped() -> CameraCaptionStyle {
-        let boundedText = text.count > Self.maxTextLength ? String(text.prefix(Self.maxTextLength)) : text
+        let boundedText: String
+        if text.count > Self.maxTextLength {
+            let withoutLeadingWhitespace = text.drop(while: { $0.isWhitespace || $0.isNewline })
+            boundedText = withoutLeadingWhitespace.isEmpty
+                ? ""
+                : String(withoutLeadingWhitespace.prefix(Self.maxTextLength))
+        } else {
+            boundedText = text
+        }
         let safeSize = fontSize.isFinite ? fontSize : Self.defaultFontSize
         let clampedSize = min(max(round(safeSize), Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
         return CameraCaptionStyle(
@@ -465,9 +473,12 @@ struct CameraCaptionStyle: Codable, Hashable, Sendable {
     }
 
     func measuredLayout(forVideoWidth videoWidth: CGFloat, edgeStyle: CameraEdgeStyle) -> CameraCaptionLayout {
-        guard hasVisibleText, videoWidth.isFinite, videoWidth > 0 else { return .empty }
+        guard videoWidth.isFinite, videoWidth > 0 else { return .empty }
         let clampedSelf = clamped()
-        let cacheKey = LayoutCacheKey(style: clampedSelf, videoWidth: videoWidth, edgeStyle: edgeStyle)
+        guard clampedSelf.hasVisibleText else { return .empty }
+        var cacheStyle = clampedSelf
+        cacheStyle.text = clampedSelf.trimmedText
+        let cacheKey = LayoutCacheKey(style: cacheStyle, videoWidth: videoWidth, edgeStyle: edgeStyle)
         if let cached = Self.layoutCache.withLock({ $0.get(cacheKey) }) {
             return cached
         }
@@ -477,6 +488,7 @@ struct CameraCaptionStyle: Codable, Hashable, Sendable {
             textColor: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98),
             resolvedFont: fontInfo
         )
+        guard attr.length > 0 else { return .empty }
         let (font, _, needsSyntheticItalic) = fontInfo
 
         let hPad = max(10, round(clampedSelf.fontSize * 0.65))
@@ -568,10 +580,31 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         return Self.cornerCycleOrder[(idx + 1) % Self.cornerCycleOrder.count]
     }
 
+    /// Scales `size` down proportionally when either dimension exceeds `visibleFrame` inset by `margin`,
+    /// preserving aspect ratio (e.g. portrait `9:16` @ `560×996 pt` on a `720p` display).
+    static func fittedSize(_ size: CGSize, in visibleFrame: NSRect, margin: CGFloat = 24) -> CGSize {
+        let maxW = max(80, visibleFrame.width - margin * 2)
+        let maxH = max(80, visibleFrame.height - margin * 2)
+        guard size.width > 0, size.height > 0 else {
+            return CGSize(
+                width: min(max(80, round(size.width)), maxW),
+                height: min(max(80, round(size.height)), maxH)
+            )
+        }
+        let scale = min(1.0, min(maxW / size.width, maxH / size.height))
+        let scaledW = round(size.width * scale)
+        let scaledH = round(size.height * scale)
+        return CGSize(
+            width: min(maxW, max(min(80, round(size.width)), scaledW)),
+            height: min(maxH, max(min(80, round(size.height)), scaledH))
+        )
+    }
+
     /// Returns the anchored frame inside `visibleFrame` with the given inset margin.
     func frame(for size: CGSize, in visibleFrame: NSRect, margin: CGFloat = 24) -> NSRect {
-        let clampedW = min(size.width, max(80, visibleFrame.width - margin * 2))
-        let clampedH = min(size.height, max(80, visibleFrame.height - margin * 2))
+        let fitted = Self.fittedSize(size, in: visibleFrame, margin: margin)
+        let clampedW = fitted.width
+        let clampedH = fitted.height
 
         let x: CGFloat
         let y: CGFloat
@@ -610,10 +643,11 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         snapThreshold: CGFloat = 44,
         margin: CGFloat = 24
     ) -> (frame: NSRect, snappedPosition: CameraSmartPosition?) {
+        let fitted = Self.fittedSize(size, in: visibleFrame, margin: margin)
         let minX = visibleFrame.minX + 8
-        let maxX = max(minX, visibleFrame.maxX - size.width - 8)
+        let maxX = max(minX, visibleFrame.maxX - fitted.width - 8)
         let minY = visibleFrame.minY + 8
-        let maxY = max(minY, visibleFrame.maxY - size.height - 8)
+        let maxY = max(minY, visibleFrame.maxY - fitted.height - 8)
 
         let clampedOrigin = NSPoint(
             x: round(min(max(proposedOrigin.x, minX), maxX)),
@@ -625,7 +659,7 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         var bestDistance = CGFloat.greatestFiniteMagnitude
 
         for preset in Self.allCases {
-            let candidate = preset.frame(for: size, in: visibleFrame, margin: margin)
+            let candidate = preset.frame(for: fitted, in: visibleFrame, margin: margin)
             let distance = hypot(clampedOrigin.x - candidate.origin.x, clampedOrigin.y - candidate.origin.y)
             if distance <= snapThreshold && distance < bestDistance {
                 bestDistance = distance
@@ -639,7 +673,7 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         }
 
         return (
-            NSRect(origin: clampedOrigin, size: CGSize(width: round(size.width), height: round(size.height))),
+            NSRect(origin: clampedOrigin, size: fitted),
             nil
         )
     }
@@ -667,13 +701,14 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         releaseThreshold: CGFloat = 46,
         margin: CGFloat = 24
     ) -> (origin: NSPoint, latchedPosition: CameraSmartPosition?) {
+        let fitted = Self.fittedSize(size, in: visibleFrame, margin: margin)
         // Never trap the camera against a preset when the user is pushing it past an outer edge to tuck
-        if rawOrigin.x < visibleFrame.minX || rawOrigin.x + size.width > visibleFrame.maxX {
+        if rawOrigin.x < visibleFrame.minX || rawOrigin.x + fitted.width > visibleFrame.maxX {
             return (NSPoint(x: round(rawOrigin.x), y: round(rawOrigin.y)), nil)
         }
 
         if let current = currentLatchedPosition {
-            let candidate = current.frame(for: size, in: visibleFrame, margin: margin)
+            let candidate = current.frame(for: fitted, in: visibleFrame, margin: margin)
             let distance = hypot(rawOrigin.x - candidate.origin.x, rawOrigin.y - candidate.origin.y)
             if distance <= releaseThreshold {
                 return (candidate.origin, current)
@@ -685,7 +720,7 @@ enum CameraSmartPosition: String, CaseIterable, Identifiable, Codable, Sendable 
         var bestDistance = CGFloat.greatestFiniteMagnitude
 
         for preset in Self.allCases {
-            let candidate = preset.frame(for: size, in: visibleFrame, margin: margin)
+            let candidate = preset.frame(for: fitted, in: visibleFrame, margin: margin)
             let distance = hypot(rawOrigin.x - candidate.origin.x, rawOrigin.y - candidate.origin.y)
             if distance <= latchThreshold && distance < bestDistance {
                 bestDistance = distance
@@ -749,31 +784,33 @@ enum CameraTuckEdge: String, Codable, Equatable, Sendable {
     }
 
     func tuckedFrame(for size: CGSize, currentY: CGFloat, in visibleFrame: NSRect) -> NSRect {
+        let fitted = CameraSmartPosition.fittedSize(size, in: visibleFrame)
         let minY = visibleFrame.minY + 8
-        let maxY = max(minY, visibleFrame.maxY - size.height - 8)
+        let maxY = max(minY, visibleFrame.maxY - fitted.height - 8)
         let clampedY = round(min(max(currentY, minY), maxY))
         let x: CGFloat
         switch self {
         case .left:
-            x = round(visibleFrame.minX - size.width + Self.handlePeekWidth)
+            x = round(visibleFrame.minX - fitted.width + Self.handlePeekWidth)
         case .right:
             x = round(visibleFrame.maxX - Self.handlePeekWidth)
         }
-        return NSRect(x: x, y: clampedY, width: round(size.width), height: round(size.height))
+        return NSRect(x: x, y: clampedY, width: fitted.width, height: fitted.height)
     }
 
     func untuckedFrame(for size: CGSize, currentY: CGFloat, in visibleFrame: NSRect, margin: CGFloat = 24) -> NSRect {
+        let fitted = CameraSmartPosition.fittedSize(size, in: visibleFrame, margin: margin)
         let minY = visibleFrame.minY + margin
-        let maxY = max(minY, visibleFrame.maxY - size.height - margin)
+        let maxY = max(minY, visibleFrame.maxY - fitted.height - margin)
         let clampedY = round(min(max(currentY, minY), maxY))
         let x: CGFloat
         switch self {
         case .left:
             x = round(visibleFrame.minX + margin)
         case .right:
-            x = round(visibleFrame.maxX - size.width - margin)
+            x = round(visibleFrame.maxX - fitted.width - margin)
         }
-        return NSRect(x: x, y: clampedY, width: round(size.width), height: round(size.height))
+        return NSRect(x: x, y: clampedY, width: fitted.width, height: fitted.height)
     }
 
     /// Picks the nearest horizontal edge (`.left` or `.right`) of `visibleFrame` for `frame`,

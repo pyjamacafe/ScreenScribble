@@ -99,6 +99,7 @@ struct SettingsView: View {
     @Bindable var navigation: SettingsNavigationState
     var onPresentPermissionWizard: ((PermissionWizardMode) -> Void)?
     var onResetAllSettings: (() -> Void)?
+    var onRestartApp: (() -> Void)?
 
     init(
         state: SessionState,
@@ -111,7 +112,8 @@ struct SettingsView: View {
         permissionsManager: PermissionsManager,
         navigation: SettingsNavigationState? = nil,
         onPresentPermissionWizard: ((PermissionWizardMode) -> Void)? = nil,
-        onResetAllSettings: (() -> Void)? = nil
+        onResetAllSettings: (() -> Void)? = nil,
+        onRestartApp: (() -> Void)? = nil
     ) {
         self.state = state
         self.updateManager = updateManager
@@ -124,6 +126,7 @@ struct SettingsView: View {
         self.navigation = navigation ?? SettingsNavigationState()
         self.onPresentPermissionWizard = onPresentPermissionWizard
         self.onResetAllSettings = onResetAllSettings
+        self.onRestartApp = onRestartApp
     }
 
     private var selectedTab: SettingsTab {
@@ -176,8 +179,8 @@ struct SettingsView: View {
 
             Spacer(minLength: 8)
 
-            // Bottom update action & version footer
-            sidebarFooter
+            // Bottom update action & version footer (isolated subview so download ticks never redraw detailPane)
+            SettingsSidebarFooterView(updateManager: updateManager)
         }
         .frame(width: 196)
         .frame(maxHeight: .infinity)
@@ -206,7 +209,7 @@ struct SettingsView: View {
     private func sidebarBadgeColor(for tab: SettingsTab) -> Color? {
         switch tab {
         case .about:
-            return updateManager.availableRelease != nil ? .accentColor : nil
+            return updateManager.hasAvailableUpdate ? .accentColor : nil
         case .utilities:
             return keyboardCleaningManager.isActive ? .orange : nil
         case .permissions:
@@ -216,7 +219,83 @@ struct SettingsView: View {
         }
     }
 
-    private var sidebarFooter: some View {
+    private var detailPane: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 9) {
+                    SettingsIconBadge(symbol: selectedTab.symbolName, color: .accentColor)
+                    Text(selectedTab.title)
+                        .font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                }
+
+                Text(selectedTab.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            Group {
+                switch selectedTab {
+                case .general:
+                    GeneralSettingsPane(state: state, virtualDisplayManager: virtualDisplayManager)
+                case .annotations:
+                    AnnotationsSettingsPane(state: state)
+                case .whiteboard:
+                    WhiteboardSettingsPane(state: state)
+                case .keystrokes:
+                    KeystrokesSettingsPane(
+                        state: state,
+                        keystrokeMonitor: keystrokeMonitor,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
+                case .camera:
+                    CameraSettingsPane(
+                        state: state,
+                        cameraCaptureManager: cameraCaptureManager,
+                        permissionsManager: permissionsManager,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
+                case .recording:
+                    RecordingSettingsPane(
+                        state: state,
+                        recordingManager: recordingManager,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
+                case .utilities:
+                    UtilitiesSettingsPane(
+                        keyboardCleaningManager: keyboardCleaningManager,
+                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
+                    )
+                case .permissions:
+                    PermissionsSettingsPane(
+                        state: state,
+                        permissionsManager: permissionsManager,
+                        onPresentPermissionWizard: onPresentPermissionWizard,
+                        onResetAllSettings: onResetAllSettings,
+                        onRestartApp: onRestartApp
+                    )
+                case .shortcuts:
+                    ShortcutsSettingsPane(state: state)
+                case .about:
+                    AboutSettingsPane(updateManager: updateManager)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct SettingsSidebarFooterView: View {
+    @Bindable var updateManager: UpdateManager
+
+    var body: some View {
         VStack(spacing: 8) {
             Divider()
                 .opacity(0.45)
@@ -346,76 +425,6 @@ struct SettingsView: View {
                 .monospacedDigit()
                 .frame(maxWidth: .infinity)
         }
-    }
-
-    private var detailPane: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 9) {
-                    SettingsIconBadge(symbol: selectedTab.symbolName, color: .accentColor)
-                    Text(selectedTab.title)
-                        .font(.system(size: 16, weight: .semibold))
-                    Spacer()
-                }
-
-                Text(selectedTab.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 6)
-            .padding(.bottom, 12)
-
-            Divider()
-
-            Group {
-                switch selectedTab {
-                case .general:
-                    GeneralSettingsPane(state: state, virtualDisplayManager: virtualDisplayManager)
-                case .annotations:
-                    AnnotationsSettingsPane(state: state)
-                case .whiteboard:
-                    WhiteboardSettingsPane(state: state)
-                case .keystrokes:
-                    KeystrokesSettingsPane(
-                        state: state,
-                        keystrokeMonitor: keystrokeMonitor,
-                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
-                    )
-                case .camera:
-                    CameraSettingsPane(
-                        state: state,
-                        cameraCaptureManager: cameraCaptureManager,
-                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
-                    )
-                case .recording:
-                    RecordingSettingsPane(
-                        state: state,
-                        recordingManager: recordingManager,
-                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
-                    )
-                case .utilities:
-                    UtilitiesSettingsPane(
-                        keyboardCleaningManager: keyboardCleaningManager,
-                        onOpenPermissionsTab: { navigation.selectedTab = .permissions }
-                    )
-                case .permissions:
-                    PermissionsSettingsPane(
-                        state: state,
-                        permissionsManager: permissionsManager,
-                        onPresentPermissionWizard: onPresentPermissionWizard,
-                        onResetAllSettings: onResetAllSettings
-                    )
-                case .shortcuts:
-                    ShortcutsSettingsPane(state: state)
-                case .about:
-                    AboutSettingsPane(updateManager: updateManager)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -980,6 +989,8 @@ private struct AnnotationsSettingsPane: View {
                             }
                             .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                             .help(color.title)
+                            .accessibilityLabel("Pen color: \(color.title)")
+                            .accessibilityAddTraits(state.penColor == color ? .isSelected : [])
                         }
                     }
                 }
@@ -1028,6 +1039,8 @@ private struct AnnotationsSettingsPane: View {
                     }
                     .buttonStyle(.plain)
                     .help("Click to cycle thickness: Fine → Medium → Bold")
+                    .accessibilityLabel("Stroke width")
+                    .accessibilityValue("\(state.penWidth.title), \(state.penWidth.displayPoints)")
                 }
             }
 
@@ -1115,6 +1128,8 @@ private struct AnnotationsSettingsPane: View {
                             }
                             .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                             .help(color.title)
+                            .accessibilityLabel("Sharpie glow color: \(color.title)")
+                            .accessibilityAddTraits(state.sharpieColor == color ? .isSelected : [])
                         }
                     }
                 }
@@ -1122,11 +1137,15 @@ private struct AnnotationsSettingsPane: View {
                 if !state.sharpiePersistent {
                     HStack {
                         SettingsRowLabel(title: "Fade Timeout", symbol: "timer", color: .orange)
-                        Slider(value: $state.sharpieFadeDuration, in: 0.4...3.0, step: 0.1)
-                        Text("\(state.sharpieFadeDuration, specifier: "%.1f")s")
+                        Slider(value: $state.sharpieFadeDuration, in: SessionState.sharpieFadeDurationRange, step: 0.05)
+                        Text(
+                            Int((state.sharpieFadeDuration * 100).rounded()) % 10 == 0
+                                ? String(format: "%.1fs", state.sharpieFadeDuration)
+                                : String(format: "%.2fs", state.sharpieFadeDuration)
+                        )
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .trailing)
+                            .frame(width: 48, alignment: .trailing)
                     }
                 }
             }
@@ -1150,7 +1169,7 @@ private struct AnnotationsSettingsPane: View {
 
                 HStack {
                     SettingsRowLabel(title: "Dim Outside", symbol: "sun.min", color: .secondary)
-                    Slider(value: $state.focusDimOpacity, in: 0.25...0.85, step: 0.05)
+                    Slider(value: $state.focusDimOpacity, in: SessionState.focusDimOpacityRange, step: 0.05)
                     Text("\(Int(state.focusDimOpacity * 100))%")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -1200,7 +1219,7 @@ final class SettingsColorPanelCoordinator {
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
         }
-        detach(closePanel: false)
+        detach(closePanel: true)
     }
 
     nonisolated static func centeredPanelOrigin(
@@ -1436,6 +1455,9 @@ private struct WhiteboardSettingsPane: View {
                                 }
                                 .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                                 .help("Edit \(entry.name)")
+                                .accessibilityLabel("\(isDarkTray ? "Dark" : "Light") board color \(index + 1): \(entry.name)")
+                                .accessibilityHint("Opens color picker")
+                                .accessibilityAddTraits(isSelectedOrEditing ? .isSelected : [])
 
                                 if palette.count > 1 {
                                     Button {
@@ -1452,6 +1474,7 @@ private struct WhiteboardSettingsPane: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help("Remove color")
+                                    .accessibilityLabel("Remove \(entry.name)")
                                 }
                             }
                         }
@@ -1469,6 +1492,7 @@ private struct WhiteboardSettingsPane: View {
                             .buttonStyle(.plain)
                             .frame(width: 28, height: 32)
                             .help("Add custom color to \(isDarkTray ? "Blackboard" : "Whiteboard") palette")
+                            .accessibilityLabel("Add custom color to \(isDarkTray ? "Blackboard" : "Whiteboard") palette")
                         }
                     }
                     .padding(.horizontal, 10)
@@ -2075,6 +2099,7 @@ private struct CameraCaptionPillPreview: NSViewRepresentable {
 private struct CameraSettingsPane: View {
     @Bindable var state: SessionState
     @Bindable var cameraCaptureManager: CameraCaptureManager
+    @Bindable var permissionsManager: PermissionsManager
     var onOpenPermissionsTab: () -> Void = {}
 
     @State private var activeSubTab: CameraPaneTab = .overview
@@ -2125,6 +2150,7 @@ private struct CameraSettingsPane: View {
                     CameraOverviewSectionsView(
                         state: state,
                         cameraCaptureManager: cameraCaptureManager,
+                        permissionsManager: permissionsManager,
                         onOpenPermissionsTab: onOpenPermissionsTab,
                         onConfigureCamera: { cameraID in
                             state.editingCameraID = cameraID
@@ -2244,6 +2270,7 @@ private struct CameraTabStripView: View {
 private struct CameraOverviewSectionsView: View {
     @Bindable var state: SessionState
     @Bindable var cameraCaptureManager: CameraCaptureManager
+    @Bindable var permissionsManager: PermissionsManager
     let onOpenPermissionsTab: () -> Void
     let onConfigureCamera: (String) -> Void
     let onDisconnectCamera: (String) -> Void
@@ -2318,7 +2345,8 @@ private struct CameraOverviewSectionsView: View {
                     } else {
                         Button("Grant Access") {
                             Task {
-                                _ = await cameraCaptureManager.requestAccessIfNeeded()
+                                let granted = await cameraCaptureManager.requestAccessIfNeeded()
+                                permissionsManager.recordExternalPermissionCheck(for: .camera, granted: granted)
                             }
                         }
                         .buttonStyle(.bordered)
@@ -3733,6 +3761,7 @@ private struct PermissionsSettingsPane: View {
     @Bindable var permissionsManager: PermissionsManager
     var onPresentPermissionWizard: ((PermissionWizardMode) -> Void)?
     var onResetAllSettings: (() -> Void)?
+    var onRestartApp: (() -> Void)?
 
     @State private var resettingKind: AppPermissionKind?
     @State private var didCopyAllCommand = false
@@ -3845,7 +3874,11 @@ private struct PermissionsSettingsPane: View {
 
                     Button("Restart App") {
                         state.flushPendingPersistence()
-                        AppRelauncher.relaunch()
+                        if let onRestartApp {
+                            onRestartApp()
+                        } else {
+                            AppRelauncher.relaunch()
+                        }
                     }
                     .buttonStyle(.bordered)
                 }
@@ -4177,6 +4210,7 @@ private struct ShortcutsSettingsPane: View {
                 ),
                 defaultShortcut: action.defaultShortcut,
                 requiresModifier: action.requiresModifier,
+                actionTitle: action.title,
                 onSuspendGlobalHotkeys: { state.onSuspendGlobalHotkeys?($0) }
             )
         }

@@ -832,6 +832,8 @@ enum FillOverlapMode: String, CaseIterable, Identifiable, Sendable {
 @Observable
 final class SessionState {
     static let focusRadiusRange: ClosedRange<CGFloat> = 40...500
+    static let sharpieFadeDurationRange: ClosedRange<Double> = 0.35...3.0
+    static let focusDimOpacityRange: ClosedRange<Double> = 0.20...0.90
     static let fillOpacityPresets: [Double] = [0.25, 0.50, 0.75, 1.0]
 
     private enum DefaultsKey {
@@ -921,7 +923,7 @@ final class SessionState {
         return ids.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let shouldDebouncePersistence: Bool
     @ObservationIgnored private var pendingWrites: [String: @MainActor () -> Void] = [:]
     @ObservationIgnored private var pendingPersistenceTask: Task<Void, Never>?
@@ -944,6 +946,12 @@ final class SessionState {
     var boardMode: BoardMode = .transparent {
         didSet {
             guard boardMode != oldValue else { return }
+            if boardMode != .transparent {
+                let maxIdx = max(0, palette(for: boardMode).count - 1)
+                if selectedBoardPaletteIndex > maxIdx {
+                    selectedBoardPaletteIndex = maxIdx
+                }
+            }
         }
     }
     var canUndo: Bool = false
@@ -976,8 +984,11 @@ final class SessionState {
                 return
             }
             guard lightBoardPalette != oldValue else { return }
-            if boardMode != .blackboard && selectedBoardPaletteIndex >= lightBoardPalette.count {
-                selectedBoardPaletteIndex = max(0, lightBoardPalette.count - 1)
+            let maxLightClamp = (boardMode == .transparent)
+                ? max(lightBoardPalette.count, darkBoardPalette.count)
+                : lightBoardPalette.count
+            if boardMode != .blackboard && selectedBoardPaletteIndex >= maxLightClamp {
+                selectedBoardPaletteIndex = max(0, maxLightClamp - 1)
             }
             let snapshot = lightBoardPalette
             let defaults = self.defaults
@@ -1000,8 +1011,11 @@ final class SessionState {
                 return
             }
             guard darkBoardPalette != oldValue else { return }
-            if boardMode == .blackboard && selectedBoardPaletteIndex >= darkBoardPalette.count {
-                selectedBoardPaletteIndex = max(0, darkBoardPalette.count - 1)
+            let maxDarkClamp = (boardMode == .transparent)
+                ? max(lightBoardPalette.count, darkBoardPalette.count)
+                : darkBoardPalette.count
+            if boardMode != .whiteboard && selectedBoardPaletteIndex >= maxDarkClamp {
+                selectedBoardPaletteIndex = max(0, maxDarkClamp - 1)
             }
             let snapshot = darkBoardPalette
             let defaults = self.defaults
@@ -1036,8 +1050,10 @@ final class SessionState {
 
     var selectedBoardPaletteIndex: Int {
         didSet {
-            let activePalette = boardPalette
-            let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, activePalette.count - 1))
+            let maxPaletteCount = (boardMode == .transparent)
+                ? max(lightBoardPalette.count, darkBoardPalette.count)
+                : palette(for: boardMode).count
+            let clamped = min(max(selectedBoardPaletteIndex, 0), max(0, maxPaletteCount - 1))
             if clamped != selectedBoardPaletteIndex { selectedBoardPaletteIndex = clamped; return }
             guard selectedBoardPaletteIndex != oldValue else { return }
             persist(selectedBoardPaletteIndex, forKey: DefaultsKey.selectedBoardPaletteIndex)
@@ -1144,8 +1160,8 @@ final class SessionState {
     var sharpieFadeDuration: Double {
         didSet {
             guard sharpieFadeDuration != oldValue else { return }
-            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0.35...3.0, fallback: 1.0) : 1.0
-            let clamped = Self.clampFinite(sharpieFadeDuration, to: 0.35...3.0, fallback: fallback)
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: Self.sharpieFadeDurationRange, fallback: 1.0) : 1.0
+            let clamped = Self.clampFinite(sharpieFadeDuration, to: Self.sharpieFadeDurationRange, fallback: fallback)
             if clamped != sharpieFadeDuration { sharpieFadeDuration = clamped; return }
             let value = sharpieFadeDuration
             let defaults = self.defaults
@@ -1178,8 +1194,8 @@ final class SessionState {
     var focusDimOpacity: Double {
         didSet {
             guard focusDimOpacity != oldValue else { return }
-            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: 0.20...0.90, fallback: 0.62) : 0.62
-            let clamped = Self.clampFinite(focusDimOpacity, to: 0.20...0.90, fallback: fallback)
+            let fallback = oldValue.isFinite ? Self.clampFinite(oldValue, to: Self.focusDimOpacityRange, fallback: 0.62) : 0.62
+            let clamped = Self.clampFinite(focusDimOpacity, to: Self.focusDimOpacityRange, fallback: fallback)
             if clamped != focusDimOpacity { focusDimOpacity = clamped; return }
             let value = focusDimOpacity
             let defaults = self.defaults
@@ -1765,7 +1781,8 @@ final class SessionState {
         self.darkBoardPalette = loadedDarkPalette
 
         let savedPaletteIdx = defaults.integer(forKey: DefaultsKey.selectedBoardPaletteIndex)
-        self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, loadedLightPalette.count - 1))
+        let maxLoadedPaletteCount = max(loadedLightPalette.count, loadedDarkPalette.count)
+        self.selectedBoardPaletteIndex = min(max(savedPaletteIdx, 0), max(0, maxLoadedPaletteCount - 1))
         self.penWidth = defaults.string(forKey: DefaultsKey.penWidth).flatMap(PenWidth.init(rawValue:)) ?? .medium
         let savedFillOpacity = defaults.double(forKey: DefaultsKey.fillOpacity)
         self.fillOpacity = (savedFillOpacity.isFinite && savedFillOpacity > 0)
@@ -1788,7 +1805,7 @@ final class SessionState {
 
         let savedFade = defaults.double(forKey: DefaultsKey.sharpieFadeDuration)
         self.sharpieFadeDuration = (savedFade.isFinite && savedFade > 0)
-            ? Self.clampFinite(savedFade, to: 0.35...3.0, fallback: 1.0)
+            ? Self.clampFinite(savedFade, to: Self.sharpieFadeDurationRange, fallback: 1.0)
             : 1.0
 
         let savedRadius = defaults.double(forKey: DefaultsKey.focusRadius)
@@ -1798,7 +1815,7 @@ final class SessionState {
 
         let savedDim = defaults.double(forKey: DefaultsKey.focusDimOpacity)
         self.focusDimOpacity = (savedDim.isFinite && savedDim > 0)
-            ? Self.clampFinite(savedDim, to: 0.20...0.90, fallback: 0.62)
+            ? Self.clampFinite(savedDim, to: Self.focusDimOpacityRange, fallback: 0.62)
             : 0.62
         self.autoClearOnHide = defaults.bool(forKey: DefaultsKey.autoClearOnHide)
         self.pencilOnlyMode = defaults.bool(forKey: DefaultsKey.pencilOnlyMode)
@@ -2143,6 +2160,7 @@ final class SessionState {
         let previousDiagnosticLogging = diagnosticLoggingEnabled
         let previousAppEnabled = isAppEnabled
         let previousBoardPattern = boardPattern
+        let previousBoardMode = boardMode
         let previousShortcuts = shortcuts
 
         isResettingDefaults = true
@@ -2228,7 +2246,14 @@ final class SessionState {
             onAppEnabledChanged?(isAppEnabled)
         }
         notifyChangedGlobalHotkeys(from: previousShortcuts, to: shortcuts)
-        if boardPattern != previousBoardPattern {
+        refreshSystemAppearance(applyIfBoardActive: false)
+        if boardMode != .transparent {
+            let resolvedBoard = preferredBoardStyle
+            if boardMode != resolvedBoard {
+                boardMode = resolvedBoard
+            }
+        }
+        if boardPattern != previousBoardPattern || boardMode != previousBoardMode {
             onToolOrBoardChanged?()
         }
         onCameraConfigChanged?()
@@ -2422,7 +2447,7 @@ final class SessionState {
             let label = name ?? "Color \(darkBoardPalette.count + 1)"
             let entry = BoardPaletteColor.fromSwiftUIColor(color, name: label)
             darkBoardPalette.append(entry)
-            if boardMode == .blackboard {
+            if boardMode == .blackboard || (boardMode == .transparent && mode == .blackboard) {
                 selectedBoardPaletteIndex = darkBoardPalette.count - 1
             }
         } else {
@@ -2430,7 +2455,7 @@ final class SessionState {
             let label = name ?? "Color \(lightBoardPalette.count + 1)"
             let entry = BoardPaletteColor.fromSwiftUIColor(color, name: label)
             lightBoardPalette.append(entry)
-            if boardMode != .blackboard {
+            if boardMode == .whiteboard || (boardMode == .transparent && mode != .blackboard) {
                 selectedBoardPaletteIndex = lightBoardPalette.count - 1
             }
         }
@@ -2441,13 +2466,13 @@ final class SessionState {
         if targetMode == .blackboard {
             guard darkBoardPalette.count > 1, darkBoardPalette.indices.contains(index) else { return }
             darkBoardPalette.remove(at: index)
-            if boardMode == .blackboard && selectedBoardPaletteIndex >= darkBoardPalette.count {
+            if (boardMode == .blackboard || (boardMode == .transparent && mode == .blackboard)) && selectedBoardPaletteIndex >= darkBoardPalette.count {
                 selectedBoardPaletteIndex = darkBoardPalette.count - 1
             }
         } else {
             guard lightBoardPalette.count > 1, lightBoardPalette.indices.contains(index) else { return }
             lightBoardPalette.remove(at: index)
-            if boardMode != .blackboard && selectedBoardPaletteIndex >= lightBoardPalette.count {
+            if (boardMode == .whiteboard || (boardMode == .transparent && mode != .blackboard)) && selectedBoardPaletteIndex >= lightBoardPalette.count {
                 selectedBoardPaletteIndex = lightBoardPalette.count - 1
             }
         }
@@ -2457,12 +2482,12 @@ final class SessionState {
         let targetMode = mode ?? boardMode
         if targetMode == .blackboard {
             darkBoardPalette = BoardPaletteColor.defaultDarkPalette
-            if boardMode == .blackboard {
+            if boardMode == .blackboard || (boardMode == .transparent && mode == .blackboard) {
                 selectedBoardPaletteIndex = 0
             }
         } else {
             lightBoardPalette = BoardPaletteColor.defaultLightPalette
-            if boardMode != .blackboard {
+            if boardMode == .whiteboard || (boardMode == .transparent && mode != .blackboard) {
                 selectedBoardPaletteIndex = 0
             }
         }

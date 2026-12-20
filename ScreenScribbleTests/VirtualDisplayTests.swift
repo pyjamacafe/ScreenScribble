@@ -284,7 +284,11 @@ struct VirtualDisplayTests {
     }
 
     @Test @MainActor func `auto-hide menu bar and dock appear under Virtual Screen menu instead of Recording`() {
-        let controller = AppController()
+        let suiteName = "com.screenscribble.tests.vdmenu.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AppController(state: SessionState(defaults: defaults))
         let menuController = StatusBarMenuController(controller: controller)
         let menu = NSMenu()
         menuController.rebuildMenu(menu)
@@ -328,5 +332,163 @@ struct VirtualDisplayTests {
             onlineIDsProvider: { [] }
         )
         #expect(timedOut == false)
+    }
+
+    @Test func `C1 termination handler bridges 1-argument raw context pointer without ARC object retain`() {
+        let receivedAddress = OSAllocatedUnfairLock<UInt?>(initialState: nil)
+        // Non-object bit pattern that would immediately crash objc_retain / swift_unknownObjectRetain
+        // if bridged as an Objective-C object parameter.
+        let sentinel = UnsafeMutableRawPointer(bitPattern: 0xDEAD_BEE0)!
+
+        let handler: SSVirtualDisplayTerminationHandler = { context in
+            let addr = context.map { UInt(bitPattern: $0) }
+            receivedAddress.withLock { $0 = addr }
+        }
+        SSInvokeVirtualDisplayTerminationHandler(handler, sentinel)
+        #expect(receivedAddress.withLock { $0 } == UInt(bitPattern: sentinel))
+    }
+
+    @Test @MainActor func `H13 desktop chrome crash-recovery journal is persisted before mutation and restored on init`() throws {
+        let suiteName = "com.screenscribble.tests.vdjournal.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initialMenuBar = DesktopChromeMenuBarState(
+            isAutoHideEnabled: false,
+            hideMenuBarPreference: false,
+            visibleInFullscreenPreference: true
+        )
+
+        struct JournalSpyState: Sendable {
+            var dock: Bool
+            var menuBar: DesktopChromeMenuBarState
+            var journalObservedDuringMenuBarWrite: DesktopChromeRecoveryJournal?
+            var journalObservedDuringDockWrite: DesktopChromeRecoveryJournal?
+            var allowWrites: Bool = true
+        }
+
+        let box = OSAllocatedUnfairLock(initialState: JournalSpyState(dock: false, menuBar: initialMenuBar))
+        nonisolated(unsafe) let defaultsRef = defaults
+        let key = DesktopChromeAutoHideController.recoveryJournalDefaultsKey
+
+        let makeBackend: () -> DesktopChromeSystemBackend = {
+            DesktopChromeSystemBackend(
+                getDockAutoHide: { box.withLock { $0.dock } },
+                setDockAutoHide: { enabled in
+                    let currentJournal = defaultsRef.data(forKey: key).flatMap {
+                        try? JSONDecoder().decode(DesktopChromeRecoveryJournal.self, from: $0)
+                    }
+                    return box.withLock { st in
+                        st.journalObservedDuringDockWrite = currentJournal
+                        guard st.allowWrites else { return false }
+                        st.dock = enabled
+                        return true
+                    }
+                },
+                getMenuBarState: { box.withLock { $0.menuBar } },
+                setMenuBarState: { target in
+                    let currentJournal = defaultsRef.data(forKey: key).flatMap {
+                        try? JSONDecoder().decode(DesktopChromeRecoveryJournal.self, from: $0)
+                    }
+                    return box.withLock { st in
+                        st.journalObservedDuringMenuBarWrite = currentJournal
+                        guard st.allowWrites else { return false }
+                        st.menuBar = target
+                        return true
+                    }
+                }
+            )
+        }
+
+        // 1. Journal MUST already be written to UserDefaults BEFORE backend mutates system preferences.
+        var activeController: DesktopChromeAutoHideController? = DesktopChromeAutoHideController(
+            backend: makeBackend(),
+            journalDefaults: defaults
+        )
+        let applied = activeController?.apply(autoHideMenuBar: true, autoHideDock: true, generation: 1)
+        #expect(applied == .init(didHideMenuBar: true, didHideDock: true))
+        #expect(box.withLock { $0.journalObservedDuringMenuBarWrite?.previousMenuBarState } == initialMenuBar)
+        #expect(box.withLock { $0.journalObservedDuringDockWrite?.previousDockAutoHide } == false)
+        #expect(box.withLock { $0.dock } == true)
+        #expect(box.withLock { $0.menuBar.isAutoHideEnabled } == true)
+
+        // Simulate abrupt process crash (SIGKILL / power loss): drop controller without calling restoreIfNeeded().
+        activeController = nil
+        #expect(defaults.data(forKey: key) != nil)
+
+        // 2. Next launch: VirtualDisplayManager.init automatically restores orphaned Menu Bar & Dock state
+        // via the injectable backend and clears the recovery journal.
+        let recoveredManager = VirtualDisplayManager(
+            desktopChromeBackend: makeBackend(),
+            journalDefaults: defaults
+        )
+        #expect(recoveredManager.lastDesktopChromeCrashRecoveryResult == .init(didRestoreMenuBar: true, didRestoreDock: true))
+        #expect(box.withLock { $0.dock } == false)
+        #expect(box.withLock { $0.menuBar } == initialMenuBar)
+        #expect(defaults.data(forKey: key) == nil)
+
+        // 3. Failed mutation rolls back tentative journal entry so no false orphan remains.
+        box.withLock { $0.allowWrites = false }
+        let failingController = DesktopChromeAutoHideController(
+            backend: makeBackend(),
+            journalDefaults: defaults
+        )
+        #expect(failingController.apply(autoHideMenuBar: true, autoHideDock: true, generation: 2) == .init(didHideMenuBar: false, didHideDock: false))
+        #expect(defaults.data(forKey: key) == nil)
+    }
+
+    @Test func `M9 selectTargetDisplayID excludes sleeping clamshell built-in display and wake reconciliation restores mirroring`() {
+        let sleepingBuiltIn: CGDirectDisplayID = 1
+        let awakeExternal: CGDirectDisplayID = 2
+        let virtualID: CGDirectDisplayID = 99
+
+        // Clamshell mode: built-in panel is online in CGGetOnlineDisplayList, but CGDisplayIsAsleep != 0.
+        let chosen = VirtualDisplayManager.selectTargetDisplayID(
+            onlineIDs: [sleepingBuiltIn, awakeExternal, virtualID],
+            builtInPredicate: { $0 == sleepingBuiltIn },
+            asleepPredicate: { $0 == sleepingBuiltIn },
+            mainDisplayID: awakeExternal,
+            excluding: virtualID
+        )
+        #expect(chosen == awakeExternal)
+
+        // If every physical display is asleep, returns nil instead of mirroring a sleeping panel.
+        let allAsleep = VirtualDisplayManager.selectTargetDisplayID(
+            onlineIDs: [sleepingBuiltIn, virtualID],
+            builtInPredicate: { $0 == sleepingBuiltIn },
+            asleepPredicate: { $0 == sleepingBuiltIn },
+            mainDisplayID: sleepingBuiltIn,
+            excluding: virtualID
+        )
+        #expect(allAsleep == nil)
+
+        // Wake reconciliation decision table:
+        // (a) Virtual display went offline across sleep -> wait briefly or disable.
+        #expect(
+            VirtualDisplayManager.evaluateWakeReconciliation(
+                isVirtualDisplayOnline: false,
+                matchesPresetMode: false,
+                activeAutoMirror: true,
+                hasAwakeMirroredPhysicalDisplay: false
+            ) == .waitForOnlineOrDisable
+        )
+        // (b) `.forAppOnly` mirroring dropped across sleep even though virtual display kept its HiDPI mode -> re-mirror!
+        #expect(
+            VirtualDisplayManager.evaluateWakeReconciliation(
+                isVirtualDisplayOnline: true,
+                matchesPresetMode: true,
+                activeAutoMirror: true,
+                hasAwakeMirroredPhysicalDisplay: false
+            ) == .reconcile(reassertMode: false, reassertMirror: true)
+        )
+        // (c) Both mode and mirroring survived wake -> no-op.
+        #expect(
+            VirtualDisplayManager.evaluateWakeReconciliation(
+                isVirtualDisplayOnline: true,
+                matchesPresetMode: true,
+                activeAutoMirror: true,
+                hasAwakeMirroredPhysicalDisplay: true
+            ) == .none
+        )
     }
 }

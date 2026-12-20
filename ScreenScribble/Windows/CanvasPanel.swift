@@ -14,8 +14,13 @@ final class CanvasPanel: NSPanel {
     nonisolated static let boardCameraUnderStrokesLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
     /// Whiteboard / Blackboard strokes sit above both the opaque board backdrop and under-stroke cameras.
     nonisolated static let boardLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
-    /// Floating presenter overlays (Toolbar, Keystrokes, hover-enabled Cameras, or Option-dragged Cameras) sit on top of everything.
+    /// Floating camera overlays (hover-enabled, Option-dragged, tucked, or full-screen Cameras) sit above boards and strokes.
     nonisolated static let floatingOverlayLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 4)
+    /// Interactive presenter chrome (floating Toolbar, Keystrokes HUD) sits one level ABOVE cameras so an opaque
+    /// (click-through) camera video can never hide toolbar buttons that would then be clicked blindly.
+    nonisolated static let presenterChromeLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 5)
+    /// Keyboard Cleaning HUD ("Turn Off" button) sits above all other presenter chrome so it is always reachable.
+    nonisolated static let keyboardCleaningHUDLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 6)
 
     var onKeyDown: ((NSEvent) -> Bool)?
     private var lastUnhandledCommandKeyEquivalent: (timestamp: TimeInterval, keyCode: UInt16)?

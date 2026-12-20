@@ -342,11 +342,33 @@ final class UpdateManager {
     @ObservationIgnored private var isSilentCheckInFlight = false
     @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
 
-    /// Invoked right before launching the detached swap script or privileged install so active recordings
-    /// and pending disk persistence flush cleanly before `Darwin.exit(0)`.
-    @ObservationIgnored var onBeforeTerminate: (@MainActor () async -> Void)?
+    typealias PrivilegedAppleScriptExecutor = @Sendable (_ appleScriptSource: String) async throws -> Void
 
-    var status: Status = .idle
+    /// Invoked right before launching the detached swap script or after privileged install succeeds so active
+    /// recordings and pending disk persistence flush cleanly before `Darwin.exit(0)`.
+    @ObservationIgnored var onBeforeTerminate: (@MainActor () async -> Void)?
+    /// Invoked if launching the post-teardown relaunch helper fails after `onBeforeTerminate` already ran.
+    @ObservationIgnored var onCancelTermination: (@MainActor () -> Void)?
+    @ObservationIgnored var privilegedAppleScriptExecutor: PrivilegedAppleScriptExecutor = UpdateManager.livePrivilegedAppleScriptExecutor
+    @ObservationIgnored var targetParentWritableOverride: Bool?
+    @ObservationIgnored var swapHelperSpawner: (@MainActor (_ pid: Int32, _ sourceAppPath: String, _ targetAppPath: String, _ stagingDirPath: String, _ bundleIdentifier: String) throws -> Void)?
+    @ObservationIgnored var relaunchHelperSpawner: (@MainActor (_ pid: Int32, _ targetAppPath: String, _ bundleIdentifier: String) throws -> Void)?
+    @ObservationIgnored var processExitHandler: (@MainActor (Int32) -> Void) = { code in Darwin.exit(code) }
+
+    var status: Status = .idle {
+        didSet {
+            let hasUpdate: Bool
+            if case .updateAvailable = status {
+                hasUpdate = true
+            } else {
+                hasUpdate = false
+            }
+            if hasAvailableUpdate != hasUpdate {
+                hasAvailableUpdate = hasUpdate
+            }
+        }
+    }
+    private(set) var hasAvailableUpdate: Bool = false
     var installProgress: Double? = nil
     var skippedVersion: String? {
         didSet {
@@ -727,6 +749,7 @@ final class UpdateManager {
         let stagingDir = updatesRoot.appendingPathComponent("ScreenScribbleUpdate-\(UUID().uuidString)", isDirectory: true)
         let archiveDest = stagingDir.appendingPathComponent(willSelfReplace ? "release.zip" : assetName, isDirectory: false)
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
+        var didRunBeforeTerminate = false
 
         do {
             guard Self.isSafeAssetName(assetName) else {
@@ -829,30 +852,37 @@ final class UpdateManager {
             let targetAppURL: URL = isReadOnlyVolume
                 ? URL(fileURLWithPath: "/Applications/ScreenScribble.app", isDirectory: true)
                 : currentAppURL
-            let parentWritable = fm.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path)
+            let parentWritable = targetParentWritableOverride
+                ?? fm.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path)
             let pid = ProcessInfo.processInfo.processIdentifier
 
-            // 6. Synchronously flush pending writes/recordings/state before swapping and calling Darwin.exit(0)
-            installProgress = 1.0
-            status = .installing(parentWritable ? "Relaunching \(targetRelease.tagName)…" : "Requesting administrator approval…")
-            await onBeforeTerminate?()
-
-            defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
-            skippedVersion = nil
-            defaults.synchronize()
-
             if parentWritable {
-                // Path A: Writable parent directory — zero-prompt detached atomic swap helper
-                try launchSwapScript(
-                    pid: pid,
-                    sourceAppPath: extractedApp.path,
-                    targetAppPath: targetAppURL.path,
-                    stagingDirPath: stagingDir.path,
-                    bundleIdentifier: expectedID
-                )
+                // Path A: Writable parent directory — flush recordings/state, then launch detached atomic swap helper
+                installProgress = 1.0
+                status = .installing("Relaunching \(targetRelease.tagName)…")
+                didRunBeforeTerminate = true
+                await onBeforeTerminate?()
+
+                defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
+                skippedVersion = nil
+                defaults.synchronize()
+
+                if let swapHelperSpawner {
+                    try swapHelperSpawner(pid, extractedApp.path, targetAppURL.path, stagingDir.path, expectedID)
+                } else {
+                    try launchSwapScript(
+                        pid: pid,
+                        sourceAppPath: extractedApp.path,
+                        targetAppPath: targetAppURL.path,
+                        stagingDirPath: stagingDir.path,
+                        bundleIdentifier: expectedID
+                    )
+                }
             } else {
-                // Path B: Non-writable parent directory — privileged atomic swap via NSAppleScript,
-                // then unprivileged console-user relaunch helper (resets per-user TCC database safely).
+                // Path B: Non-writable parent directory — run privileged atomic swap off @MainActor FIRST so
+                // cancelling the macOS admin prompt never tears down live recordings/cameras or latches quit state.
+                installProgress = 0.97
+                status = .installing("Requesting administrator approval…")
                 let backupPath = targetAppURL
                     .deletingLastPathComponent()
                     .appendingPathComponent(".ScreenScribble-backup-\(pid).app")
@@ -864,34 +894,35 @@ final class UpdateManager {
                     stagePath: stagingDir.path
                 )
                 let appleScriptSource = UpdateShellQuoting.appleScriptSource(forShellCommand: shellCommand)
+                try await privilegedAppleScriptExecutor(appleScriptSource)
 
-                var errorDict: NSDictionary?
-                guard let script = NSAppleScript(source: appleScriptSource) else {
-                    throw UpdateError.privilegedInstallFailed("Could not initialize administrator installer script.")
-                }
-                _ = script.executeAndReturnError(&errorDict)
-                if let errorDict {
-                    let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int) ?? 0
-                    if errorNumber == -128 {
-                        throw UpdateError.privilegedInstallCancelled
-                    }
-                    let message = (errorDict[NSAppleScript.errorBriefMessage] as? String)
-                        ?? (errorDict[NSAppleScript.errorMessage] as? String)
-                        ?? "Administrator approval failed."
-                    throw UpdateError.privilegedInstallFailed(message)
-                }
-
+                installProgress = 1.0
                 status = .installing("Relaunching \(targetRelease.tagName)…")
-                try launchUnprivilegedRelaunchScript(
-                    pid: pid,
-                    targetAppPath: targetAppURL.path,
-                    bundleIdentifier: expectedID
-                )
+                didRunBeforeTerminate = true
+                await onBeforeTerminate?()
+
+                defaults.set(targetRelease.version.description, forKey: DefaultsKey.pendingUpdatedVersion)
+                skippedVersion = nil
+                defaults.synchronize()
+
+                if let relaunchHelperSpawner {
+                    try relaunchHelperSpawner(pid, targetAppURL.path, expectedID)
+                } else {
+                    try launchUnprivilegedRelaunchScript(
+                        pid: pid,
+                        targetAppPath: targetAppURL.path,
+                        bundleIdentifier: expectedID
+                    )
+                }
             }
 
+            DiagnosticLogger.shared.flush()
             // Use Darwin.exit(0) instead of NSApplication.terminate(nil) so modal SwiftUI update sheets cannot block quit.
-            Darwin.exit(0)
+            processExitHandler(0)
         } catch {
+            if didRunBeforeTerminate {
+                onCancelTermination?()
+            }
             installProgress = nil
             defaults.removeObject(forKey: DefaultsKey.pendingUpdatedVersion)
             try? fm.removeItem(at: stagingDir)
@@ -999,9 +1030,31 @@ final class UpdateManager {
         }
     }
 
+    /// Executes a privileged `NSAppleScript` off `@MainActor` so the macOS authentication dialog
+    /// never blocks UI updates or main-thread event processing.
+    nonisolated static let livePrivilegedAppleScriptExecutor: PrivilegedAppleScriptExecutor = { appleScriptSource in
+        try await Task.detached(priority: .userInitiated) {
+            var errorDict: NSDictionary?
+            guard let script = NSAppleScript(source: appleScriptSource) else {
+                throw UpdateError.privilegedInstallFailed("Could not initialize administrator installer script.")
+            }
+            _ = script.executeAndReturnError(&errorDict)
+            if let errorDict {
+                let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int) ?? 0
+                if errorNumber == -128 {
+                    throw UpdateError.privilegedInstallCancelled
+                }
+                let message = (errorDict[NSAppleScript.errorBriefMessage] as? String)
+                    ?? (errorDict[NSAppleScript.errorMessage] as? String)
+                    ?? "Administrator approval failed."
+                throw UpdateError.privilegedInstallFailed(message)
+            }
+        }.value
+    }
+
     /// Runs `ditto -xk`, pre-clears `com.apple.quarantine`, and restores `0o755` POSIX permissions on every
     /// regular file in `Contents/MacOS/` off the main actor.
-    private nonisolated static func extractAndPrepareStagedApp(zipURL: URL, extractDir: URL) async throws -> URL {
+    nonisolated static func extractAndPrepareStagedApp(zipURL: URL, extractDir: URL) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
 
@@ -1329,12 +1382,22 @@ final class UpdateManager {
 
 @MainActor
 final class UpdaterWindowController: NSObject, NSWindowDelegate {
-    private var window: NSWindow?
+    private(set) var window: NSWindow?
+    private weak var activeUpdateManager: UpdateManager?
+
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
 
     func present(updateManager: UpdateManager) {
+        activeUpdateManager = updateManager
         if let existing = window {
+            if !Self.isRunningTests {
+                NSApplication.shared.setActivationPolicy(.regular)
+                NSRunningApplication.current.activate(options: [.activateAllWindows])
+                NSApplication.shared.activate()
+            }
             existing.makeKeyAndOrderFront(nil)
-            NSApplication.shared.activate(ignoringOtherApps: true)
             return
         }
 
@@ -1350,24 +1413,48 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.delegate = self
-        win.setContentSize(NSSize(width: 430, height: 224))
+        win.contentMinSize = NSSize(width: 430, height: 224)
         win.center()
         win.level = .floating
 
         self.window = win
+        if !Self.isRunningTests {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            NSApplication.shared.activate()
+        }
         win.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     func dismiss() {
+        guard activeUpdateManager?.isInstalling != true else { return }
         let current = window
         window = nil
         current?.close()
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard activeUpdateManager?.isInstalling != true else {
+            if !Self.isRunningTests {
+                NSSound.beep()
+            }
+            return false
+        }
+        return true
+    }
+
     func windowWillClose(_ notification: Notification) {
-        if let closing = notification.object as? NSWindow, closing === window {
+        let closing = notification.object as? NSWindow
+        if closing == nil || closing === window {
             window = nil
+        }
+        if !Self.isRunningTests {
+            let hasOtherVisibleStandardWindow = NSApplication.shared.windows.contains {
+                $0 !== closing && $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel)
+            }
+            if !hasOtherVisibleStandardWindow {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
         }
     }
 }
@@ -1459,7 +1546,9 @@ struct UpdaterProgressView: View {
         .padding(.horizontal, 18)
         .padding(.top, 36)
         .padding(.bottom, 18)
-        .frame(width: 430, height: 224)
+        .frame(width: 430)
+        .frame(minHeight: 224)
+        .fixedSize(horizontal: false, vertical: true)
         .ignoresSafeArea(.container, edges: .top)
     }
 

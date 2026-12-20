@@ -65,12 +65,13 @@ final class CameraOverlayPanel: NSPanel {
 
     init(cameraID: String, cameraName: String, session: AVCaptureSession, profile: CameraDeviceProfile) {
         self.cameraID = cameraID
-        let initialSize = profile.overlaySize
+        let clampedProfile = profile.clamped()
+        let initialSize = clampedProfile.overlaySize
         self.overlayContentView = CameraOverlayContentView(
             frame: NSRect(origin: .zero, size: initialSize),
             cameraName: cameraName,
             session: session,
-            profile: profile
+            profile: clampedProfile
         )
 
         super.init(
@@ -109,9 +110,10 @@ final class CameraOverlayPanel: NSPanel {
         isOverlayVisible: Bool,
         boardMode: BoardMode,
         optionKeyHeld: Bool,
-        isTucked: Bool = false
+        isTucked: Bool = false,
+        isFullScreen: Bool = false
     ) -> NSWindow.Level {
-        if isTucked || optionKeyHeld || hoverBehavior != .off || !isOverlayVisible {
+        if isTucked || isFullScreen || optionKeyHeld || hoverBehavior != .off || !isOverlayVisible {
             return CanvasPanel.floatingOverlayLevel
         }
         return (boardMode == .transparent)
@@ -141,7 +143,8 @@ final class CameraOverlayPanel: NSPanel {
             isOverlayVisible: isOverlayVisible,
             boardMode: boardMode,
             optionKeyHeld: optionKeyHeld,
-            isTucked: isTucked
+            isTucked: isTucked,
+            isFullScreen: isFullScreen
         )
         return applyWindowLevel(target)
     }
@@ -173,6 +176,12 @@ final class CameraOverlayPanel: NSPanel {
         guard let edge = tuckedEdge else { return }
         tuckedEdge = nil
         overlayContentView.setTuckedEdge(nil, animated: animated)
+        if !isDragging {
+            let shouldIgnoreMouse = !lastOptionHeld
+            if ignoresMouseEvents != shouldIgnoreMouse {
+                ignoresMouseEvents = shouldIgnoreMouse
+            }
+        }
         let wantsShadow = overlayContentView.wantsWindowShadow
         if hasShadow != wantsShadow {
             hasShadow = wantsShadow
@@ -183,9 +192,14 @@ final class CameraOverlayPanel: NSPanel {
             ?? NSScreen.main?.visibleFrame
             ?? NSScreen.screens.first?.visibleFrame
         if let screenFrame {
-            let target = edge.untuckedFrame(for: frame.size, currentY: frame.origin.y, in: screenFrame)
-            updateFrame(target, animated: animated)
-            onPositionCommitted?(target.origin, nil)
+            let untucked = edge.untuckedFrame(for: frame.size, currentY: frame.origin.y, in: screenFrame)
+            let snapped = CameraSmartPosition.snappedFrame(
+                from: untucked.origin,
+                size: untucked.size,
+                in: screenFrame
+            )
+            updateFrame(snapped.frame, animated: animated)
+            onPositionCommitted?(snapped.frame.origin, snapped.snappedPosition)
         }
         invalidateShadowIfNeeded()
         onTuckStateChanged?(nil)
@@ -195,6 +209,12 @@ final class CameraOverlayPanel: NSPanel {
         guard tuckedEdge != nil else { return }
         tuckedEdge = nil
         overlayContentView.setTuckedEdge(nil, animated: false)
+        if !isDragging {
+            let shouldIgnoreMouse = !lastOptionHeld
+            if ignoresMouseEvents != shouldIgnoreMouse {
+                ignoresMouseEvents = shouldIgnoreMouse
+            }
+        }
         let wantsShadow = !isFullScreen && overlayContentView.wantsWindowShadow
         if hasShadow != wantsShadow {
             hasShadow = wantsShadow
@@ -202,17 +222,47 @@ final class CameraOverlayPanel: NSPanel {
         invalidateShadowIfNeeded()
     }
 
-    func enterFullScreen(in screenFrame: NSRect, animated: Bool) {
+    func enterFullScreen(
+        in screenFrame: NSRect,
+        visibleFrame: NSRect? = nil,
+        animated: Bool
+    ) {
         guard !isFullScreen else {
             updateFrame(screenFrame, animated: animated)
             return
         }
-        if isTucked {
+        let savedPreFullScreenFrame: NSRect
+        let didClearTuck: Bool
+        if let edge = tuckedEdge {
+            // Match the target `screenFrame` first (never an unrelated `panel.screen` when 90% of the tucked
+            // panel sits off-edge), falling back to `screenFrame` when a synthetic rect is supplied.
+            let matchingScreenVisible = NSScreen.screens.first(where: { $0.frame == screenFrame })?.visibleFrame
+            let resolvedVisible = visibleFrame
+                ?? matchingScreenVisible
+                ?? ((screen?.frame == screenFrame) ? screen?.visibleFrame : nil)
+                ?? screenFrame
+            let untucked = edge.untuckedFrame(for: frame.size, currentY: frame.origin.y, in: resolvedVisible)
+            savedPreFullScreenFrame = CameraSmartPosition.snappedFrame(
+                from: untucked.origin,
+                size: untucked.size,
+                in: resolvedVisible
+            ).frame
             clearTuckState()
+            didClearTuck = true
+        } else {
+            savedPreFullScreenFrame = frame
+            didClearTuck = false
         }
-        preFullScreenFrame = frame
+        preFullScreenFrame = savedPreFullScreenFrame
         isFullScreen = true
         isCurrentlyHovered = false
+        let shouldIgnoreMouse = !lastOptionHeld
+        if ignoresMouseEvents != shouldIgnoreMouse {
+            ignoresMouseEvents = shouldIgnoreMouse
+        }
+        if level.rawValue < CanvasPanel.floatingOverlayLevel.rawValue {
+            level = CanvasPanel.floatingOverlayLevel
+        }
         if alphaValue != 1.0 {
             alphaValue = 1.0
         }
@@ -224,6 +274,9 @@ final class CameraOverlayPanel: NSPanel {
         updateFrame(screenFrame, animated: animated)
         invalidateShadowIfNeeded()
         orderFrontRegardless()
+        if didClearTuck {
+            onTuckStateChanged?(nil)
+        }
     }
 
     func exitFullScreen(
@@ -283,7 +336,12 @@ final class CameraOverlayPanel: NSPanel {
         in visibleFrame: NSRect?,
         fallbackPosition: CameraSmartPosition = .bottomRight
     ) -> NSRect {
-        let size = CGSize(width: round(expectedSize.width), height: round(expectedSize.height))
+        let size: CGSize
+        if let visibleFrame {
+            size = CameraSmartPosition.fittedSize(expectedSize, in: visibleFrame)
+        } else {
+            size = CGSize(width: round(expectedSize.width), height: round(expectedSize.height))
+        }
         if let savedFrame {
             if let visibleFrame {
                 let minX = visibleFrame.minX + 8
@@ -346,7 +404,10 @@ final class CameraOverlayPanel: NSPanel {
     }
 
     func updateFrame(_ targetFrame: NSRect, animated: Bool) {
-        guard frame != targetFrame else { return }
+        guard frame != targetFrame else {
+            overlayContentView.layoutSubtreeIfNeeded()
+            return
+        }
         let sizeChanged = frame.size != targetFrame.size
         if animated {
             let animGeneration: UInt64? = (sizeChanged || overlayContentView.isAnimatingFrameTransition)
@@ -574,6 +635,13 @@ final class CameraOverlayContentView: NSView {
     var isCaptionVisible: Bool { !captionPillView.isHidden }
     var videoFrameInContent: CGRect { sharpVideoHostView.frame }
     var captionFrameInContent: CGRect { captionPillView.frame }
+    var tuckHandleFrameInContent: CGRect { tuckHandleView.frame }
+    var captionAlphaForTesting: CGFloat { captionPillView.alphaValue }
+    var isVideoHostHiddenForTesting: Bool { sharpVideoHostView.isHidden }
+
+    func setCaptionAlphaForTesting(_ alpha: CGFloat) {
+        captionPillView.alphaValue = alpha
+    }
 
     // Primary sharp video host
     private let sharpVideoHostView: NSView
@@ -613,6 +681,8 @@ final class CameraOverlayContentView: NSView {
     private var lastMaskSignature: MaskSignature?
     private(set) var isAnimatingFrameTransition: Bool = false
     private var frameAnimationGeneration: UInt64 = 0
+    private var isAnimatingTuckVisibility: Bool = false
+    private var tuckAnimationGeneration: UInt64 = 0
     private(set) var featheredMaskRebuildCountForTesting: Int = 0
     var featheredMaskImageForTesting: CGImage? {
         guard let contents = featheredMaskLayer.contents else { return nil }
@@ -632,6 +702,22 @@ final class CameraOverlayContentView: NSView {
     var onNeedsZOrderSync: (() -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func isPointInTuckHandle(_ localPoint: NSPoint) -> Bool {
+        !tuckHandleView.isHidden && tuckHandleView.frame.contains(localPoint)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // M7: While tucked, restrict hit-testing strictly to the peeking chevron handle so the
+        // rest of the borderless panel never intercepts clicks.
+        if tuckedEdge != nil && !isDragging {
+            let localPoint = convert(point, from: superview)
+            guard isPointInTuckHandle(localPoint) else {
+                return nil
+            }
+        }
+        return super.hitTest(point)
+    }
 
     init(frame: NSRect, cameraName: String, session: AVCaptureSession, profile: CameraDeviceProfile) {
         self.cameraName = cameraName
@@ -703,6 +789,8 @@ final class CameraOverlayContentView: NSView {
     }
 
     func setTuckedEdge(_ edge: CameraTuckEdge?, animated: Bool) {
+        tuckAnimationGeneration &+= 1
+        let animGen = tuckAnimationGeneration
         tuckedEdge = edge
         let isTucked = (edge != nil)
         if let edge {
@@ -712,6 +800,16 @@ final class CameraOverlayContentView: NSView {
                 .withSymbolConfiguration(config)
             tuckHandleView.isHidden = false
             layoutTuckHandle()
+            wantsHoverBlur = false
+            hoverBlurView.alphaValue = 0
+            hoverBlurView.isHidden = true
+            hoverBlurView.state = .inactive
+        } else {
+            sharpVideoHostView.isHidden = false
+            sharpPreviewLayer.isHidden = false
+            if profile.caption.hasVisibleText {
+                captionPillView.isHidden = false
+            }
         }
 
         let targetVideoAlpha: CGFloat = isTucked ? 0.0 : 1.0
@@ -719,6 +817,7 @@ final class CameraOverlayContentView: NSView {
         borderLayer.isHidden = isTucked || !(profile.edgeStyle == .clean && profile.borderWidth > 0.1)
 
         if animated {
+            isAnimatingTuckVisibility = true
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -726,16 +825,33 @@ final class CameraOverlayContentView: NSView {
                 self.captionPillView.animator().alphaValue = targetVideoAlpha
                 self.tuckHandleView.animator().alphaValue = targetHandleAlpha
             }, completionHandler: { [weak self] in
-                Task { @MainActor in
-                    guard let self, self.tuckedEdge == nil else { return }
-                    self.tuckHandleView.isHidden = true
+                Task { @MainActor [weak self] in
+                    guard let self, self.tuckAnimationGeneration == animGen else { return }
+                    self.isAnimatingTuckVisibility = false
+                    if self.tuckedEdge == nil {
+                        self.tuckHandleView.isHidden = true
+                        self.sharpVideoHostView.alphaValue = 1.0
+                        self.captionPillView.alphaValue = 1.0
+                    } else {
+                        self.sharpVideoHostView.isHidden = true
+                        self.sharpPreviewLayer.isHidden = true
+                        self.captionPillView.isHidden = true
+                    }
                 }
             })
         } else {
+            isAnimatingTuckVisibility = false
             sharpVideoHostView.alphaValue = targetVideoAlpha
+            sharpVideoHostView.isHidden = isTucked
+            sharpPreviewLayer.isHidden = isTucked
             captionPillView.alphaValue = targetVideoAlpha
             tuckHandleView.alphaValue = targetHandleAlpha
             tuckHandleView.isHidden = !isTucked
+            if isTucked {
+                captionPillView.isHidden = true
+            } else {
+                layoutLayersAndMasks(forceMaskUpdate: false)
+            }
         }
     }
 
@@ -773,6 +889,15 @@ final class CameraOverlayContentView: NSView {
 
     func apply(profile: CameraDeviceProfile) {
         self.profile = profile.clamped()
+        let expectedSize = self.profile.overlaySize
+        let roundedBounds = CGSize(width: round(bounds.width), height: round(bounds.height))
+        // M10: Defer mask rebuild when a non-fullscreen edit also changes overlay dimensions so
+        // the imminent `setFrame` / `layout()` pass builds the feathered CGImage mask once at the
+        // final bounds rather than twice (old bounds + new bounds).
+        if !isFullScreen && roundedBounds.width > 1 && roundedBounds != expectedSize {
+            needsLayout = true
+            return
+        }
         layoutLayersAndMasks(forceMaskUpdate: false)
     }
 
@@ -859,7 +984,7 @@ final class CameraOverlayContentView: NSView {
         if sharpPreviewLayer.session !== session {
             sharpPreviewLayer.session = session
         }
-        sharpPreviewLayer.isHidden = false
+        sharpPreviewLayer.isHidden = (tuckedEdge != nil && !isAnimatingTuckVisibility)
 
         // Position optional un-mirrored caption pill centered underneath the PiP cutout, or overlaid near the
         // bottom-center when full-screened so video fills the display edge-to-edge.
@@ -885,8 +1010,10 @@ final class CameraOverlayContentView: NSView {
                 )
             }
             captionPillView.update(style: profile.caption, layout: captionLayout)
-            captionPillView.isHidden = false
-            captionPillView.alphaValue = (tuckedEdge != nil) ? 0.0 : 1.0
+            captionPillView.isHidden = (tuckedEdge != nil && !isAnimatingTuckVisibility)
+            if !isAnimatingTuckVisibility {
+                captionPillView.alphaValue = (tuckedEdge != nil) ? 0.0 : 1.0
+            }
         } else {
             captionPillView.isHidden = true
             captionPillView.frame = .zero
@@ -1191,6 +1318,8 @@ final class CameraOverlayContentView: NSView {
         defer { scheduleZOrderSync() }
         activeLatchedPosition = nil
         if tuckedEdge != nil {
+            let localPoint = convert(event.locationInWindow, from: nil)
+            guard isPointInTuckHandle(localPoint) else { return }
             dragStartedWhileTucked = true
             dragStartMouseScreen = NSEvent.mouseLocation
             dragStartWindowOrigin = window.frame.origin
@@ -1365,6 +1494,10 @@ final class CameraOverlayContentView: NSView {
     // MARK: - Right-Click Context Menu
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        if tuckedEdge != nil {
+            let localPoint = convert(event.locationInWindow, from: nil)
+            guard isPointInTuckHandle(localPoint) else { return nil }
+        }
         if onNeedsZOrderSync != nil {
             DispatchQueue.main.async { [weak self] in
                 self?.onNeedsZOrderSync?()

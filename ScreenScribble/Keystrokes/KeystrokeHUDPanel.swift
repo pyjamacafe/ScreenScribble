@@ -17,7 +17,7 @@ final class KeystrokeHUDPanel: NSPanel {
             defer: true
         )
 
-        level = CanvasPanel.floatingOverlayLevel
+        level = CanvasPanel.presenterChromeLevel
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
@@ -41,7 +41,9 @@ final class KeystrokeHUDPanel: NSPanel {
 
         let marginX: CGFloat = 24
         let marginY: CGFloat = 28
-        let panelW = min(max(360, visible.width - marginX * 2), 780)
+        // M16: use the full usable width (no 780 pt cap) so 6–10 stacked keystrokes fit; anything that
+        // still overflows drops the OLDEST pills first (see `NewestFirstHStack`).
+        let panelW = Self.panelWidth(forVisibleWidth: visible.width, marginX: marginX)
         let panelH = min(max(72, visible.height - marginY * 2), 108)
 
         let x: CGFloat
@@ -65,6 +67,60 @@ final class KeystrokeHUDPanel: NSPanel {
         }
 
         setFrame(NSRect(x: round(x), y: round(y), width: round(panelW), height: round(panelH)), display: true)
+    }
+
+    nonisolated static func panelWidth(forVisibleWidth visibleWidth: CGFloat, marginX: CGFloat = 24) -> CGFloat {
+        max(min(360, visibleWidth), visibleWidth - marginX * 2)
+    }
+}
+
+/// Horizontal stack that always keeps the NEWEST (trailing) subviews visible: when the proposed width
+/// cannot fit every pill, the oldest (leading) pills are laid out off-panel instead of clipping the
+/// newest keystroke.
+struct NewestFirstHStack: Layout {
+    var spacing: CGFloat = 8
+
+    /// Number of trailing items (by width) that fit in `maxWidth`. Always at least 1 when non-empty.
+    nonisolated static func visibleTrailingCount(widths: [CGFloat], spacing: CGFloat, maxWidth: CGFloat) -> Int {
+        var total: CGFloat = 0
+        var count = 0
+        for width in widths.reversed() {
+            let added = (count == 0 ? 0 : spacing) + width
+            if count > 0 && total + added > maxWidth { break }
+            total += added
+            count += 1
+        }
+        return count
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let visible = Self.visibleTrailingCount(
+            widths: sizes.map(\.width),
+            spacing: spacing,
+            maxWidth: proposal.width ?? .infinity
+        )
+        let shown = sizes.suffix(visible)
+        let width = shown.reduce(0) { $0 + $1.width } + spacing * CGFloat(max(0, shown.count - 1))
+        let height = shown.map(\.height).max() ?? 0
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let visible = Self.visibleTrailingCount(widths: sizes.map(\.width), spacing: spacing, maxWidth: bounds.width)
+        let hiddenCount = subviews.count - visible
+        var x = bounds.minX
+        for (index, subview) in subviews.enumerated() {
+            let size = sizes[index]
+            if index < hiddenCount {
+                // Park overflowed (oldest) pills far outside the panel; the window clips them.
+                subview.place(at: CGPoint(x: bounds.minX - 100_000, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(size))
+                continue
+            }
+            subview.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(size))
+            x += size.width + spacing
+        }
     }
 }
 
@@ -109,7 +165,7 @@ struct KeystrokeHUDView: View {
             Color.clear
 
             GlassEffectContainer(spacing: 4) {
-                HStack(spacing: 8) {
+                NewestFirstHStack(spacing: 8) {
                     ForEach(store.entries) { entry in
                         keycapPill(entry)
                     }

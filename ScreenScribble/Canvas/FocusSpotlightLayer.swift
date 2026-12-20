@@ -2,56 +2,6 @@ import AppKit
 import CoreGraphics
 import QuartzCore
 
-/// Pure geometric layout for the 5-layer GPU-only Focus spotlight cutout.
-/// Surrounding the cursor's center cutout tile with 4 solid strips eliminates full-screen CPU rasterization.
-struct FocusCutoutLayout: Equatable, Sendable {
-    let centerTileFrame: CGRect
-    let topStrip: CGRect
-    let bottomStrip: CGRect
-    let leftStrip: CGRect
-    let rightStrip: CGRect
-
-    /// Computes layout for the 5 layers.
-    /// Pass `overlap > 0` (e.g. `2.0`) when using 100%-opaque sublayers with parent `allowsGroupOpacity = true`
-    /// so adjacent strips and the center tile overlap seamlessly with zero subpixel grid lines on any display scale.
-    static func compute(bounds: CGRect, center: CGPoint, radius: CGFloat, overlap: CGFloat = 0) -> FocusCutoutLayout {
-        let cx = round(center.x)
-        let cy = round(center.y)
-        let r = max(1, round(radius))
-        let pad = max(0, round(overlap))
-
-        // Center tile is padded by `pad` on each side (filled 100% opaque outside radius `r`)
-        let tileHalf = r + pad
-        let tile = CGRect(x: cx - tileHalf, y: cy - tileHalf, width: tileHalf * 2, height: tileHalf * 2)
-
-        let topY = max(bounds.minY, cy + r)
-        let topH = max(0, bounds.maxY - topY)
-        let topStrip = CGRect(x: bounds.minX, y: topY, width: bounds.width, height: topH)
-
-        let bottomH = max(0, min(bounds.maxY, cy - r) - bounds.minY)
-        let bottomStrip = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bottomH)
-
-        let midMinY = max(bounds.minY, (cy - r) - pad)
-        let midMaxY = min(bounds.maxY, (cy + r) + pad)
-        let midH = max(0, midMaxY - midMinY)
-
-        let leftW = max(0, min(bounds.maxX, cx - r) - bounds.minX)
-        let leftStrip = CGRect(x: bounds.minX, y: midMinY, width: leftW, height: midH)
-
-        let rightX = max(bounds.minX, cx + r)
-        let rightW = max(0, bounds.maxX - rightX)
-        let rightStrip = CGRect(x: rightX, y: midMinY, width: rightW, height: midH)
-
-        return FocusCutoutLayout(
-            centerTileFrame: tile,
-            topStrip: topStrip,
-            bottomStrip: bottomStrip,
-            leftStrip: leftStrip,
-            rightStrip: rightStrip
-        )
-    }
-}
-
 /// Partial-dirty-rect GPU/CoreGraphics Focus spotlight layer with a borderless, softly feathered cutout.
 ///
 /// Why a single `CABackingStore` layer with `setNeedsDisplay(dirtyRect)` instead of 5 resizing `CALayer`s:

@@ -257,6 +257,7 @@ final class PermissionsManager {
     typealias TCCResetRunner = @Sendable (_ service: String, _ bundleID: String) async -> (exitCode: Int32, stderr: String)
     typealias StatusReader = @MainActor (_ kind: AppPermissionKind) -> AppPermissionStatus
     typealias PromptRequester = @MainActor (_ kind: AppPermissionKind) async -> AppPermissionStatus
+    typealias URLOpener = @MainActor (_ url: URL) -> Void
 
     nonisolated static let allTCCServices: [String] = AppPermissionKind.resetOrder.map(\.tccServiceName)
 
@@ -271,7 +272,9 @@ final class PermissionsManager {
     private let tccResetRunner: TCCResetRunner
     private let customStatusReader: StatusReader?
     private let customPromptRequester: PromptRequester?
+    private let urlOpener: URLOpener
     private let settleDelay: Duration
+    private let isAdHocSignedOverride: Bool?
 
     private(set) var statuses: [AppPermissionKind: AppPermissionStatus] = [
         .camera: .notDetermined,
@@ -284,6 +287,8 @@ final class PermissionsManager {
     private(set) var activeCycleIndex: Int = 0
     private(set) var isResetting: Bool = false
     private(set) var isCycling: Bool = false
+    private var isRunningCombinedFlow: Bool = false
+    private(set) var isSystemPromptActive: Bool = false
     private(set) var lastResetSummary: String?
     private(set) var lastResetSucceeded: Bool = true
     private(set) var lastResetResults: [TCCResetResult] = []
@@ -296,8 +301,17 @@ final class PermissionsManager {
 
     @ObservationIgnored var onPrepareForPrompt: (@MainActor () -> Void)?
     @ObservationIgnored var onSystemPromptActiveChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored var onBeforeTCCReset: (@MainActor () async -> Void)?
+    @ObservationIgnored var onPermissionGranted: (@MainActor (AppPermissionKind) -> Void)?
     @ObservationIgnored private var stepAdvanceContinuation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var idleWaitContinuations: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var cycleCancelled: Bool = false
+    @ObservationIgnored private var hasLoadedInitialStatuses: Bool = false
+    @ObservationIgnored private var holdingLoweredForAsyncSystemUI: Bool = false
+    @ObservationIgnored private var didResignActiveSinceLowering: Bool = false
+    @ObservationIgnored private var isAwaitingModalAVPrompt: Bool = false
+    @ObservationIgnored private var lastAsyncLoweringTime: ContinuousClock.Instant = .now
+    @ObservationIgnored private var appActivityObservers: [NSObjectProtocol] = []
 
     var grantedCount: Int {
         AppPermissionKind.cycleOrder.filter { status(for: $0).isGranted }.count
@@ -316,11 +330,11 @@ final class PermissionsManager {
     }
 
     var isBusy: Bool {
-        isResetting || isCycling
+        isResetting || isCycling || isRunningCombinedFlow
     }
 
     var isAdHocSigned: Bool {
-        UpdateManager.cachedBundleSigningIdentity.isAdHocSigned
+        isAdHocSignedOverride ?? UpdateManager.cachedBundleSigningIdentity.isAdHocSigned
     }
 
     init(
@@ -331,7 +345,9 @@ final class PermissionsManager {
         tccResetRunner: TCCResetRunner? = nil,
         statusReader: StatusReader? = nil,
         promptRequester: PromptRequester? = nil,
-        settleDelay: Duration = .milliseconds(200)
+        urlOpener: URLOpener? = nil,
+        settleDelay: Duration = .milliseconds(200),
+        isAdHocSignedOverride: Bool? = nil
     ) {
         self.defaults = defaults
         self.keystrokeMonitor = keystrokeMonitor
@@ -340,7 +356,12 @@ final class PermissionsManager {
         self.tccResetRunner = tccResetRunner ?? Self.liveTCCResetRunner
         self.customStatusReader = statusReader
         self.customPromptRequester = promptRequester
+        self.urlOpener = urlOpener ?? { url in
+            guard !PermissionsManager.isRunningTests else { return }
+            NSWorkspace.shared.open(url)
+        }
         self.settleDelay = settleDelay
+        self.isAdHocSignedOverride = isAdHocSignedOverride
 
         self.lastPermissionResetDate = defaults.object(forKey: DefaultsKey.lastPermissionResetDate) as? Date
         self.lastPermissionResetVersion = defaults.string(forKey: DefaultsKey.lastPermissionResetVersion)
@@ -350,13 +371,86 @@ final class PermissionsManager {
         if !Self.isRunningTests || statusReader != nil {
             refreshAllStatuses()
         }
+        if !Self.isRunningTests {
+            installAppActivityObservers()
+        }
+    }
+
+    isolated deinit {
+        let nc = NotificationCenter.default
+        for observer in appActivityObservers {
+            nc.removeObserver(observer)
+        }
+        appActivityObservers.removeAll()
+        resumeStepContinuation(skipped: true)
+        let waiters = idleWaitContinuations
+        idleWaitContinuations.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func installAppActivityObservers() {
+        let nc = NotificationCenter.default
+        let resign = nc.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleApplicationDidResignActive()
+            }
+        }
+        let active = nc.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleApplicationDidBecomeActive()
+            }
+        }
+        appActivityObservers = [resign, active]
+    }
+
+    func handleApplicationDidResignActive() {
+        if holdingLoweredForAsyncSystemUI {
+            didResignActiveSinceLowering = true
+        }
+    }
+
+    func handleApplicationDidBecomeActive(bypassDebounceForTesting: Bool = false) {
+        refreshAllStatuses()
+        guard holdingLoweredForAsyncSystemUI, !isAwaitingModalAVPrompt else { return }
+        let elapsed = ContinuousClock.now - lastAsyncLoweringTime
+        if bypassDebounceForTesting || didResignActiveSinceLowering || elapsed >= .milliseconds(350) {
+            holdingLoweredForAsyncSystemUI = false
+            didResignActiveSinceLowering = false
+            setSystemPromptActive(false)
+        }
+    }
+
+    private func setSystemPromptActive(_ active: Bool) {
+        guard isSystemPromptActive != active else { return }
+        isSystemPromptActive = active
+        onSystemPromptActiveChanged?(active)
+    }
+
+    private func holdWindowLoweredForAsyncSystemUI() {
+        holdingLoweredForAsyncSystemUI = true
+        didResignActiveSinceLowering = false
+        lastAsyncLoweringTime = .now
+        setSystemPromptActive(true)
     }
 
     func status(for kind: AppPermissionKind) -> AppPermissionStatus {
         statuses[kind] ?? .notDetermined
     }
 
-    func refreshAllStatuses() {
+    @discardableResult
+    func refreshAllStatuses() -> Set<AppPermissionKind> {
+        let previous = statuses
+        let hadLoaded = hasLoadedInitialStatuses
         keystrokeMonitor?.refreshPermissionStatus()
         cameraCaptureManager?.refreshAuthorizationStatus()
         recordingManager?.refreshPermissionStatus()
@@ -365,8 +459,22 @@ final class PermissionsManager {
         for kind in AppPermissionKind.cycleOrder {
             updated[kind] = readStatus(for: kind)
         }
+        hasLoadedInitialStatuses = true
         if statuses != updated {
             statuses = updated
+        }
+
+        var newlyGranted = Set<AppPermissionKind>()
+        if hadLoaded {
+            for kind in AppPermissionKind.cycleOrder {
+                if previous[kind]?.isGranted != true && updated[kind]?.isGranted == true {
+                    newlyGranted.insert(kind)
+                    if kind == .camera {
+                        cameraCaptureManager?.refreshDevices()
+                    }
+                    onPermissionGranted?(kind)
+                }
+            }
         }
 
         // Auto-advance the active manual System Settings step the instant the user grants it.
@@ -375,6 +483,21 @@ final class PermissionsManager {
            stepStates[active] == .awaitingToggle {
             stepStates[active] = .granted
             resumeStepContinuation(skipped: false)
+        }
+
+        return newlyGranted
+    }
+
+    /// Notifies `PermissionsManager` after an external component (such as Settings Camera `"Grant Access"`)
+    /// finishes requesting a macOS permission so status badges and permission-dependent features resync.
+    func recordExternalPermissionCheck(for kind: AppPermissionKind, granted: Bool) {
+        let wasGranted = hasLoadedInitialStatuses ? status(for: kind).isGranted : false
+        let notified = refreshAllStatuses()
+        if !wasGranted && (granted || status(for: kind).isGranted) && !notified.contains(kind) {
+            if kind == .camera {
+                cameraCaptureManager?.refreshDevices()
+            }
+            onPermissionGranted?(kind)
         }
     }
 
@@ -466,11 +589,13 @@ final class PermissionsManager {
         Self.activateAppForPermissionPrompt()
     }
 
-    /// Opens the corresponding System Settings → Privacy & Security pane after bringing the prompt flow forward.
+    /// Opens the corresponding System Settings → Privacy & Security pane while keeping the onboarding popup lowered.
     func openSystemSettings(for kind: AppPermissionKind, triggerRegistration: Bool = true) {
         if triggerRegistration {
             prepareForSystemPrompt()
-            onSystemPromptActiveChanged?(true)
+        }
+        holdWindowLoweredForAsyncSystemUI()
+        if triggerRegistration {
             switch kind {
             case .accessibility:
                 keystrokeMonitor?.requestAccessibilityAccess()
@@ -479,10 +604,9 @@ final class PermissionsManager {
             case .camera, .microphone:
                 break
             }
-            onSystemPromptActiveChanged?(false)
         }
         if let url = kind.settingsURL {
-            NSWorkspace.shared.open(url)
+            urlOpener(url)
         }
         refreshAllStatuses()
     }
@@ -496,35 +620,87 @@ final class PermissionsManager {
         defaults.set(date, forKey: DefaultsKey.lastSettingsResetDate)
     }
 
+    private func prepareForTCCReset() async {
+        if let onBeforeTCCReset {
+            await onBeforeTCCReset()
+        } else {
+            cameraCaptureManager?.stopAll()
+            if let recordingManager, recordingManager.isRecording || recordingManager.isBusy {
+                await recordingManager.stopRecording(showFeedbackPill: false)
+            }
+        }
+    }
+
     /// Requests/registers a single macOS privacy permission while ensuring the prompt renders on top.
     @discardableResult
     func requestPermission(_ kind: AppPermissionKind) async -> AppPermissionStatus {
+        let wasGranted = status(for: kind).isGranted
+
         if let customPromptRequester {
+            if kind.requiresSystemSettingsToggle {
+                holdWindowLoweredForAsyncSystemUI()
+            } else {
+                holdingLoweredForAsyncSystemUI = false
+                didResignActiveSinceLowering = false
+                isAwaitingModalAVPrompt = true
+                setSystemPromptActive(true)
+            }
             let result = await customPromptRequester(kind)
+            isAwaitingModalAVPrompt = false
             statuses[kind] = result
+            hasLoadedInitialStatuses = true
+            if !wasGranted && result.isGranted {
+                if kind == .camera {
+                    cameraCaptureManager?.refreshDevices()
+                }
+                onPermissionGranted?(kind)
+            }
+            if kind.requiresSystemSettingsToggle && !result.isGranted {
+                // Keep lowered throughout .prompting / .awaitingToggle until didBecomeActive or an AV step starts.
+                holdWindowLoweredForAsyncSystemUI()
+            } else {
+                holdingLoweredForAsyncSystemUI = false
+                didResignActiveSinceLowering = false
+                setSystemPromptActive(false)
+            }
             return result
         }
 
         prepareForSystemPrompt()
-        onSystemPromptActiveChanged?(true)
-        defer {
-            onSystemPromptActiveChanged?(false)
+        if kind.requiresSystemSettingsToggle {
+            holdWindowLoweredForAsyncSystemUI()
+        } else {
+            holdingLoweredForAsyncSystemUI = false
+            didResignActiveSinceLowering = false
+            setSystemPromptActive(true)
         }
+
+        var keepLoweredAfterReturn = kind.requiresSystemSettingsToggle
 
         switch kind {
         case .camera:
             let auth = AVCaptureDevice.authorizationStatus(for: .video)
             if auth == .notDetermined {
-                _ = await AVCaptureDevice.requestAccess(for: .video)
+                isAwaitingModalAVPrompt = true
+                defer { isAwaitingModalAVPrompt = false }
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                if granted {
+                    cameraCaptureManager?.refreshAuthorizationStatus()
+                    cameraCaptureManager?.refreshDevices()
+                }
             } else if auth == .denied || auth == .restricted, let url = kind.settingsURL {
-                NSWorkspace.shared.open(url)
+                keepLoweredAfterReturn = true
+                urlOpener(url)
             }
         case .microphone:
             let auth = AVCaptureDevice.authorizationStatus(for: .audio)
             if auth == .notDetermined {
+                isAwaitingModalAVPrompt = true
+                defer { isAwaitingModalAVPrompt = false }
                 _ = await AVCaptureDevice.requestAccess(for: .audio)
             } else if auth == .denied || auth == .restricted, let url = kind.settingsURL {
-                NSWorkspace.shared.open(url)
+                keepLoweredAfterReturn = true
+                urlOpener(url)
             }
         case .accessibility:
             if let monitor = keystrokeMonitor {
@@ -540,8 +716,23 @@ final class PermissionsManager {
             }
         }
 
-        refreshAllStatuses()
-        return status(for: kind)
+        let notified = refreshAllStatuses()
+        let updatedStatus = status(for: kind)
+        if !wasGranted && updatedStatus.isGranted && !notified.contains(kind) {
+            if kind == .camera {
+                cameraCaptureManager?.refreshDevices()
+            }
+            onPermissionGranted?(kind)
+        }
+
+        if keepLoweredAfterReturn && !updatedStatus.isGranted {
+            holdWindowLoweredForAsyncSystemUI()
+        } else {
+            holdingLoweredForAsyncSystemUI = false
+            didResignActiveSinceLowering = false
+            setSystemPromptActive(false)
+        }
+        return updatedStatus
     }
 
     /// Resets a single TCC permission entry via `tccutil reset`, waits for `tccd` to commit,
@@ -554,8 +745,13 @@ final class PermissionsManager {
     ) async -> TCCResetResult {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
         isResetting = true
+        defer {
+            isResetting = false
+            notifyIdleWaitersIfNeeded()
+        }
         stepStates[kind] = .resetting
 
+        await prepareForTCCReset()
         let outcome = await tccResetRunner(kind.tccServiceName, bundleID)
         let result = TCCResetResult(kind: kind, exitCode: outcome.exitCode, stderr: outcome.stderr)
 
@@ -565,11 +761,10 @@ final class PermissionsManager {
             details: "service=\(kind.tccServiceName) exit=\(result.exitCode) stderr=\(result.stderr)"
         )
 
-        if settleDelay > .zero {
+        if settleDelay > .zero && !cycleCancelled && !Task.isCancelled {
             try? await Task.sleep(for: settleDelay)
         }
 
-        isResetting = false
         recordPermissionResetMetadata(reason: reason ?? "Reset \(kind.shortTitle)")
         lastResetResults = [result]
         lastResetSucceeded = result.succeeded
@@ -608,9 +803,15 @@ final class PermissionsManager {
     func resetAllPermissions(reason: String) async -> [TCCResetResult] {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.screenscribble.app"
         isResetting = true
+        defer {
+            isResetting = false
+            notifyIdleWaitersIfNeeded()
+        }
         for kind in AppPermissionKind.cycleOrder {
             stepStates[kind] = .resetting
         }
+
+        await prepareForTCCReset()
 
         var results: [TCCResetResult] = []
         results.reserveCapacity(AppPermissionKind.resetOrder.count)
@@ -626,11 +827,10 @@ final class PermissionsManager {
             )
         }
 
-        if settleDelay > .zero {
+        if settleDelay > .zero && !cycleCancelled && !Task.isCancelled {
             try? await Task.sleep(for: settleDelay)
         }
 
-        isResetting = false
         lastResetResults = results
         let failed = results.filter { !$0.succeeded }
         lastResetSucceeded = failed.isEmpty
@@ -652,6 +852,28 @@ final class PermissionsManager {
         return results
     }
 
+    /// Runs the post-update permission workflow: resets stale ad-hoc TCC entries and cycles on ad-hoc builds,
+    /// while preserving existing macOS TCC grants untouched on Developer-signed builds.
+    func runPostUpdatePermissionsFlow(
+        version: String,
+        waitForManualToggles: Bool = true
+    ) async {
+        guard isAdHocSigned else {
+            refreshAllStatuses()
+            if !allGranted {
+                await cyclePermissions(
+                    kinds: AppPermissionKind.cycleOrder,
+                    waitForManualToggles: waitForManualToggles
+                )
+            }
+            return
+        }
+        await resetAllAndCyclePermissions(
+            reason: "App update to v\(version)",
+            waitForManualToggles: waitForManualToggles
+        )
+    }
+
     /// Resets all TCC entries so stale app entries are removed, then cycles through every permission
     /// one by one (awaiting modal Camera/Microphone responses, and registering then waiting for toggle
     /// or user Next/Skip on Accessibility and Screen Recording).
@@ -659,13 +881,22 @@ final class PermissionsManager {
         reason: String,
         waitForManualToggles: Bool = true
     ) async {
-        guard !isResetting && !isCycling else { return }
+        if cycleCancelled && isBusy {
+            await waitUntilIdle()
+        }
+        guard !isBusy else { return }
         cycleCancelled = false
+        isRunningCombinedFlow = true
+        defer {
+            isRunningCombinedFlow = false
+            notifyIdleWaitersIfNeeded()
+        }
         _ = await resetAllPermissions(reason: reason)
         guard !cycleCancelled, !Task.isCancelled else { return }
-        await cyclePermissions(
+        await runCyclePermissions(
             kinds: AppPermissionKind.cycleOrder,
-            waitForManualToggles: waitForManualToggles
+            waitForManualToggles: waitForManualToggles,
+            withinCombinedFlow: true
         )
     }
 
@@ -674,13 +905,29 @@ final class PermissionsManager {
         kinds: [AppPermissionKind] = AppPermissionKind.cycleOrder,
         waitForManualToggles: Bool = true
     ) async {
-        guard !isCycling else { return }
+        await runCyclePermissions(
+            kinds: kinds,
+            waitForManualToggles: waitForManualToggles,
+            withinCombinedFlow: false
+        )
+    }
+
+    private func runCyclePermissions(
+        kinds: [AppPermissionKind],
+        waitForManualToggles: Bool,
+        withinCombinedFlow: Bool
+    ) async {
+        if !withinCombinedFlow && cycleCancelled && isBusy {
+            await waitUntilIdle()
+        }
+        guard !isCycling && (withinCombinedFlow || !isBusy) else { return }
         cycleCancelled = false
         isCycling = true
         defer {
             isCycling = false
             activeCycleKind = nil
             resumeStepContinuation(skipped: true)
+            notifyIdleWaitersIfNeeded()
         }
 
         for kind in AppPermissionKind.cycleOrder {
@@ -698,6 +945,12 @@ final class PermissionsManager {
             if status(for: kind).isGranted {
                 stepStates[kind] = .granted
                 continue
+            }
+
+            if !kind.requiresSystemSettingsToggle && holdingLoweredForAsyncSystemUI {
+                holdingLoweredForAsyncSystemUI = false
+                didResignActiveSinceLowering = false
+                setSystemPromptActive(false)
             }
 
             stepStates[kind] = .prompting
@@ -728,7 +981,7 @@ final class PermissionsManager {
                 stepStates[kind] = .skipped
             }
 
-            if settleDelay > .zero && index + 1 < kinds.count {
+            if settleDelay > .zero && index + 1 < kinds.count && !cycleCancelled && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(120))
             }
         }
@@ -746,6 +999,29 @@ final class PermissionsManager {
     func cancelCycle() {
         cycleCancelled = true
         resumeStepContinuation(skipped: true)
+    }
+
+    /// Cancels any active permission reset/cycle and awaits completion so a replacement flow never hits `!isBusy`.
+    func cancelCycleAndWait() async {
+        cancelCycle()
+        await waitUntilIdle()
+    }
+
+    private func waitUntilIdle() async {
+        while isBusy {
+            await withCheckedContinuation { continuation in
+                idleWaitContinuations.append(continuation)
+            }
+        }
+    }
+
+    private func notifyIdleWaitersIfNeeded() {
+        guard !isBusy, !idleWaitContinuations.isEmpty else { return }
+        let waiters = idleWaitContinuations
+        idleWaitContinuations.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     private func waitForManualStepCompletion() async -> Bool {
@@ -796,62 +1072,60 @@ final class PermissionsManager {
             .joined(separator: " && ")
     }
 
-    nonisolated static let liveTCCResetRunner: TCCResetRunner = { service, bundleID in
-        await withCheckedContinuation { continuation in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            proc.arguments = ["reset", service, bundleID]
-            proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = FileHandle.nullDevice
-            let errPipe = Pipe()
-            proc.standardError = errPipe
+    /// Creates a race-free subprocess runner for `tccutil reset` (or a test executable).
+    /// Avoids `FileHandle.readabilityHandler` (`availableData` raises uncatchable `NSFileHandleOperationException`
+    /// if raced with `close()`) and closes the parent pipe write end immediately after `run()` / inside `catch`
+    /// so `read(upToCount:)` can never deadlock on an open local FD when spawning fails.
+    nonisolated static func makeTCCResetRunner(
+        executableURL: URL = URL(fileURLWithPath: "/usr/bin/tccutil")
+    ) -> TCCResetRunner {
+        { service, bundleID in
+            await withCheckedContinuation { continuation in
+                let proc = Process()
+                proc.executableURL = executableURL
+                proc.arguments = ["reset", service, bundleID]
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                let errPipe = Pipe()
+                proc.standardError = errPipe
 
-            let stateLock = OSAllocatedUnfairLock<(resumed: Bool, stderr: Data)>(
-                initialState: (false, Data())
-            )
-            errPipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                guard !chunk.isEmpty else {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                stateLock.withLock { st in
-                    if st.stderr.count < 4096 {
-                        st.stderr.append(chunk.prefix(4096 - st.stderr.count))
-                    }
-                }
-            }
+                let resumedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-            let finishOnce: @Sendable (Int32) -> Void = { code in
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let remaining = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-                let payload: (shouldResume: Bool, text: String) = stateLock.withLock { st in
-                    guard !st.resumed else { return (false, "") }
-                    st.resumed = true
-                    if !remaining.isEmpty && st.stderr.count < 4096 {
-                        st.stderr.append(remaining.prefix(4096 - st.stderr.count))
+                proc.terminationHandler = { finished in
+                    let shouldResume = resumedLock.withLock { resumed -> Bool in
+                        guard !resumed else { return false }
+                        resumed = true
+                        return true
                     }
-                    let trimmed = String(data: st.stderr, encoding: .utf8)?
+                    guard shouldResume else { return }
+                    let errData = (try? errPipe.fileHandleForReading.read(upToCount: 4096)) ?? Data()
+                    try? errPipe.fileHandleForReading.close()
+                    let trimmed = String(data: errData, encoding: .utf8)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    return (true, trimmed)
+                    continuation.resume(returning: (finished.terminationStatus, trimmed))
                 }
-                try? errPipe.fileHandleForReading.close()
-                if payload.shouldResume {
-                    continuation.resume(returning: (code, payload.text))
-                }
-            }
 
-            proc.terminationHandler = { finished in
-                finishOnce(finished.terminationStatus)
-            }
-            do {
-                try proc.run()
-            } catch {
-                proc.terminationHandler = nil
-                finishOnce(-1)
+                do {
+                    try proc.run()
+                    try? errPipe.fileHandleForWriting.close()
+                } catch {
+                    proc.terminationHandler = nil
+                    try? errPipe.fileHandleForWriting.close()
+                    let shouldResume = resumedLock.withLock { resumed -> Bool in
+                        guard !resumed else { return false }
+                        resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        try? errPipe.fileHandleForReading.close()
+                        continuation.resume(returning: (-1, ""))
+                    }
+                }
             }
         }
     }
+
+    nonisolated static let liveTCCResetRunner: TCCResetRunner = makeTCCResetRunner()
 }
 
 // MARK: - Always-On-Top Permission Setup & Cycle View
@@ -863,6 +1137,7 @@ struct PermissionOnboardingView: View {
     @Bindable var permissionsManager: PermissionsManager
     let mode: PermissionWizardMode
     var onOpenPermissionsTab: (() -> Void)?
+    var onRestartApp: (() -> Void)? = nil
     var onDismiss: () -> Void
 
     @State private var didCopyAllCommand = false
@@ -1012,7 +1287,11 @@ struct PermissionOnboardingView: View {
                         state.hasCompletedOnboarding = true
                         state.flushPendingPersistence()
                         permissionsManager.cancelCycle()
-                        AppRelauncher.relaunch()
+                        if let onRestartApp {
+                            onRestartApp()
+                        } else {
+                            AppRelauncher.relaunch()
+                        }
                     }
                     .buttonStyle(.glass)
                     .tint(permissionsManager.needsRestartAfterGrant ? .accentColor : nil)
@@ -1039,9 +1318,7 @@ struct PermissionOnboardingView: View {
             Task { @MainActor in
                 switch mode {
                 case .postUpdate(let version):
-                    await permissionsManager.resetAllAndCyclePermissions(
-                        reason: "App update to v\(version)"
-                    )
+                    await permissionsManager.runPostUpdatePermissionsFlow(version: version)
                 case .manualResetAndCycle:
                     await permissionsManager.resetAllAndCyclePermissions(
                         reason: "Manual reset from Settings"
@@ -1056,7 +1333,7 @@ struct PermissionOnboardingView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            permissionsManager.refreshAllStatuses()
+            permissionsManager.handleApplicationDidBecomeActive()
         }
         .task(id: permissionsManager.allGranted) {
             guard !permissionsManager.allGranted else { return }
@@ -1199,7 +1476,7 @@ struct PermissionOnboardingView: View {
 /// so the OS prompt is never trapped behind ScreenScribble's window.
 @MainActor
 final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
-    private var window: NSWindow?
+    private(set) var window: NSWindow?
     private weak var activePermissionsManager: PermissionsManager?
 
     private static var isRunningTests: Bool {
@@ -1215,7 +1492,7 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
     func setSystemPromptActive(_ active: Bool) {
         guard let window else { return }
         Self.configurePopupWindow(window, systemPromptActive: active)
-        if !active {
+        if !active && !Self.isRunningTests && NSApplication.shared.isActive {
             window.orderFrontRegardless()
         }
     }
@@ -1224,7 +1501,8 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
         state: SessionState,
         permissionsManager: PermissionsManager,
         mode: PermissionWizardMode,
-        onOpenPermissionsTab: (() -> Void)? = nil
+        onOpenPermissionsTab: (() -> Void)? = nil,
+        onRestartApp: (() -> Void)? = nil
     ) {
         activePermissionsManager = permissionsManager
         permissionsManager.onSystemPromptActiveChanged = { [weak self] active in
@@ -1243,7 +1521,8 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
             state: state,
             permissionsManager: permissionsManager,
             mode: mode,
-            onOpenPermissionsTab: onOpenPermissionsTab
+            onOpenPermissionsTab: onOpenPermissionsTab,
+            onRestartApp: onRestartApp
         ) { [weak self] in
             self?.close()
         }
@@ -1257,7 +1536,7 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
         win.delegate = self
-        Self.configurePopupWindow(win, systemPromptActive: false)
+        Self.configurePopupWindow(win, systemPromptActive: permissionsManager.isSystemPromptActive)
         win.center()
         self.window = win
 

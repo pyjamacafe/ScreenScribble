@@ -21,6 +21,12 @@ struct FloatingToolbarView: View {
         state.isOverlayVisible && state.isToolbarVisible
     }
 
+    /// M16: an opaque Whiteboard / Blackboard covers the macOS Menu Bar and Dock, so when the full toolbar
+    /// is hidden a compact pill stays on screen as the mouse / stylus-only way out.
+    private var showsCompactBoardExit: Bool {
+        !state.isToolbarVisible && state.boardMode != .transparent
+    }
+
     private var drawerTransition: AnyTransition {
         if reduceMotion {
             return .opacity
@@ -35,6 +41,40 @@ struct FloatingToolbarView: View {
     var body: some View {
         GlassEffectContainer(spacing: 6) {
             VStack(spacing: 8) {
+                if showsCompactBoardExit {
+                    ToolbarCompactBoardExitView(state: state, isActive: state.isOverlayVisible)
+                        .glassEffectID("compact-board-exit", in: glassNamespace)
+                } else {
+                    fullToolbarContent
+                }
+            }
+            .padding(10)
+        }
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : .snappy(duration: 0.20), value: activeDrawer)
+        .fixedSize()
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { newSize in
+            onSizeChange?(newSize)
+        }
+        .onChange(of: state.activeTool) { _, newTool in
+            switch (activeDrawer, newTool) {
+            case (.pen, .pen), (.fill, .fill), (.sharpie, .sharpie):
+                break
+            default:
+                activeDrawer = .none
+            }
+        }
+        .onChange(of: state.isToolbarVisible) { _, _ in
+            activeDrawer = .none
+        }
+        .onChange(of: state.isOverlayVisible) { _, _ in
+            activeDrawer = .none
+        }
+    }
+
+    @ViewBuilder
+    private var fullToolbarContent: some View {
                 switch activeDrawer {
                 case .pen where state.activeTool == .pen:
                     ToolbarPenOptionsDrawer(state: state, isToolbarActive: isToolbarActive)
@@ -70,29 +110,79 @@ struct FloatingToolbarView: View {
                     isToolbarActive: isToolbarActive
                 )
                 .glassEffectID("main-toolbar", in: glassNamespace)
+    }
+}
+
+// MARK: - Compact Board Exit (M16)
+
+/// Minimal always-available controls while an opaque board hides the Menu Bar / Dock and the full
+/// toolbar is hidden: show the toolbar, return to the transparent overlay, or hide annotations.
+private struct ToolbarCompactBoardExitView: View {
+    @Bindable var state: SessionState
+    let isActive: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ToolbarActionButton(
+                symbol: "slider.horizontal.3",
+                help: "Show Floating Toolbar (\(state.shortcut(for: .toggleToolbar).displayString))",
+                isDisabled: false,
+                isToolbarActive: isActive
+            ) {
+                state.setToolbarVisible(true)
             }
-            .padding(10)
-        }
-        .animation(reduceMotion ? .easeOut(duration: 0.14) : .snappy(duration: 0.20), value: activeDrawer)
-        .fixedSize()
-        .onGeometryChange(for: CGSize.self) { proxy in
-            proxy.size
-        } action: { newSize in
-            onSizeChange?(newSize)
-        }
-        .onChange(of: state.activeTool) { _, newTool in
-            switch (activeDrawer, newTool) {
-            case (.pen, .pen), (.fill, .fill), (.sharpie, .sharpie):
-                break
-            default:
-                activeDrawer = .none
+            ToolbarActionButton(
+                symbol: BoardMode.transparent.symbolName,
+                help: "Exit \(state.boardMode.title) (\(state.shortcut(for: .toggleBoard).displayString))",
+                isDisabled: false,
+                isToolbarActive: isActive
+            ) {
+                state.setBoardMode(.transparent, updatePreference: false)
+            }
+            ToolbarActionButton(
+                symbol: "xmark",
+                help: "Hide Annotations (Esc)",
+                isDisabled: false,
+                isToolbarActive: isActive
+            ) {
+                state.hideOverlay()
             }
         }
-        .onChange(of: state.isToolbarVisible) { _, _ in
-            activeDrawer = .none
-        }
-        .onChange(of: state.isOverlayVisible) { _, _ in
-            activeDrawer = .none
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .glassEffect(.regular.interactive(), in: Capsule())
+    }
+}
+
+// MARK: - Accessibility & Selection Ring Helpers (M16)
+
+private extension View {
+    /// VoiceOver label + selected trait for icon-only toolbar controls.
+    func toolbarAccessibility(_ label: String, isSelected: Bool = false) -> some View {
+        self
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(label))
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+/// Dual "halo" selection ring that stays visible on ANY swatch colour (incl. Ink Black in Light Mode and
+/// Chalk White in Dark Mode): an accent-coloured outer ring separated from the swatch by a thin
+/// window-background gap ring.
+private struct SwatchSelectionRing<S: InsettableShape>: View {
+    let shape: S
+    let isSelected: Bool
+    let isHovered: Bool
+    var unselectedLineWidth: CGFloat = 0.75
+
+    var body: some View {
+        if isSelected {
+            ZStack {
+                shape.strokeBorder(Color.accentColor, lineWidth: 2.2)
+                shape.inset(by: 2.2).strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.2)
+            }
+        } else {
+            shape.strokeBorder(Color.primary.opacity(isHovered ? 0.45 : 0.22), lineWidth: unselectedLineWidth)
         }
     }
 }
@@ -251,6 +341,7 @@ private struct ToolbarToolButton: View {
             .contentShape(Capsule())
         }
         .help(helpText)
+        .toolbarAccessibility(tool.title, isSelected: isSelected)
     }
 }
 
@@ -300,6 +391,7 @@ private struct ToolbarBoardModeButton: View {
                 .contentShape(Capsule())
         }
         .help(boardHelpText)
+        .toolbarAccessibility("Board Mode: \(state.boardMode.title)", isSelected: isBoardActive)
     }
 }
 
@@ -340,6 +432,7 @@ private struct ToolbarHideButton: View {
 private struct ToolbarActionButton: View {
     let symbol: String
     let help: String
+    var accessibilityLabel: String? = nil
     let isDisabled: Bool
     let isToolbarActive: Bool
     let action: () -> Void
@@ -358,6 +451,7 @@ private struct ToolbarActionButton: View {
                 .contentShape(Circle())
         }
         .help(help)
+        .toolbarAccessibility(accessibilityLabel ?? help)
     }
 }
 
@@ -406,6 +500,7 @@ private struct ToolbarPenWidthRow: View {
                         .contentShape(Circle())
                 }
                 .help("\(width.title) Pen (\(width.displayPoints))")
+                .toolbarAccessibility("\(width.title) Pen Width", isSelected: state.penWidth == width)
             }
         }
     }
@@ -462,6 +557,7 @@ private struct ToolbarFillControlsRow: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .help("Opacity: \(Int((state.fillOpacity * 100).rounded()))% (click to cycle 25% / 50% / 75% / 100%)")
+            .toolbarAccessibility("Fill Opacity \(Int((state.fillOpacity * 100).rounded())) percent")
 
             // Single icon-only cycle button for Gap Closing: Strict (0) -> Auto (2.5) -> Wide (5)
             ToolbarHoverButton(pressedScale: 0.94, hoverEnabled: isToolbarActive) {
@@ -478,6 +574,7 @@ private struct ToolbarFillControlsRow: View {
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .help("Gap Closing: \(state.fillGapLabel) (click to cycle Strict / Auto / Wide)")
+            .toolbarAccessibility("Gap Closing \(state.fillGapLabel)")
 
             // Icon-only toggle between Replace (default, no blending) and Blend
             let isBlend = (state.fillOverlapMode == .blend)
@@ -501,6 +598,7 @@ private struct ToolbarFillControlsRow: View {
                     ? "Blend Mode: refilling layers colors together (click to switch to Replace)"
                     : "Replace Mode: refilling replaces the existing color (click to switch to Blend)"
             )
+            .toolbarAccessibility("Blend Fills", isSelected: isBlend)
         }
     }
 }
@@ -520,16 +618,17 @@ private struct ToolbarBoardSquarePresetRow: View {
                         .fill(color.swiftUIColor)
                         .frame(width: 20, height: 20)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(
-                                    isSelected ? Color.primary : Color.primary.opacity(isHovered ? 0.45 : 0.22),
-                                    lineWidth: isSelected ? 1.8 : 0.75
-                                )
+                            SwatchSelectionRing(
+                                shape: RoundedRectangle(cornerRadius: 4, style: .continuous),
+                                isSelected: isSelected,
+                                isHovered: isHovered
+                            )
                         }
                         .shadow(color: .black.opacity(0.1), radius: 0.5)
                         .contentShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
                 .help(color.name)
+                .toolbarAccessibility("Fill Color \(color.name)", isSelected: isSelected)
             }
         }
     }
@@ -550,11 +649,7 @@ private struct ToolbarPenColorSwatchesRow: View {
                             .fill(color.swiftUIColor)
                             .frame(width: 18, height: 18)
                             .overlay {
-                                Circle()
-                                    .strokeBorder(
-                                        state.penColor == color ? Color.primary : Color.primary.opacity(0.22),
-                                        lineWidth: state.penColor == color ? 2.2 : 0.75
-                                    )
+                                SwatchSelectionRing(shape: Circle(), isSelected: state.penColor == color, isHovered: false)
                             }
                             .frame(width: 24, height: 24)
                             .background {
@@ -565,6 +660,7 @@ private struct ToolbarPenColorSwatchesRow: View {
                             .contentShape(Circle())
                     }
                     .help(color.title)
+                    .toolbarAccessibility("Pen Color \(color.title)", isSelected: state.penColor == color)
                 }
             } else {
                 ForEach(Array(state.boardPalette.enumerated()), id: \.element.id) { index, color in
@@ -576,11 +672,7 @@ private struct ToolbarPenColorSwatchesRow: View {
                             .fill(color.swiftUIColor)
                             .frame(width: 18, height: 18)
                             .overlay {
-                                Circle()
-                                    .strokeBorder(
-                                        isSelected ? Color.primary : Color.primary.opacity(0.22),
-                                        lineWidth: isSelected ? 2.2 : 0.75
-                                    )
+                                SwatchSelectionRing(shape: Circle(), isSelected: isSelected, isHovered: false)
                             }
                             .frame(width: 24, height: 24)
                             .background {
@@ -591,6 +683,7 @@ private struct ToolbarPenColorSwatchesRow: View {
                             .contentShape(Circle())
                     }
                     .help(color.name)
+                    .toolbarAccessibility("Board Color \(color.name)", isSelected: isSelected)
                 }
             }
         }
@@ -633,11 +726,7 @@ private struct ToolbarSharpieColorSwatchesRow: View {
                         .fill(color.swiftUIColor)
                         .frame(width: 18, height: 18)
                         .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    state.sharpieColor == color ? Color.primary : Color.primary.opacity(0.22),
-                                    lineWidth: state.sharpieColor == color ? 2.2 : 0.75
-                                )
+                            SwatchSelectionRing(shape: Circle(), isSelected: state.sharpieColor == color, isHovered: false)
                         }
                         .frame(width: 24, height: 24)
                         .background {
@@ -648,6 +737,7 @@ private struct ToolbarSharpieColorSwatchesRow: View {
                         .contentShape(Circle())
                 }
                 .help(color.title)
+                .toolbarAccessibility("Sharpie Color \(color.title)", isSelected: state.sharpieColor == color)
             }
         }
     }
@@ -680,6 +770,7 @@ private struct ToolbarSharpiePersistenceButton: View {
             .contentShape(Capsule())
         }
         .help(state.sharpiePersistent ? "Sharpie stays until erased or cleared (click to switch to Auto-Fade)" : "Sharpie fades automatically (click to switch to Persistent)")
+        .toolbarAccessibility(state.sharpiePersistent ? "Sharpie Mode Persistent" : "Sharpie Mode Auto-Fade")
     }
 }
 
@@ -788,6 +879,7 @@ private struct ToolbarBoardModesRow: View {
             .contentShape(Capsule())
         }
         .help(help)
+        .toolbarAccessibility(help, isSelected: isSelected)
     }
 }
 
@@ -815,6 +907,7 @@ private struct ToolbarBoardPatternsRow: View {
                         .contentShape(Circle())
                 }
                 .help("Background: \(pattern.title)")
+                .toolbarAccessibility("Background \(pattern.title)", isSelected: state.boardPattern == pattern)
             }
         }
     }
@@ -846,6 +939,7 @@ private struct ToolbarBoardScenesControls: View {
             .contentShape(Capsule())
         }
         .help("Capture Scene (\(state.shortcut(for: .captureScene).displayString))")
+        .toolbarAccessibility("Capture Scene")
 
         if !state.boardScenes.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -869,6 +963,7 @@ private struct ToolbarBoardScenesControls: View {
                                 .contentShape(Capsule())
                         }
                         .help("Jump to \(scene.name) (right-click to delete)")
+                        .accessibilityLabel(Text("Jump to \(scene.name)"))
                         .contextMenu {
                             Button("Delete \(scene.name)", role: .destructive) {
                                 state.deleteBoardScene(id: scene.id)
@@ -912,6 +1007,7 @@ private struct ToolbarBoardExportAndClearControls: View {
             .contentShape(Capsule())
         }
         .help("Save Whiteboard (.wb)…")
+        .toolbarAccessibility("Save Whiteboard")
 
         ToolbarHoverButton(hoverEnabled: isToolbarActive) {
             state.clearWhiteboard()
@@ -927,6 +1023,7 @@ private struct ToolbarBoardExportAndClearControls: View {
                 .contentShape(Circle())
         }
         .help("Clear Whiteboard")
+        .toolbarAccessibility("Clear Whiteboard")
     }
 }
 

@@ -89,13 +89,22 @@ struct VirtualDisplayModeCandidate: Equatable, Sendable {
 
 // MARK: - Desktop Chrome Auto-Hide Controller (Menu Bar & Dock)
 
-struct DesktopChromeMenuBarState: Equatable, Sendable {
+struct DesktopChromeMenuBarState: Equatable, Codable, Sendable {
     /// Live WindowServer menu bar auto-hide flag (`CGSGetMenuBarAutohideEnabled`).
     var isAutoHideEnabled: Bool
     /// Persisted `.GlobalPreferences` `_HIHideMenuBar` value (`nil` if key was absent).
     var hideMenuBarPreference: Bool?
     /// Persisted `.GlobalPreferences` `AppleMenuBarVisibleInFullscreen` value (`nil` if key was absent).
     var visibleInFullscreenPreference: Bool?
+}
+
+struct DesktopChromeRecoveryJournal: Equatable, Codable, Sendable {
+    var previousMenuBarState: DesktopChromeMenuBarState?
+    var previousDockAutoHide: Bool?
+
+    var isEmpty: Bool {
+        previousMenuBarState == nil && previousDockAutoHide == nil
+    }
 }
 
 struct DesktopChromeSystemBackend: Sendable {
@@ -294,17 +303,85 @@ final class DesktopChromeAutoHideController {
         let didRestoreDock: Bool
     }
 
+    static let recoveryJournalDefaultsKey = "virtualDisplayDesktopChromeRecoveryJournal"
+
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     private let backend: DesktopChromeSystemBackend
+    private let journalDefaults: UserDefaults?
     private var previousMenuBarState: DesktopChromeMenuBarState?
     private var previousDockAutoHide: Bool?
+    private var unrestoredMenuBarState: DesktopChromeMenuBarState?
+    private var unrestoredDockAutoHide: Bool?
     private var activeGeneration: UInt64?
+    private(set) var lastCrashRecoveryResult = RestoreResult(didRestoreMenuBar: false, didRestoreDock: false)
 
     var hasPendingRestore: Bool {
         previousMenuBarState != nil || previousDockAutoHide != nil
     }
 
-    init(backend: DesktopChromeSystemBackend = .live) {
+    init(
+        backend: DesktopChromeSystemBackend = .live,
+        journalDefaults: UserDefaults? = nil
+    ) {
         self.backend = backend
+        self.journalDefaults = journalDefaults ?? (Self.isRunningTests ? nil : .standard)
+        self.lastCrashRecoveryResult = recoverOrphanedJournalIfNeeded()
+    }
+
+    private func persistRecoveryJournal() {
+        guard let journalDefaults else { return }
+        let journal = DesktopChromeRecoveryJournal(
+            previousMenuBarState: previousMenuBarState ?? unrestoredMenuBarState,
+            previousDockAutoHide: previousDockAutoHide ?? unrestoredDockAutoHide
+        )
+        if journal.isEmpty {
+            journalDefaults.removeObject(forKey: Self.recoveryJournalDefaultsKey)
+        } else if let encoded = try? JSONEncoder().encode(journal) {
+            journalDefaults.set(encoded, forKey: Self.recoveryJournalDefaultsKey)
+        }
+        if journalDefaults === UserDefaults.standard {
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        } else {
+            _ = journalDefaults.synchronize()
+        }
+    }
+
+    private func recoverOrphanedJournalIfNeeded() -> RestoreResult {
+        guard let journalDefaults,
+              let rawData = journalDefaults.data(forKey: Self.recoveryJournalDefaultsKey) else {
+            return RestoreResult(didRestoreMenuBar: false, didRestoreDock: false)
+        }
+        guard let journal = try? JSONDecoder().decode(DesktopChromeRecoveryJournal.self, from: rawData),
+              !journal.isEmpty else {
+            journalDefaults.removeObject(forKey: Self.recoveryJournalDefaultsKey)
+            return RestoreResult(didRestoreMenuBar: false, didRestoreDock: false)
+        }
+
+        var didRestoreMenuBar = false
+        var didRestoreDock = false
+
+        if let orphanMenuBar = journal.previousMenuBarState {
+            if backend.setMenuBarState(orphanMenuBar) {
+                didRestoreMenuBar = true
+                unrestoredMenuBarState = nil
+            } else {
+                unrestoredMenuBarState = orphanMenuBar
+            }
+        }
+        if let orphanDock = journal.previousDockAutoHide {
+            if backend.setDockAutoHide(orphanDock) {
+                didRestoreDock = true
+                unrestoredDockAutoHide = nil
+            } else {
+                unrestoredDockAutoHide = orphanDock
+            }
+        }
+
+        persistRecoveryJournal()
+        return RestoreResult(didRestoreMenuBar: didRestoreMenuBar, didRestoreDock: didRestoreDock)
     }
 
     @discardableResult
@@ -328,29 +405,45 @@ final class DesktopChromeAutoHideController {
                         hideMenuBarPreference: needsDesktopHide ? true : current.hideMenuBarPreference,
                         visibleInFullscreenPreference: needsFullscreenHide ? false : current.visibleInFullscreenPreference
                     )
+                    // H13: Persist recovery journal before mutating .GlobalPreferences / SkyLight.
+                    previousMenuBarState = current
+                    unrestoredMenuBarState = nil
+                    persistRecoveryJournal()
                     if backend.setMenuBarState(target) {
-                        previousMenuBarState = current
                         didHideMenuBar = true
+                    } else {
+                        previousMenuBarState = nil
+                        persistRecoveryJournal()
                     }
                 }
             }
         } else if let prevMenuBar = previousMenuBarState {
-            previousMenuBarState = nil
             didRestoreMenuBar = backend.setMenuBarState(prevMenuBar)
+            unrestoredMenuBarState = didRestoreMenuBar ? nil : prevMenuBar
+            previousMenuBarState = nil
+            persistRecoveryJournal()
         }
 
         if autoHideDock {
             if previousDockAutoHide == nil,
                let currentDock = backend.getDockAutoHide(),
                !currentDock {
+                // H13: Persist recovery journal before mutating CoreDock / com.apple.dock.
+                previousDockAutoHide = currentDock
+                unrestoredDockAutoHide = nil
+                persistRecoveryJournal()
                 if backend.setDockAutoHide(true) {
-                    previousDockAutoHide = currentDock
                     didHideDock = true
+                } else {
+                    previousDockAutoHide = nil
+                    persistRecoveryJournal()
                 }
             }
         } else if let prevDock = previousDockAutoHide {
-            previousDockAutoHide = nil
             didRestoreDock = backend.setDockAutoHide(prevDock)
+            unrestoredDockAutoHide = didRestoreDock ? nil : prevDock
+            previousDockAutoHide = nil
+            persistRecoveryJournal()
         }
 
         activeGeneration = hasPendingRestore ? generation : nil
@@ -369,14 +462,20 @@ final class DesktopChromeAutoHideController {
         }
         var didRestoreMenuBar = false
         var didRestoreDock = false
+        let hadPendingState = hasPendingRestore
 
         if let prevMenuBar = previousMenuBarState {
-            previousMenuBarState = nil
             didRestoreMenuBar = backend.setMenuBarState(prevMenuBar)
+            unrestoredMenuBarState = didRestoreMenuBar ? nil : prevMenuBar
+            previousMenuBarState = nil
         }
         if let prevDock = previousDockAutoHide {
-            previousDockAutoHide = nil
             didRestoreDock = backend.setDockAutoHide(prevDock)
+            unrestoredDockAutoHide = didRestoreDock ? nil : prevDock
+            previousDockAutoHide = nil
+        }
+        if hadPendingState {
+            persistRecoveryJournal()
         }
         activeGeneration = nil
         return RestoreResult(didRestoreMenuBar: didRestoreMenuBar, didRestoreDock: didRestoreDock)
@@ -412,12 +511,24 @@ final class VirtualDisplayManager {
         case failed(VirtualDisplayModeCandidate, Int32)
     }
 
+    private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    enum WakeReconciliationAction: Equatable, Sendable {
+        case none
+        case waitForOnlineOrDisable
+        case reconcile(reassertMode: Bool, reassertMirror: Bool)
+    }
+
     @ObservationIgnored private var virtualDisplay: AnyObject?
     @ObservationIgnored private let displayQueue = DispatchQueue(label: "com.screenscribble.virtualdisplay", qos: .userInitiated)
     @ObservationIgnored private var displayGeneration: UInt64 = 0
     @ObservationIgnored private let lockedDisplayGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+    @ObservationIgnored private let pendingTeardownCount = OSAllocatedUnfairLock(initialState: 0)
     @ObservationIgnored private var isWaitingForDisplayOnline: Bool = false
     @ObservationIgnored private let desktopChromeController: DesktopChromeAutoHideController
+    @ObservationIgnored private var activeAutoMirror: Bool = false
     @ObservationIgnored private var activeAutoHideMenuBar: Bool = false
     @ObservationIgnored private var activeAutoHideDock: Bool = false
     @ObservationIgnored private var configureTask: Task<Void, Never>?
@@ -426,15 +537,35 @@ final class VirtualDisplayManager {
     @ObservationIgnored private var screenParametersObserver: NSObjectProtocol?
     @ObservationIgnored private var didWakeObserver: NSObjectProtocol?
 
-    init(desktopChromeBackend: DesktopChromeSystemBackend = .live) {
-        self.desktopChromeController = DesktopChromeAutoHideController(backend: desktopChromeBackend)
+    var lastDesktopChromeCrashRecoveryResult: DesktopChromeAutoHideController.RestoreResult {
+        desktopChromeController.lastCrashRecoveryResult
+    }
+
+    init(
+        desktopChromeBackend: DesktopChromeSystemBackend = .live,
+        journalDefaults: UserDefaults? = nil
+    ) {
+        let controller = DesktopChromeAutoHideController(
+            backend: desktopChromeBackend,
+            journalDefaults: journalDefaults
+        )
+        self.desktopChromeController = controller
+        let recovered = controller.lastCrashRecoveryResult
+        if recovered.didRestoreMenuBar || recovered.didRestoreDock {
+            DiagnosticLogger.shared.log(
+                "virtualDisplay",
+                "desktopChromeRecoveredFromCrash",
+                details: "menuBar=\(recovered.didRestoreMenuBar) dock=\(recovered.didRestoreDock)"
+            )
+        }
+
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.disable()
+                self?.disableForTermination()
             }
         }
 
@@ -471,7 +602,7 @@ final class VirtualDisplayManager {
         }
         configureTask?.cancel()
         reconcileModeTask?.cancel()
-        disable()
+        disableForTermination()
     }
 
     @discardableResult
@@ -526,6 +657,7 @@ final class VirtualDisplayManager {
                 return
             }
             activePreset = preset
+            activeAutoMirror = autoMirror
             activeAutoHideMenuBar = autoHideMenuBar
             activeAutoHideDock = autoHideDock
             applyDesktopChromeIfNeeded(generation: displayGeneration)
@@ -590,6 +722,7 @@ final class VirtualDisplayManager {
         self.mirroredTargetDisplayID = targetInfo?.id
         self.mirroredTargetName = targetInfo?.name
         self.isWaitingForDisplayOnline = true
+        self.activeAutoMirror = autoMirror
         self.activeAutoHideMenuBar = autoHideMenuBar
         self.activeAutoHideDock = autoHideDock
 
@@ -628,6 +761,14 @@ final class VirtualDisplayManager {
     }
 
     func disable() {
+        performDisable(waitForDisplayTeardown: false)
+    }
+
+    private func disableForTermination() {
+        performDisable(waitForDisplayTeardown: true)
+    }
+
+    private func performDisable(waitForDisplayTeardown: Bool) {
         bumpDisplayGeneration()
         configureTask?.cancel()
         configureTask = nil
@@ -636,15 +777,8 @@ final class VirtualDisplayManager {
         isWaitingForDisplayOnline = false
 
         let previousID = virtualDisplayID
-        if let vID = previousID, vID != kCGNullDirectDisplay {
-            if let targetID = mirroredTargetDisplayID,
-               targetID != kCGNullDirectDisplay,
-               CGDisplayMirrorsDisplay(targetID) == vID {
-                _ = Self.unmirrorDisplay(targetID)
-            }
-            // Always sweep any display currently mirroring our virtual display.
-            Self.unmirrorAllMirrors(of: vID)
-        }
+        let previousTargetID = mirroredTargetDisplayID
+        let displayBox = UncheckedSendableBox(value: virtualDisplay)
 
         virtualDisplay = nil
         virtualDisplayID = nil
@@ -653,9 +787,40 @@ final class VirtualDisplayManager {
         isMirrored = false
         isActive = false
         lastError = nil
+        activeAutoMirror = false
         activeAutoHideMenuBar = false
         activeAutoHideDock = false
         restoreDesktopChromeIfNeeded()
+
+        if previousID != nil || displayBox.value != nil {
+            let teardownCount = pendingTeardownCount
+            let teardownWork: @Sendable () -> Void = {
+                withExtendedLifetime(displayBox.value) {
+                    if let vID = previousID, vID != kCGNullDirectDisplay {
+                        if let targetID = previousTargetID,
+                           targetID != kCGNullDirectDisplay,
+                           CGDisplayMirrorsDisplay(targetID) == vID {
+                            _ = Self.unmirrorDisplay(targetID)
+                        }
+                        // Always sweep any display currently mirroring our virtual display.
+                        Self.unmirrorAllMirrors(of: vID)
+                    }
+                }
+            }
+
+            if waitForDisplayTeardown {
+                displayQueue.sync(execute: teardownWork)
+            } else {
+                teardownCount.withLock { $0 += 1 }
+                displayQueue.async {
+                    defer { teardownCount.withLock { $0 -= 1 } }
+                    teardownWork()
+                }
+            }
+        } else if waitForDisplayTeardown, pendingTeardownCount.withLock({ $0 > 0 }) {
+            // Drain any in-flight asynchronous unmirror/destroy queued moments before termination.
+            displayQueue.sync {}
+        }
 
         if let previousID {
             DiagnosticLogger.shared.log("virtualDisplay", "disabled", details: "id=\(previousID)")
@@ -664,6 +829,7 @@ final class VirtualDisplayManager {
 
     func setAutoMirror(_ enabled: Bool) {
         guard isActive else { return }
+        activeAutoMirror = enabled
         let expectedGen = displayGeneration
         configureTask?.cancel()
         configureTask = Task { @MainActor [weak self] in
@@ -746,7 +912,10 @@ final class VirtualDisplayManager {
         if enabled {
             let online = Self.onlineDisplayIDs()
             let target: (id: CGDirectDisplayID, name: String)?
-            if let existingID = mirroredTargetDisplayID, existingID != vID, online.contains(existingID) {
+            if let existingID = mirroredTargetDisplayID,
+               existingID != vID,
+               online.contains(existingID),
+               CGDisplayIsAsleep(existingID) == 0 {
                 target = (existingID, Self.displayName(for: existingID, fallback: mirroredTargetName))
             } else {
                 target = Self.findTargetPhysicalDisplay(excluding: vID, onlineIDs: online)
@@ -808,6 +977,34 @@ final class VirtualDisplayManager {
         }
     }
 
+    nonisolated static func evaluateWakeReconciliation(
+        isVirtualDisplayOnline: Bool,
+        matchesPresetMode: Bool,
+        activeAutoMirror: Bool,
+        hasAwakeMirroredPhysicalDisplay: Bool
+    ) -> WakeReconciliationAction {
+        guard isVirtualDisplayOnline else {
+            return .waitForOnlineOrDisable
+        }
+        let needsMode = !matchesPresetMode
+        let needsMirror = activeAutoMirror && !hasAwakeMirroredPhysicalDisplay
+        guard needsMode || needsMirror else {
+            return .none
+        }
+        return .reconcile(reassertMode: needsMode, reassertMirror: needsMirror)
+    }
+
+    private nonisolated static func displayModeMatchesPreset(
+        _ displayID: CGDirectDisplayID,
+        preset: VirtualDisplayPreset
+    ) -> Bool {
+        guard let currentMode = CGDisplayCopyDisplayMode(displayID) else { return false }
+        return currentMode.width == preset.logicalWidth
+            && currentMode.height == preset.logicalHeight
+            && currentMode.pixelWidth == preset.backingWidth
+            && currentMode.pixelHeight == preset.backingHeight
+    }
+
     private func reconcileDisplayState(reassertMode: Bool) {
         guard isActive,
               let vID = virtualDisplayID,
@@ -816,35 +1013,63 @@ final class VirtualDisplayManager {
         }
 
         let online = Self.onlineDisplayIDs()
-        if let activeMirrorID = online.first(where: { $0 != vID && CGDisplayMirrorsDisplay($0) == vID }) {
+        if let activeMirrorID = online.first(where: {
+            $0 != vID && CGDisplayIsAsleep($0) == 0 && CGDisplayMirrorsDisplay($0) == vID
+        }) {
             isMirrored = true
             mirroredTargetDisplayID = activeMirrorID
             mirroredTargetName = Self.displayName(for: activeMirrorID, fallback: mirroredTargetName)
         } else {
             isMirrored = false
-            if let cachedTargetID = mirroredTargetDisplayID, !online.contains(cachedTargetID) {
+            if let cachedTargetID = mirroredTargetDisplayID,
+               (!online.contains(cachedTargetID) || CGDisplayIsAsleep(cachedTargetID) != 0) {
                 mirroredTargetDisplayID = nil
                 mirroredTargetName = nil
             }
         }
 
-        guard reassertMode, !isWaitingForDisplayOnline, online.contains(vID) else { return }
+        guard reassertMode, !isWaitingForDisplayOnline else { return }
 
-        let currentMode = CGDisplayCopyDisplayMode(vID)
-        let matchesPreset = currentMode.map {
-            $0.width == activePreset.logicalWidth
-                && $0.height == activePreset.logicalHeight
-                && $0.pixelWidth == activePreset.backingWidth
-                && $0.pixelHeight == activePreset.backingHeight
-        } ?? false
-        guard !matchesPreset else { return }
+        let isVirtualOnline = online.contains(vID)
+        let matchesPreset = isVirtualOnline ? Self.displayModeMatchesPreset(vID, preset: activePreset) : false
+        let action = Self.evaluateWakeReconciliation(
+            isVirtualDisplayOnline: isVirtualOnline,
+            matchesPresetMode: matchesPreset,
+            activeAutoMirror: activeAutoMirror,
+            hasAwakeMirroredPhysicalDisplay: isMirrored
+        )
+        guard action != .none else { return }
 
         let preset = activePreset
         let expectedGen = displayGeneration
         reconcileModeTask?.cancel()
         reconcileModeTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
-            await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
+
+            if !Self.onlineDisplayIDs().contains(vID) {
+                let backOnline = await self.waitForDisplayOnline(vID, timeout: .milliseconds(1500))
+                guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+                if !backOnline {
+                    DiagnosticLogger.shared.log("virtualDisplay", "offlineAfterWake", details: "id=\(vID)")
+                    self.disable()
+                    return
+                }
+            }
+
+            if !Self.displayModeMatchesPreset(vID, preset: preset) {
+                await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
+                guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+            }
+
+            let hasAwakeMirror = Self.onlineDisplayIDs().contains {
+                $0 != vID && CGDisplayIsAsleep($0) == 0 && CGDisplayMirrorsDisplay($0) == vID
+            }
+            if self.activeAutoMirror && !hasAwakeMirror {
+                await self.syncMirroringAsync(enabled: true, generation: expectedGen)
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, self.displayGeneration == expectedGen, self.virtualDisplayID == vID else { return }
+                await self.applyHiDPIModeAsync(preset: preset, on: vID, generation: expectedGen)
+            }
         }
     }
 
@@ -868,7 +1093,7 @@ final class VirtualDisplayManager {
         descriptor.greenPrimary = CGPoint(x: 0.2650, y: 0.6900)
         descriptor.bluePrimary = CGPoint(x: 0.1500, y: 0.0600)
         descriptor.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
-        descriptor.terminationHandler = { [weak self] _, _ in
+        descriptor.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.displayGeneration == expectedGen, self.isActive else { return }
                 DiagnosticLogger.shared.log("virtualDisplay", "terminatedBySystem", details: "")
@@ -1110,15 +1335,16 @@ final class VirtualDisplayManager {
         return Array(ids.prefix(Int(count)))
     }
 
-    /// Picks the best physical Mac display to mirror to the virtual display:
-    /// prefers the built-in display (MacBook screen), then main display, then first online physical display.
+    /// Picks the best awake physical Mac display to mirror to the virtual display:
+    /// prefers an awake built-in display (MacBook screen), then main display, then first awake physical display.
     nonisolated static func selectTargetDisplayID(
         onlineIDs: [CGDirectDisplayID],
         builtInPredicate: (CGDirectDisplayID) -> Bool,
+        asleepPredicate: (CGDirectDisplayID) -> Bool = { _ in false },
         mainDisplayID: CGDirectDisplayID,
         excluding virtualID: CGDirectDisplayID?
     ) -> CGDirectDisplayID? {
-        let physical = onlineIDs.filter { $0 != virtualID }
+        let physical = onlineIDs.filter { $0 != virtualID && !asleepPredicate($0) }
         if let builtIn = physical.first(where: builtInPredicate) {
             return builtIn
         }
@@ -1144,6 +1370,7 @@ final class VirtualDisplayManager {
         guard let targetID = selectTargetDisplayID(
             onlineIDs: online,
             builtInPredicate: { CGDisplayIsBuiltin($0) != 0 },
+            asleepPredicate: { CGDisplayIsAsleep($0) != 0 },
             mainDisplayID: CGMainDisplayID(),
             excluding: virtualID
         ) else {
