@@ -6,6 +6,20 @@ import SwiftUI
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow?
     private let navigation = SettingsNavigationState()
+    private var lastAppliedActivationPolicy: NSApplication.ActivationPolicy = .accessory
+    var isSettingsWindowOpen: Bool { window?.isVisible == true }
+    var applyActivationPolicy: @MainActor (NSApplication.ActivationPolicy) -> Void = { policy in
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        if NSApplication.shared.activationPolicy() != policy {
+            NSApplication.shared.setActivationPolicy(policy)
+        }
+    }
+
+    private func setActivationPolicyIfNeeded(_ policy: NSApplication.ActivationPolicy) {
+        guard lastAppliedActivationPolicy != policy else { return }
+        lastAppliedActivationPolicy = policy
+        applyActivationPolicy(policy)
+    }
 
     /// Ensures the Settings window behaves as a standard Mission Control-managed window so it
     /// appears in the four-finger window spread / App Exposé and never covers system permission alerts.
@@ -31,8 +45,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         if let existing = window {
             Self.configureWindowForMissionControl(existing)
+            setActivationPolicyIfNeeded(.regular)
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                NSApplication.shared.setActivationPolicy(.regular)
                 NSRunningApplication.current.activate(options: [.activateAllWindows])
                 NSApplication.shared.activate()
             }
@@ -75,8 +89,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.center()
         self.window = win
 
+        setActivationPolicyIfNeeded(.regular)
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            NSApplication.shared.setActivationPolicy(.regular)
             NSRunningApplication.current.activate(options: [.activateAllWindows])
             NSApplication.shared.activate()
         }
@@ -87,25 +101,21 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
-        guard let current = window else { return }
+        guard let current = window else {
+            setActivationPolicyIfNeeded(.accessory)
+            return
+        }
         if let sheet = current.attachedSheet {
             current.endSheet(sheet)
         }
         window = nil
         current.close()
+        setActivationPolicyIfNeeded(.accessory)
     }
 
     func windowWillClose(_ notification: Notification) {
-        let closingWindow = notification.object as? NSWindow ?? window
         window = nil
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            let hasOtherVisibleStandardWindow = NSApplication.shared.windows.contains {
-                $0 !== closingWindow && $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel)
-            }
-            if !hasOtherVisibleStandardWindow {
-                NSApplication.shared.setActivationPolicy(.accessory)
-            }
-        }
+        setActivationPolicyIfNeeded(.accessory)
     }
 }
 
@@ -549,6 +559,9 @@ final class ScreenScribbleAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        if NSApplication.shared.activationPolicy() != .accessory {
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
         installSIGTERMHandler()
         let appController = AppController()
         controller = appController

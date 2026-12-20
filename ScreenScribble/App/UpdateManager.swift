@@ -1393,7 +1393,6 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
         activeUpdateManager = updateManager
         if let existing = window {
             if !Self.isRunningTests {
-                NSApplication.shared.setActivationPolicy(.regular)
                 NSRunningApplication.current.activate(options: [.activateAllWindows])
                 NSApplication.shared.activate()
             }
@@ -1416,10 +1415,11 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
         win.contentMinSize = NSSize(width: 430, height: 224)
         win.center()
         win.level = .floating
+        win.hidesOnDeactivate = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         self.window = win
         if !Self.isRunningTests {
-            NSApplication.shared.setActivationPolicy(.regular)
             NSRunningApplication.current.activate(options: [.activateAllWindows])
             NSApplication.shared.activate()
         }
@@ -1447,14 +1447,6 @@ final class UpdaterWindowController: NSObject, NSWindowDelegate {
         let closing = notification.object as? NSWindow
         if closing == nil || closing === window {
             window = nil
-        }
-        if !Self.isRunningTests {
-            let hasOtherVisibleStandardWindow = NSApplication.shared.windows.contains {
-                $0 !== closing && $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel)
-            }
-            if !hasOtherVisibleStandardWindow {
-                NSApplication.shared.setActivationPolicy(.accessory)
-            }
         }
     }
 }

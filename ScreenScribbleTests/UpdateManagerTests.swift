@@ -1451,4 +1451,45 @@ final class UpdateManagerTests: XCTestCase {
         let contents = try String(contentsOf: logFileURL, encoding: .utf8)
         XCTAssertTrue(contents.contains("[lifecycle] beforeDeinit marker=42"))
     }
+
+    @MainActor
+    func testDockActivationPolicyStaysAccessoryUntilSettingsWindowOpensAndRestoresOnClose() {
+        let suiteName = "com.screenscribble.tests.dockPolicy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        let controller = AppController(state: state, isAdHocSignedOverride: false)
+        var transitions: [NSApplication.ActivationPolicy] = []
+        controller.settingsWindowController.applyActivationPolicy = { policy in
+            transitions.append(policy)
+        }
+        defer {
+            controller.settingsWindowController.close()
+            controller.onboardingController.close()
+            controller.updaterWindowController.dismiss()
+        }
+
+        // Activating tools, overlay, onboarding, and updater must NOT show a Dock icon.
+        controller.setAppEnabled(true)
+        controller.windowManager.showOverlay()
+        controller.windowManager.hideOverlay(suppressAutoClear: true)
+        controller.onboardingController.present(
+            state: state,
+            permissionsManager: controller.permissionsManager,
+            mode: .manualReview
+        )
+        controller.updaterWindowController.present(updateManager: controller.updateManager)
+        XCTAssertTrue(transitions.isEmpty, "Dock icon must stay hidden until Settings opens")
+
+        // Opening Settings switches to `.regular` (Dock icon visible).
+        controller.openSettingsWindow()
+        XCTAssertTrue(controller.settingsWindowController.isSettingsWindowOpen)
+        XCTAssertEqual(transitions, [.regular])
+
+        // Closing Settings immediately reverts to `.accessory` even while onboarding & updater remain open.
+        controller.settingsWindowController.close()
+        XCTAssertFalse(controller.settingsWindowController.isSettingsWindowOpen)
+        XCTAssertEqual(transitions, [.regular, .accessory])
+    }
 }

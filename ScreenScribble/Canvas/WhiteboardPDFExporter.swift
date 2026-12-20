@@ -400,16 +400,8 @@ enum WhiteboardWBExporter {
         panel.directoryURL = targetDir
         panel.nameFieldStringValue = defaultFileName()
 
-        let previousPolicy = NSApplication.shared.activationPolicy()
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            NSApplication.shared.setActivationPolicy(.regular)
             NSApplication.shared.activate()
-        }
-        defer {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-               previousPolicy == .accessory {
-                NSApplication.shared.setActivationPolicy(.accessory)
-            }
         }
 
         guard panel.runModal() == .OK, var url = panel.url else {
@@ -623,16 +615,8 @@ enum WhiteboardPDFExporter {
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = defaultFileName()
 
-        let previousPolicy = NSApplication.shared.activationPolicy()
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            NSApplication.shared.setActivationPolicy(.regular)
             NSApplication.shared.activate()
-        }
-        defer {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-               previousPolicy == .accessory {
-                NSApplication.shared.setActivationPolicy(.accessory)
-            }
         }
 
         guard panel.runModal() == .OK, var url = panel.url else {

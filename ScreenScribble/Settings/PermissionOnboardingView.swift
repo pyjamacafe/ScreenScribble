@@ -574,12 +574,10 @@ final class PermissionsManager {
         _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
 
-    /// Promotes ScreenScribble so native macOS TCC permission dialogs surface on top of other apps' windows.
+    /// Activates ScreenScribble (while remaining an `.accessory` menu-bar app with no Dock icon)
+    /// so native macOS TCC permission dialogs surface on top of other apps' windows.
     static func activateAppForPermissionPrompt() {
         guard !isRunningTests else { return }
-        if NSApplication.shared.activationPolicy() != .regular {
-            NSApplication.shared.setActivationPolicy(.regular)
-        }
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApplication.shared.activate()
     }
@@ -1541,7 +1539,6 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
         self.window = win
 
         if !Self.isRunningTests {
-            NSApplication.shared.setActivationPolicy(.regular)
             NSRunningApplication.current.activate(options: [.activateAllWindows])
             NSApplication.shared.activate()
         }
@@ -1561,14 +1558,6 @@ final class PermissionOnboardingWindowController: NSObject, NSWindowDelegate {
         activePermissionsManager?.cancelCycle()
         if closing == nil || closing === window {
             window = nil
-        }
-        if !Self.isRunningTests {
-            let hasOtherVisibleStandardWindow = NSApplication.shared.windows.contains {
-                $0 !== closing && $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel)
-            }
-            if !hasOtherVisibleStandardWindow {
-                NSApplication.shared.setActivationPolicy(.accessory)
-            }
         }
     }
 }
