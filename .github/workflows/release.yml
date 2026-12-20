@@ -44,7 +44,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
-          PBXPROJ="ScreenScribble.xcodeproj/project.pbxproj"
+          PBXPROJ="DemoRig.xcodeproj/project.pbxproj"
           PBX_VERSION="$(grep -m1 'MARKETING_VERSION = ' "$PBXPROJ" | sed -E 's/.*MARKETING_VERSION = ([^;]+);.*/\1/')"
           FILE_VERSION=""
           if [[ -f VERSION ]]; then
@@ -121,16 +121,16 @@ jobs:
       - name: Run unit tests before releasing
         run: |
           xcodebuild \
-            -project ScreenScribble.xcodeproj \
-            -scheme ScreenScribble \
+            -project DemoRig.xcodeproj \
+            -scheme DemoRig \
             -destination 'platform=macOS,arch=arm64' \
             test
 
       - name: Build Release app bundle
         run: |
           xcodebuild \
-            -project ScreenScribble.xcodeproj \
-            -scheme ScreenScribble \
+            -project DemoRig.xcodeproj \
+            -scheme DemoRig \
             -configuration Release \
             -destination 'platform=macOS,arch=arm64' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
@@ -142,7 +142,7 @@ jobs:
 
       - name: Verify embedded app version matches release tag
         run: |
-          APP_PLIST="$RUNNER_TEMP/DerivedData/Build/Products/Release/ScreenScribble.app/Contents/Info.plist"
+          APP_PLIST="$RUNNER_TEMP/DerivedData/Build/Products/Release/DemoRig.app/Contents/Info.plist"
           BUILT_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PLIST")
           BUILT_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PLIST")
           echo "Embedded app version: ${BUILT_VERSION} (build ${BUILT_BUILD})"
@@ -153,14 +153,14 @@ jobs:
 
       - name: Package DMG, ZIP, and SHA-256 checksums
         run: |
-          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release/ScreenScribble.app"
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release/DemoRig.app"
           DIST_DIR="$RUNNER_TEMP/dist"
           DMG_STAGE="$RUNNER_TEMP/dmg-stage"
           mkdir -p "$DIST_DIR" "$DMG_STAGE"
 
-          ZIP_NAME="ScreenScribble-${TAG}-macos27-arm64.zip"
-          DMG_NAME="ScreenScribble-${TAG}-macos27-arm64.dmg"
-          CHECKSUM_NAME="ScreenScribble-${TAG}-SHA256.txt"
+          ZIP_NAME="DemoRig-${TAG}-macos27-arm64.zip"
+          DMG_NAME="DemoRig-${TAG}-macos27-arm64.dmg"
+          CHECKSUM_NAME="DemoRig-${TAG}-SHA256.txt"
 
           # Create ZIP preserving macOS app bundle metadata and signatures
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$DIST_DIR/$ZIP_NAME"
@@ -172,7 +172,7 @@ jobs:
             cp LICENSE "$DMG_STAGE/"
           fi
           hdiutil create \
-            -volname "ScreenScribble ${TAG}" \
+            -volname "DemoRig ${TAG}" \
             -srcfolder "$DMG_STAGE" \
             -ov \
             -format UDZO \
@@ -209,13 +209,13 @@ jobs:
           cat <<EOF > "$NOTES_FILE"
           ## Installation (macOS 27 — Apple Silicon)
 
-          1. Download **\`ScreenScribble-${TAG}-macos27-arm64.dmg\`** (or the \`.zip\` archive) below.
-          2. Open the disk image and drag **ScreenScribble.app** into **\`/Applications\`**.
+          1. Download **\`DemoRig-${TAG}-macos27-arm64.dmg\`** (or the \`.zip\` archive) below.
+          2. Open the disk image and drag **DemoRig.app** into **\`/Applications\`**.
           3. **Allow the app to run (clear macOS quarantine attribute):**
              Because releases are currently ad-hoc signed and not Apple-notarized, macOS Gatekeeper may block the app on first launch. Run this command in **Terminal** after copying it to \`/Applications\`:
 
              \`\`\`bash
-             xattr -dr com.apple.quarantine "/Applications/ScreenScribble.app"
+             xattr -dr com.apple.quarantine "/Applications/DemoRig.app"
              \`\`\`
 
              *(Alternatively, try opening the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.)*
@@ -223,7 +223,7 @@ jobs:
              Core drawing requires zero permissions. Optional features (**Show Keystrokes**, **Screen Recording**, **Camera**, **Microphone**) can be reviewed and reset in **Settings → Permissions**. Because releases are ad-hoc signed, updating changes the code signature hash; if a toggle looks enabled in System Settings but stops working after an update, reset the stale entries and re-grant them:
 
              \`\`\`bash
-             for svc in Accessibility ScreenCapture Camera Microphone; do tccutil reset "\$svc" com.screenscribble.app || true; done
+             for svc in Accessibility ScreenCapture Camera Microphone; do tccutil reset "\$svc" com.demorig.app || true; done
              \`\`\`
 
           ### Verify Checksums
@@ -236,11 +236,11 @@ jobs:
           EOF
 
           gh release create "$TAG" \
-            "$DIST_DIR/ScreenScribble-${TAG}-macos27-arm64.dmg" \
-            "$DIST_DIR/ScreenScribble-${TAG}-macos27-arm64.zip" \
+            "$DIST_DIR/DemoRig-${TAG}-macos27-arm64.dmg" \
+            "$DIST_DIR/DemoRig-${TAG}-macos27-arm64.zip" \
             "$DIST_DIR/SHA256SUMS.txt" \
-            "$DIST_DIR/ScreenScribble-${TAG}-SHA256.txt" \
-            --title "ScreenScribble ${TAG}" \
+            "$DIST_DIR/DemoRig-${TAG}-SHA256.txt" \
+            --title "DemoRig ${TAG}" \
             --notes-file "$NOTES_FILE" \
             --generate-notes \
             $PRERELEASE_FLAG

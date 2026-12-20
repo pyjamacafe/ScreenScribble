@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="pyjamacafe/ScreenScribble"
-APP_NAME="ScreenScribble.app"
+REPO="pyjamacafe/DemoRig"
+APP_NAME="DemoRig.app"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 TARGET_APP="${INSTALL_DIR}/${APP_NAME}"
 REQUESTED_VERSION="${1:-${VERSION:-}}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "Error: ScreenScribble is a macOS application." >&2
+  echo "Error: DemoRig is a macOS application." >&2
   exit 1
 fi
 
@@ -196,7 +196,7 @@ if [[ ! -d "$EXTRACTED_APP" || -L "$EXTRACTED_APP" || -L "${EXTRACTED_APP}/Conte
   exit 1
 fi
 
-EXPECTED_BUNDLE_ID="com.screenscribble.app"
+EXPECTED_BUNDLE_ID="com.demorig.app"
 EXTRACTED_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${EXTRACTED_APP}/Contents/Info.plist" 2>/dev/null || true)"
 if [[ "$EXTRACTED_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]]; then
   echo "Error: Archive bundle identifier '${EXTRACTED_BUNDLE_ID}' does not match ${EXPECTED_BUNDLE_ID}; refusing to install." >&2
@@ -218,16 +218,16 @@ run_as_user() {
 }
 
 echo "==> Installing to ${TARGET_APP}..."
-# SIGTERM is handled gracefully by ScreenScribble (finalizes recordings, flushes whiteboards,
+# SIGTERM is handled gracefully by DemoRig (finalizes recordings, flushes whiteboards,
 # restores Dock/Menu Bar), so allow generous time before giving up.
-if pgrep -x ScreenScribble >/dev/null 2>&1; then
-  echo "    Asking ScreenScribble to quit gracefully..."
-  pkill -TERM -x ScreenScribble 2>/dev/null || true
+if pgrep -x DemoRig >/dev/null 2>&1; then
+  echo "    Asking DemoRig to quit gracefully..."
+  pkill -TERM -x DemoRig 2>/dev/null || true
 fi
 wait_count=0
-while pgrep -x ScreenScribble >/dev/null 2>&1; do
+while pgrep -x DemoRig >/dev/null 2>&1; do
   if [[ "$wait_count" -ge 300 ]]; then
-    echo "Error: ScreenScribble did not exit within 30 seconds. Quit it manually (finish any recording) and re-run." >&2
+    echo "Error: DemoRig did not exit within 30 seconds. Quit it manually (finish any recording) and re-run." >&2
     exit 1
   fi
   sleep 0.1
@@ -289,7 +289,7 @@ fi
 echo "==> Installed ${TARGET_APP}."
 
 if [[ "${NO_LAUNCH:-0}" != "1" ]]; then
-  echo "==> Launching ScreenScribble..."
+  echo "==> Launching DemoRig..."
   run_as_user open "$TARGET_APP"
 fi
 

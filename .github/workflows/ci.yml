@@ -31,16 +31,16 @@ jobs:
       - name: Run unit tests
         run: |
           xcodebuild \
-            -project ScreenScribble.xcodeproj \
-            -scheme ScreenScribble \
+            -project DemoRig.xcodeproj \
+            -scheme DemoRig \
             -destination 'platform=macOS,arch=arm64' \
             test
 
       - name: Verify Release build
         run: |
           xcodebuild \
-            -project ScreenScribble.xcodeproj \
-            -scheme ScreenScribble \
+            -project DemoRig.xcodeproj \
+            -scheme DemoRig \
             -configuration Release \
             -destination 'platform=macOS,arch=arm64' \
             CODE_SIGN_IDENTITY="-" \
