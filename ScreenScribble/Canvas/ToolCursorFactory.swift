@@ -15,6 +15,7 @@ enum ToolCursorFactory {
         cache.countLimit = 64
         return cache
     }()
+    private static var twinCursors: [ObjectIdentifier: NSCursor] = [:]
     private static let fallbackSRGBBlack = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
     nonisolated private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
@@ -33,13 +34,44 @@ enum ToolCursorFactory {
         }
     }
 
+    /// Returns a cached secondary `NSCursor` sharing the exact same image & hotspot as `cursor`,
+    /// allowing `forceApply(_:)` to bypass AppKit's in-process `sCurrentCursor == self` cache when
+    /// another app or WindowServer overwrote the hardware cursor while ScreenScribble is inactive.
+    static func twinCursor(for cursor: NSCursor) -> NSCursor {
+        let image = cursor.image
+        guard image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0 else {
+            return cursor
+        }
+        let key = ObjectIdentifier(cursor)
+        if let existing = twinCursors[key] {
+            return existing
+        }
+        if twinCursors.count > 128 {
+            twinCursors.removeAll(keepingCapacity: true)
+        }
+        let twin = NSCursor(image: image, hotSpot: cursor.hotSpot)
+        twinCursors[key] = twin
+        return twin
+    }
+
+    /// Forces WindowServer to apply `cursor` even when AppKit's in-process `NSCursor.current`
+    /// already points to `cursor` (which happens after another app or Menu Bar resets the cursor).
+    static func forceApply(_ cursor: NSCursor) {
+        if NSCursor.current === cursor {
+            twinCursor(for: cursor).set()
+        } else {
+            cursor.set()
+        }
+    }
+
     static func penCursor(color: PenColor, width: PenWidth) -> NSCursor {
         penCursor(nsColor: color.nsColor)
     }
 
     static func penCursor(nsColor: NSColor) -> NSCursor {
-        let srgb = nsColor.usingColorSpace(.sRGB) ?? fallbackSRGBBlack
-        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent) as NSString
+        let srgb = (nsColor.usingColorSpace(.sRGB) ?? fallbackSRGBBlack).withAlphaComponent(1.0)
+        let key = String(format: "%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent) as NSString
         if let cached = penCache.object(forKey: key) {
             return cached
         }
@@ -49,7 +81,7 @@ enum ToolCursorFactory {
         let hotSpot = arrow.hotSpot
 
         guard let recolored = recolorNativeArrowImage(arrowImage, fillNS: srgb) else {
-            penCache.setObject(arrow, forKey: key)
+            // Never poison `penCache` with the default arrow if WindowServer image data isn't ready yet.
             return arrow
         }
 
@@ -68,11 +100,16 @@ enum ToolCursorFactory {
         let pixelW = max(1, Int((size.width * scale).rounded()))
         let pixelH = max(1, Int((size.height * scale).rounded()))
 
-        let srgbFill = fillNS.usingColorSpace(.sRGB) ?? fallbackSRGBBlack
+        let srgbFill = (fillNS.usingColorSpace(.sRGB) ?? fallbackSRGBBlack).withAlphaComponent(1.0)
         let fr = Double(srgbFill.redComponent)
         let fg = Double(srgbFill.greenComponent)
         let fb = Double(srgbFill.blueComponent)
-        let (br, bg, bb): (Double, Double, Double) = (1.0, 1.0, 1.0)
+        let fillLum = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb
+        // Use a dark charcoal outline for very light board swatches (e.g. Chalk White / Lemon) so the
+        // colored cursor stays clearly visible on light content; keep crisp white border for all other colors.
+        let (br, bg, bb): (Double, Double, Double) = (fillLum > 0.82)
+            ? (0.12, 0.12, 0.14)
+            : (1.0, 1.0, 1.0)
 
         var pixels = [UInt8](repeating: 0, count: pixelW * pixelH * 4)
         let cgImage: CGImage? = pixels.withUnsafeMutableBytes { rawBuf in
@@ -139,8 +176,8 @@ enum ToolCursorFactory {
     }
 
     static func sharpieCursor(nsColor: NSColor) -> NSCursor {
-        let srgb = nsColor.usingColorSpace(.sRGB) ?? fallbackSRGBBlack
-        let key = String(format: "%.3f_%.3f_%.3f_%.3f", srgb.redComponent, srgb.greenComponent, srgb.blueComponent, srgb.alphaComponent) as NSString
+        let opaqueSRGB = (nsColor.usingColorSpace(.sRGB) ?? fallbackSRGBBlack).withAlphaComponent(1.0)
+        let key = String(format: "%.3f_%.3f_%.3f", opaqueSRGB.redComponent, opaqueSRGB.greenComponent, opaqueSRGB.blueComponent) as NSString
         if let cached = sharpieCache.object(forKey: key) {
             return cached
         }
@@ -151,7 +188,7 @@ enum ToolCursorFactory {
         let coreDiameter = max(2.0, strokeDiameter * 0.42)
         let glowRadius: CGFloat = 11.5
         let colorSpace = Self.sRGBColorSpace
-        let baseColor = srgb.cgColor
+        let baseColor = opaqueSRGB.cgColor
 
         let image = NSImage(size: NSSize(width: canvasSide, height: canvasSide), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }

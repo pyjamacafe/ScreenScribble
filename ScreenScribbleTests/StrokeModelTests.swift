@@ -127,6 +127,70 @@ final class StrokeModelTests: XCTestCase {
     }
 
     @MainActor
+    func testToolCursorFactoryForceApplyAlternatesTwinAndReflectsAllSelectedColors() {
+        let suiteName = "com.screenscribble.tests.cursor.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        state.activeTool = .pen
+        state.boardMode = .transparent
+
+        state.penColor = .red
+        let redCursor = ToolCursorFactory.cursor(for: state)
+        state.penColor = .blue
+        let blueCursor = ToolCursorFactory.cursor(for: state)
+        state.penColor = .green
+        let greenCursor = ToolCursorFactory.cursor(for: state)
+        XCTAssertFalse(redCursor === blueCursor)
+        XCTAssertFalse(blueCursor === greenCursor)
+        XCTAssertNotEqual(redCursor.image.tiffRepresentation, blueCursor.image.tiffRepresentation)
+        XCTAssertNotEqual(blueCursor.image.tiffRepresentation, greenCursor.image.tiffRepresentation)
+
+        // Primary cache identity stays stable.
+        XCTAssertTrue(ToolCursorFactory.penCursor(color: .red, width: .medium) === redCursor)
+
+        // Sharpie cursor tracks selected SharpieColor.
+        state.activeTool = .sharpie
+        state.sharpieColor = .red
+        let redSharpie = ToolCursorFactory.cursor(for: state)
+        state.sharpieColor = .lime
+        let limeSharpie = ToolCursorFactory.cursor(for: state)
+        XCTAssertFalse(redSharpie === limeSharpie)
+        XCTAssertNotEqual(redSharpie.image.tiffRepresentation, limeSharpie.image.tiffRepresentation)
+
+        // Translucent board swatch produces the same opaque hue cursor (no invisible cursor).
+        let translucentRed = BoardPaletteColor(name: "Clear Red", red: 1.0, green: 0.1, blue: 0.1, alpha: 0.35)
+        let opaqueRed = BoardPaletteColor(name: "Solid Red", red: 1.0, green: 0.1, blue: 0.1, alpha: 1.0)
+        XCTAssertTrue(
+            ToolCursorFactory.penCursor(nsColor: translucentRed.nsColor)
+                === ToolCursorFactory.penCursor(nsColor: opaqueRed.nsColor)
+        )
+
+        // Bright board swatches (Chalk White) get a distinct dark-bordered cursor instead of white-on-white.
+        state.activeTool = .pen
+        state.boardMode = .blackboard
+        state.selectedBoardPaletteIndex = 0 // Chalk White
+        let chalkWhiteCursor = ToolCursorFactory.cursor(for: state)
+        XCTAssertNotNil(chalkWhiteCursor.image.tiffRepresentation)
+        XCTAssertFalse(chalkWhiteCursor === NSCursor.arrow)
+
+        // `forceApply` alternates between primary and twin cursors so AppKit never short-circuits re-application.
+        let twin = ToolCursorFactory.twinCursor(for: redCursor)
+        XCTAssertFalse(twin === redCursor)
+        XCTAssertEqual(twin.hotSpot, redCursor.hotSpot)
+        XCTAssertEqual(twin.image.size, redCursor.image.size)
+
+        ToolCursorFactory.forceApply(redCursor)
+        let firstCurrent = NSCursor.current
+        ToolCursorFactory.forceApply(redCursor)
+        let secondCurrent = NSCursor.current
+        XCTAssertNotNil(firstCurrent)
+        XCTAssertNotNil(secondCurrent)
+        XCTAssertFalse(firstCurrent === secondCurrent, "Consecutive forceApply calls must alternate NSCursor instances")
+    }
+
+    @MainActor
     func testConfigurableShortcutsPersistAndReset() {
         let suiteName = "com.screenscribble.tests.shortcuts.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

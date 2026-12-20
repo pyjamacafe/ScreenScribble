@@ -199,7 +199,7 @@ final class AnnotationCanvasView: NSView {
 
     var isStickyPencilLockEngaged: Bool { isStickyPencilLocked }
 
-    private var isDrawingActive: Bool {
+    var isDrawingActive: Bool {
         isDrawingPen || isDrawingSharpie || isErasing || isMarqueeSelecting || isMovingSelection
     }
 
@@ -218,6 +218,9 @@ final class AnnotationCanvasView: NSView {
 
     var onHistoryStateChanged: (() -> Void)?
     var onPassiveStateChanged: (() -> Void)?
+    var shouldYieldCursorToFloatingChrome: ((NSPoint) -> Bool)?
+    private var lastAppliedCursorID: ObjectIdentifier?
+    private var lastCursorForceTime: CFTimeInterval = 0
 
     /// [v2 contract] Monotonic counter bumped on EVERY `boardSurface` content mutation (commit, async fill,
     /// erase, move, delete, undo, redo, clear). `OverlayWindowManager` compares it against the last persisted
@@ -1287,7 +1290,11 @@ final class AnnotationCanvasView: NSView {
             super.cursorUpdate(with: event)
             return
         }
-        activeCursor().set()
+        guard !(shouldYieldCursorToFloatingChrome?(NSEvent.mouseLocation) ?? false) else { return }
+        let cursor = activeCursor()
+        lastAppliedCursorID = ObjectIdentifier(cursor)
+        lastCursorForceTime = CACurrentMediaTime()
+        ToolCursorFactory.forceApply(cursor)
     }
 
     private func activeCursor() -> NSCursor {
@@ -1743,6 +1750,7 @@ final class AnnotationCanvasView: NSView {
         if let window, !window.isKeyWindow {
             window.makeKey()
         }
+        applyCursorIfPointerInside(force: true)
         let pt = convert(event.locationInWindow, from: nil)
         handlePointerDown(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
@@ -1754,6 +1762,7 @@ final class AnnotationCanvasView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         handlePointerUp(isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
+        applyCursorIfPointerInside(force: true)
     }
 
     func handlePointerDown(at pt: CGPoint, isStylus: Bool = false, timestamp: TimeInterval = 0) {
@@ -2233,12 +2242,16 @@ final class AnnotationCanvasView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard state.isOverlayVisible else { return }
+        if !isDrawingActive {
+            refreshCursorOnHoverMove(screenPoint: NSEvent.mouseLocation)
+        }
         let pt = convert(event.locationInWindow, from: nil)
         handlePointerMoved(at: pt, isStylus: Self.isStylusEvent(event), timestamp: event.timestamp)
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard state.isOverlayVisible else { return }
+        applyCursorIfPointerInside(force: true)
         let isStylus = Self.isStylusEvent(event)
         let pt = convert(event.locationInWindow, from: nil)
         if isStylus {
@@ -2811,15 +2824,34 @@ final class AnnotationCanvasView: NSView {
         onPassiveStateChanged?()
     }
 
-    func applyCursorIfPointerInside(cursorScreenPoint: NSPoint = NSEvent.mouseLocation) {
+    private func refreshCursorOnHoverMove(screenPoint: NSPoint) {
+        let cursorID = ObjectIdentifier(activeCursor())
+        let now = CACurrentMediaTime()
+        if cursorID != lastAppliedCursorID || (now - lastCursorForceTime) >= 0.08 {
+            applyCursorIfPointerInside(cursorScreenPoint: screenPoint, force: true)
+        }
+    }
+
+    func applyCursorIfPointerInside(cursorScreenPoint: NSPoint = NSEvent.mouseLocation, force: Bool = true) {
         guard state.isOverlayVisible else { return }
+        guard window?.ignoresMouseEvents != true else { return }
+        let cursor = activeCursor()
+        let cursorID = ObjectIdentifier(cursor)
         // Use AppKit's coalesced cursor-rect invalidation only; never invoke
         // `NSWindow.resetCursorRects()` directly because doing so leaks duplicate
         // internal cursor tracking areas on every call.
-        window?.invalidateCursorRects(for: self)
+        if force || cursorID != lastAppliedCursorID {
+            window?.invalidateCursorRects(for: self)
+        }
         let localPoint = localPointFromScreen(cursorScreenPoint)
-        if bounds.contains(localPoint) {
-            activeCursor().set()
+        guard bounds.contains(localPoint) else { return }
+        guard !(shouldYieldCursorToFloatingChrome?(cursorScreenPoint) ?? false) else { return }
+        lastAppliedCursorID = cursorID
+        lastCursorForceTime = CACurrentMediaTime()
+        if force {
+            ToolCursorFactory.forceApply(cursor)
+        } else {
+            cursor.set()
         }
     }
 

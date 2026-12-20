@@ -4,7 +4,33 @@ import SwiftUI
 /// Separate floating non-activating NSPanel for the macOS 27 Liquid Glass toolbar.
 /// Isolated from CanvasPanel so it stays clickable during Pass-Through mode and never triggers
 /// SwiftUI layout work during 120Hz canvas drawing.
+private final class ToolbarHostingView: NSHostingView<FloatingToolbarView> {
+    var onPointerExited: (() -> Void)?
+    private var trackingAreaRef: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onPointerExited?()
+    }
+}
+
 final class ToolbarPanel: NSPanel {
+    var onPointerExited: (() -> Void)?
     private var hasPositionedInitially = false
     /// L5: horizontal center the user chose (initial bottom-center placement or a manual drag). Drawer
     /// open/close resizes anchor on THIS center — the clamped on-screen center of a wide drawer near a
@@ -34,7 +60,10 @@ final class ToolbarPanel: NSPanel {
         let rootView = FloatingToolbarView(state: state) { [weak self] newSize in
             self?.resizeKeepingBottomCenter(to: newSize)
         }
-        let hosting = NSHostingView(rootView: rootView)
+        let hosting = ToolbarHostingView(rootView: rootView)
+        hosting.onPointerExited = { [weak self] in
+            self?.onPointerExited?()
+        }
         contentView = hosting
 
         moveObserver = NotificationCenter.default.addObserver(

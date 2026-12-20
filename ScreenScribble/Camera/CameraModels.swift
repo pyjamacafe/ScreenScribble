@@ -743,8 +743,8 @@ enum CameraTuckEdge: String, Codable, Equatable, Sendable {
     case left
     case right
 
-    /// Width of the peeking handle tab left visible at the screen edge when tucked.
-    static let handlePeekWidth: CGFloat = 28
+    /// Width of the peeking handle tab left visible at the screen edge when tucked (matches native macOS PiP).
+    static let handlePeekWidth: CGFloat = 32
 
     /// Detects whether a dragged camera frame was pushed far enough past an outer left/right
     /// display edge to tuck. Avoids tucking on edges that border another connected display

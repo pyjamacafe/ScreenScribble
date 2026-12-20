@@ -83,6 +83,8 @@ final class OverlayWindowManager {
     private var activeBoardSceneIndex: Int = -1
     private var focusGlobalMouseMonitor: Any?
     private var lastGlobalFocusDispatchTime: CFTimeInterval = 0
+    private var wasPointerOverNonCanvasChrome: Bool = false
+    private var lastGlobalCursorRefreshTime: CFTimeInterval = 0
     private var pendingGlobalFocusPoint: (point: NSPoint, timestamp: TimeInterval, isStylus: Bool)?
     private var pendingGlobalFocusFlush: DispatchWorkItem?
     private static let focusCoalesceInterval: CFTimeInterval = 1.0 / 60.0
@@ -510,13 +512,42 @@ final class OverlayWindowManager {
         syncCameraWindowLevels()
     }
 
-    /// Global `.mouseMoved` monitor active ONLY while Focus spotlight is visible & interactive.
-    /// Needed because `CanvasPanel` is a `.nonactivatingPanel` (ScreenScribble isn't the active app),
-    /// so macOS delivers hover `mouseMoved` events globally rather than to the background window.
-    /// Runs synchronously on MainActor (zero Task allocation per mouse event) and coalesces high-poll-rate
-    /// bursts (>120Hz) so WindowServer & OBS ScreenCaptureKit are never flooded with redundant commits.
+    /// Returns `true` when `screenPoint` is over floating chrome (active menu, visible ToolbarPanel,
+    /// interactive camera overlay / tucked PiP tab, or the macOS Menu Bar in transparent mode) so the
+    /// canvas yields the cursor to that chrome instead of overriding it with the tool cursor.
+    func isPointerOverNonCanvasChrome(at screenPoint: NSPoint) -> Bool {
+        if isMenuTracking {
+            return true
+        }
+        if let toolbarPanel, toolbarPanel.isVisible, NSMouseInRect(screenPoint, toolbarPanel.frame, false) {
+            return true
+        }
+        for panel in cameraOverlayPanels.values where panel.isVisible && !panel.ignoresMouseEvents {
+            if panel.isTucked {
+                let winPt = panel.convertPoint(fromScreen: screenPoint)
+                let localPt = panel.overlayContentView.convert(winPt, from: nil)
+                if panel.overlayContentView.tuckHandleFrameInContent.contains(localPt) {
+                    return true
+                }
+            } else if NSMouseInRect(screenPoint, panel.frame, false) {
+                return true
+            }
+        }
+        if state.boardMode == .transparent,
+           let screen = NSScreen.screens.first(where: { NSMouseInRect(screenPoint, $0.frame, false) }),
+           screen.frame.maxY > screen.visibleFrame.maxY,
+           screenPoint.y >= screen.visibleFrame.maxY {
+            return true
+        }
+        return false
+    }
+
+    /// Global `.mouseMoved` monitor active while the overlay is visible & interactive (0% idle CPU when hidden).
+    /// Needed because `CanvasPanel` is a `.nonactivatingPanel` (ScreenScribble isn't the active app), so macOS
+    /// delivers hover `mouseMoved` events globally — driving both Focus spotlight tracking and reliable colored
+    /// cursor restoration after leaving the Menu Bar, Toolbar, Camera PiP tab, or another app.
     private func syncFocusGlobalMouseMonitor() {
-        let shouldMonitor = state.isOverlayVisible && state.activeTool == .focus && state.boardMode == .transparent && !isMenuTracking
+        let shouldMonitor = state.isOverlayVisible && !isMenuTracking
         if shouldMonitor {
             guard focusGlobalMouseMonitor == nil else { return }
             focusGlobalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
@@ -526,16 +557,33 @@ final class OverlayWindowManager {
                 let isStylus = AnnotationCanvasView.isStylusEvent(event)
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts, isStylus: isStylus)
+                        self?.handleGlobalOverlayMouseMoved(at: loc, timestamp: ts, isStylus: isStylus)
                     }
                 } else {
                     DispatchQueue.main.async { [weak self] in
-                        self?.coalesceGlobalFocusMouseMoved(at: loc, timestamp: ts, isStylus: isStylus)
+                        self?.handleGlobalOverlayMouseMoved(at: loc, timestamp: ts, isStylus: isStylus)
                     }
                 }
             }
         } else {
             stopFocusGlobalMouseMonitor()
+        }
+    }
+
+    private func handleGlobalOverlayMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval, isStylus: Bool) {
+        guard state.isOverlayVisible, !isMenuTracking else { return }
+        if state.activeTool == .focus && state.boardMode == .transparent {
+            coalesceGlobalFocusMouseMoved(at: screenPoint, timestamp: timestamp, isStylus: isStylus)
+        }
+        let overChrome = isPointerOverNonCanvasChrome(at: screenPoint)
+        let justExitedChrome = wasPointerOverNonCanvasChrome && !overChrome
+        wasPointerOverNonCanvasChrome = overChrome
+        if !overChrome, !canvasPanels.values.contains(where: { $0.view.isDrawingActive }) {
+            let now = CACurrentMediaTime()
+            if justExitedChrome || (now - lastGlobalCursorRefreshTime) >= 0.08 {
+                lastGlobalCursorRefreshTime = now
+                applyActiveCursorOnce(at: screenPoint)
+            }
         }
     }
 
@@ -547,6 +595,7 @@ final class OverlayWindowManager {
         pendingGlobalFocusFlush?.cancel()
         pendingGlobalFocusFlush = nil
         pendingGlobalFocusPoint = nil
+        wasPointerOverNonCanvasChrome = false
     }
 
     private func coalesceGlobalFocusMouseMoved(at screenPoint: NSPoint, timestamp: TimeInterval, isStylus: Bool) {
@@ -590,11 +639,10 @@ final class OverlayWindowManager {
         pendingCursorWorkItems.removeAll()
     }
 
-    private func applyActiveCursorOnce() {
+    private func applyActiveCursorOnce(at cursorLocation: NSPoint = NSEvent.mouseLocation) {
         guard state.isOverlayVisible, !isMenuTracking else { return }
-        let loc = NSEvent.mouseLocation
         for entry in canvasPanels.values {
-            entry.view.applyCursorIfPointerInside(cursorScreenPoint: loc)
+            entry.view.applyCursorIfPointerInside(cursorScreenPoint: cursorLocation, force: true)
         }
     }
 
@@ -609,14 +657,18 @@ final class OverlayWindowManager {
         let nextTick = DispatchWorkItem { [weak self] in
             self?.applyActiveCursorOnce()
         }
-        let delayed = DispatchWorkItem { [weak self] in
+        let delayed60 = DispatchWorkItem { [weak self] in
+            self?.applyActiveCursorOnce()
+        }
+        let delayed160 = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.applyActiveCursorOnce()
             self.pendingCursorWorkItems.removeAll()
         }
-        pendingCursorWorkItems = [nextTick, delayed]
+        pendingCursorWorkItems = [nextTick, delayed60, delayed160]
         DispatchQueue.main.async(execute: nextTick)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: delayed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: delayed60)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: delayed160)
     }
 
     private func reconcileScreens(createMissingPanels: Bool) {
@@ -675,9 +727,15 @@ final class OverlayWindowManager {
         canvasView.onPassiveStateChanged = { [weak self] in
             self?.refreshHistoryState(scheduleAutoSave: false)
         }
+        canvasView.shouldYieldCursorToFloatingChrome = { [weak self] screenPoint in
+            self?.isPointerOverNonCanvasChrome(at: screenPoint) ?? false
+        }
         panel.contentView = canvasView
         panel.onKeyDown = { [weak self] event in
             self?.handleCanvasKeyEvent(event, on: id) ?? false
+        }
+        panel.onDidBecomeKey = { [weak self] in
+            self?.applyActiveCursorOnce()
         }
         canvasPanels[id] = (panel, canvasView)
         observedBoardContentGenerations[id] = (ObjectIdentifier(canvasView), canvasView.boardContentGeneration)
@@ -733,6 +791,9 @@ final class OverlayWindowManager {
     private func ensureToolbarPanel() -> Bool {
         guard toolbarPanel == nil else { return false }
         let panel = ToolbarPanel(state: state)
+        panel.onPointerExited = { [weak self] in
+            self?.applyActiveCursorNowAndNextTick()
+        }
         toolbarPanel = panel
         applyChromeCaptureExclusion()
         return true
@@ -1034,6 +1095,10 @@ final class OverlayWindowManager {
                 }
                 created.onNeedsZOrderSync = { [weak self] in
                     self?.applyCameraZOrder()
+                }
+                created.overlayContentView.onTuckHandleHoverExited = { [weak self] in
+                    guard let self, self.state.isOverlayVisible else { return }
+                    self.applyActiveCursorNowAndNextTick()
                 }
                 cameraOverlayPanels[cameraID] = created
                 created.orderFrontRegardless()
@@ -1341,9 +1406,13 @@ final class OverlayWindowManager {
         guard state.showCameraOverlay else { return }
         let cursor = NSEvent.mouseLocation
         if optionHeld != lastOptionKeyHeld {
+            let wasOptionHeld = lastOptionKeyHeld
             lastOptionKeyHeld = optionHeld
             if applyEffectiveCameraWindowLevels(optionKeyHeld: optionHeld) {
                 applyCameraZOrder()
+            }
+            if wasOptionHeld && !optionHeld && state.isOverlayVisible {
+                applyActiveCursorNowAndNextTick()
             }
         }
 
@@ -1738,10 +1807,9 @@ final class OverlayWindowManager {
 
     // MARK: - Synchronization
 
-    /// The toolbar panel is shown when the user enabled it, and ALWAYS (as a compact exit pill) while an
-    /// opaque board hides the Menu Bar and Dock (M16) so mouse / stylus-only users always have a way out.
+    /// The toolbar panel is shown only when the overlay is visible AND the user explicitly toggled it on.
     var shouldShowToolbarPanel: Bool {
-        state.isOverlayVisible && (state.isToolbarVisible || state.boardMode != .transparent)
+        state.isOverlayVisible && state.isToolbarVisible
     }
 
     private func syncToolbarVisibility() {
@@ -1787,6 +1855,9 @@ final class OverlayWindowManager {
     private func syncVisualConfig() {
         for entry in canvasPanels.values {
             entry.view.syncVisualConfig()
+        }
+        if state.isOverlayVisible {
+            applyActiveCursorNowAndNextTick()
         }
     }
 

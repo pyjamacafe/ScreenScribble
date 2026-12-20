@@ -596,6 +596,385 @@ final class CameraCaptionPillView: NSView {
     }
 }
 
+// MARK: - Native macOS Picture-in-Picture Edge Tuck Tab
+
+/// Dark smoked-glass edge tab styled after macOS `PIPAgent`'s stashed Picture-in-Picture handle:
+/// flush square corners against the screen bezel, continuous rounded inner corners, open-bezel
+/// hairline rim, and a tall white `chevron.compact.*` indicator that illuminates subtly on hover.
+@MainActor
+final class CameraPiPTuckTabView: NSView {
+    private let visualEffectView: NSVisualEffectView
+    private let overlayView: NSView
+    private let scrimLayer = CALayer()
+    private let overlayMaskLayer = CAShapeLayer()
+    private let outerBorderLayer = CAShapeLayer()
+    private let innerRimLayer = CAShapeLayer()
+    private let chevronImageView = NSImageView(frame: .zero)
+
+    private var currentEdge: CameraTuckEdge = .right
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+    private var lastMaskCacheKey: MaskCacheKey?
+    private var lastSymbolKey: SymbolCacheKey?
+
+    private struct MaskCacheKey: Equatable {
+        let widthX2: Int
+        let heightX2: Int
+        let edge: CameraTuckEdge
+    }
+
+    private struct SymbolCacheKey: Equatable {
+        let edge: CameraTuckEdge
+        let pointSize: Int
+    }
+
+    var onHoverExited: (() -> Void)?
+
+    private(set) var currentSymbolNameForTesting: String?
+    private(set) var configuredEdgeForTesting: CameraTuckEdge?
+    var isHoveredForTesting: Bool { isHovered }
+
+    override init(frame frameRect: NSRect) {
+        self.visualEffectView = NSVisualEffectView(frame: NSRect(origin: .zero, size: frameRect.size))
+        self.overlayView = NSView(frame: NSRect(origin: .zero, size: frameRect.size))
+
+        super.init(frame: frameRect)
+
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        visualEffectView.material = .hudWindow
+        visualEffectView.blendingMode = .behindWindow
+        visualEffectView.state = .active
+        visualEffectView.appearance = NSAppearance(named: .vibrantDark)
+        visualEffectView.autoresizingMask = [.width, .height]
+
+        overlayView.wantsLayer = true
+        overlayView.layer?.backgroundColor = NSColor.clear.cgColor
+        overlayView.autoresizingMask = [.width, .height]
+
+        let noActions: [String: CAAction] = [
+            "path": NSNull(),
+            "frame": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "backgroundColor": NSNull(),
+            "strokeColor": NSNull()
+        ]
+        scrimLayer.actions = noActions
+        overlayMaskLayer.actions = noActions
+        outerBorderLayer.actions = noActions
+        innerRimLayer.actions = noActions
+
+        scrimLayer.backgroundColor = Self.scrimColor(hovered: false)
+        overlayView.layer?.addSublayer(scrimLayer)
+
+        outerBorderLayer.fillColor = nil
+        outerBorderLayer.strokeColor = NSColor(white: 0.0, alpha: 0.36).cgColor
+        outerBorderLayer.lineWidth = 0.75
+        outerBorderLayer.lineCap = .round
+        outerBorderLayer.lineJoin = .round
+        overlayView.layer?.addSublayer(outerBorderLayer)
+
+        innerRimLayer.fillColor = nil
+        innerRimLayer.strokeColor = Self.innerRimColor(hovered: false)
+        innerRimLayer.lineWidth = 1.0
+        innerRimLayer.lineCap = .round
+        innerRimLayer.lineJoin = .round
+        overlayView.layer?.addSublayer(innerRimLayer)
+
+        overlayView.layer?.mask = overlayMaskLayer
+
+        chevronImageView.imageScaling = .scaleNone
+        chevronImageView.contentTintColor = Self.chevronTintColor(hovered: false)
+        chevronImageView.wantsLayer = true
+        chevronImageView.layer?.shadowColor = NSColor.black.cgColor
+        chevronImageView.layer?.shadowOpacity = 0.38
+        chevronImageView.layer?.shadowRadius = 2.0
+        chevronImageView.layer?.shadowOffset = CGSize(width: 0, height: -0.5)
+
+        addSubview(visualEffectView)
+        addSubview(overlayView)
+        addSubview(chevronImageView)
+
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Show Camera Overlay")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        superview?.menu(for: event)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.pointingHand.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setHovered(true, animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHovered(false, animated: true)
+        onHoverExited?()
+    }
+
+    func resetHoverState() {
+        setHovered(false, animated: false)
+    }
+
+    func configure(for edge: CameraTuckEdge) {
+        currentEdge = edge
+        configuredEdgeForTesting = edge
+        updateSymbolIfNeeded()
+        updateGeometryAndMasks()
+        layoutChevron(animated: false)
+    }
+
+    override func layout() {
+        super.layout()
+        updateSymbolIfNeeded()
+        updateGeometryAndMasks()
+        layoutChevron(animated: false)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        lastMaskCacheKey = nil
+        updateGeometryAndMasks()
+    }
+
+    private func setHovered(_ hovered: Bool, animated: Bool) {
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        let targetScrim = Self.scrimColor(hovered: hovered)
+        let targetRim = Self.innerRimColor(hovered: hovered)
+        let targetTint = Self.chevronTintColor(hovered: hovered)
+
+        if animated {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            scrimLayer.backgroundColor = targetScrim
+            innerRimLayer.strokeColor = targetRim
+            CATransaction.commit()
+            chevronImageView.contentTintColor = targetTint
+            layoutChevron(animated: true)
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            scrimLayer.backgroundColor = targetScrim
+            innerRimLayer.strokeColor = targetRim
+            CATransaction.commit()
+            chevronImageView.contentTintColor = targetTint
+            layoutChevron(animated: false)
+        }
+    }
+
+    private func updateSymbolIfNeeded() {
+        let pointSize = bounds.height < 80 ? max(18, Int(round(bounds.height * 0.28))) : 26
+        let key = SymbolCacheKey(edge: currentEdge, pointSize: pointSize)
+        guard lastSymbolKey != key else { return }
+        lastSymbolKey = key
+        let symbolName = (currentEdge == .left) ? "chevron.compact.right" : "chevron.compact.left"
+        currentSymbolNameForTesting = symbolName
+        let config = NSImage.SymbolConfiguration(pointSize: CGFloat(pointSize), weight: .semibold)
+        chevronImageView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Show Camera")?
+            .withSymbolConfiguration(config)
+    }
+
+    private func layoutChevron(animated: Bool) {
+        let nudge: CGFloat = isHovered ? (currentEdge == .left ? 1.5 : -1.5) : 0
+        // Slight optical bias away from the bezel edge so the compact chevron feels centered inside the rounded tab.
+        let opticalOffset: CGFloat = (currentEdge == .left) ? -0.5 : 0.5
+        let targetFrame = NSRect(
+            x: opticalOffset + nudge,
+            y: 0,
+            width: bounds.width,
+            height: bounds.height
+        )
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.chevronImageView.animator().frame = targetFrame
+            }
+        } else {
+            chevronImageView.frame = targetFrame
+        }
+    }
+
+    private func updateGeometryAndMasks() {
+        let rect = bounds
+        guard rect.width > 1, rect.height > 1 else { return }
+
+        visualEffectView.frame = rect
+        overlayView.frame = rect
+        let r = Self.effectiveCornerRadius(for: rect.size)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scrimLayer.frame = rect
+        overlayMaskLayer.frame = rect
+        overlayMaskLayer.path = Self.bezelFlushTabPath(in: rect, edge: currentEdge, cornerRadius: r)
+        outerBorderLayer.frame = rect
+        outerBorderLayer.path = Self.openBezelRimPath(in: rect, edge: currentEdge, cornerRadius: r, inset: 0.375)
+        innerRimLayer.frame = rect
+        innerRimLayer.path = Self.openBezelRimPath(in: rect, edge: currentEdge, cornerRadius: max(0, r - 0.75), inset: 0.75)
+        CATransaction.commit()
+
+        let cacheKey = MaskCacheKey(
+            widthX2: Int((rect.width * 2).rounded()),
+            heightX2: Int((rect.height * 2).rounded()),
+            edge: currentEdge
+        )
+        if lastMaskCacheKey != cacheKey {
+            lastMaskCacheKey = cacheKey
+            visualEffectView.maskImage = Self.makeMaskImage(size: rect.size, edge: currentEdge, cornerRadius: r)
+        }
+    }
+
+    static func effectiveCornerRadius(for size: CGSize) -> CGFloat {
+        min(12, min(size.width * 0.45, size.height * 0.25))
+    }
+
+    /// Closed silhouette path: square (`0 pt`) corners flush with the screen bezel, rounded (`cornerRadius`) inner corners.
+    nonisolated static func bezelFlushTabPath(in rect: CGRect, edge: CameraTuckEdge, cornerRadius: CGFloat) -> CGPath {
+        let r = max(0, min(cornerRadius, min(rect.width, rect.height * 0.5)))
+        let path = CGMutablePath()
+        switch edge {
+        case .right:
+            // Flush against right bezel (maxX): rounded top-left & bottom-left, square top-right & bottom-right.
+            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addArc(
+                tangent1End: CGPoint(x: rect.minX, y: rect.minY),
+                tangent2End: CGPoint(x: rect.minX, y: rect.maxY),
+                radius: r
+            )
+            path.addArc(
+                tangent1End: CGPoint(x: rect.minX, y: rect.maxY),
+                tangent2End: CGPoint(x: rect.maxX, y: rect.maxY),
+                radius: r
+            )
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.closeSubpath()
+        case .left:
+            // Flush against left bezel (minX): rounded top-right & bottom-right, square top-left & bottom-left.
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addArc(
+                tangent1End: CGPoint(x: rect.maxX, y: rect.minY),
+                tangent2End: CGPoint(x: rect.maxX, y: rect.maxY),
+                radius: r
+            )
+            path.addArc(
+                tangent1End: CGPoint(x: rect.maxX, y: rect.maxY),
+                tangent2End: CGPoint(x: rect.minX, y: rect.maxY),
+                radius: r
+            )
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.closeSubpath()
+        }
+        return path
+    }
+
+    /// Open 3-sided border/specular rim path omitting the vertical bezel-flush edge so no seam appears on the monitor edge.
+    nonisolated static func openBezelRimPath(
+        in rect: CGRect,
+        edge: CameraTuckEdge,
+        cornerRadius: CGFloat,
+        inset: CGFloat
+    ) -> CGPath {
+        let minY = rect.minY + inset
+        let maxY = rect.maxY - inset
+        let path = CGMutablePath()
+        guard maxY > minY else { return path }
+        let r = max(0, min(cornerRadius, (maxY - minY) * 0.5))
+        switch edge {
+        case .right:
+            let innerX = rect.minX + inset
+            let rClamped = min(r, max(0, rect.maxX - innerX))
+            path.move(to: CGPoint(x: rect.maxX, y: minY))
+            path.addArc(
+                tangent1End: CGPoint(x: innerX, y: minY),
+                tangent2End: CGPoint(x: innerX, y: maxY),
+                radius: rClamped
+            )
+            path.addArc(
+                tangent1End: CGPoint(x: innerX, y: maxY),
+                tangent2End: CGPoint(x: rect.maxX, y: maxY),
+                radius: rClamped
+            )
+            path.addLine(to: CGPoint(x: rect.maxX, y: maxY))
+        case .left:
+            let innerX = rect.maxX - inset
+            let rClamped = min(r, max(0, innerX - rect.minX))
+            path.move(to: CGPoint(x: rect.minX, y: minY))
+            path.addArc(
+                tangent1End: CGPoint(x: innerX, y: minY),
+                tangent2End: CGPoint(x: innerX, y: maxY),
+                radius: rClamped
+            )
+            path.addArc(
+                tangent1End: CGPoint(x: innerX, y: maxY),
+                tangent2End: CGPoint(x: rect.minX, y: maxY),
+                radius: rClamped
+            )
+            path.addLine(to: CGPoint(x: rect.minX, y: maxY))
+        }
+        return path
+    }
+
+    private static func makeMaskImage(size: CGSize, edge: CameraTuckEdge, cornerRadius: CGFloat) -> NSImage {
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.addPath(bezelFlushTabPath(in: rect, edge: edge, cornerRadius: cornerRadius))
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fillPath()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    private static func scrimColor(hovered: Bool) -> CGColor {
+        NSColor(white: 0.06, alpha: hovered ? 0.28 : 0.44).cgColor
+    }
+
+    private static func innerRimColor(hovered: Bool) -> CGColor {
+        NSColor(white: 1.0, alpha: hovered ? 0.32 : 0.18).cgColor
+    }
+
+    private static func chevronTintColor(hovered: Bool) -> NSColor {
+        NSColor(white: 1.0, alpha: hovered ? 1.0 : 0.84)
+    }
+}
+
 // MARK: - GPU-Composited Camera Overlay Content View
 
 final class CameraOverlayContentView: NSView {
@@ -636,6 +1015,13 @@ final class CameraOverlayContentView: NSView {
     var videoFrameInContent: CGRect { sharpVideoHostView.frame }
     var captionFrameInContent: CGRect { captionPillView.frame }
     var tuckHandleFrameInContent: CGRect { tuckHandleView.frame }
+    var tuckHandleSymbolNameForTesting: String? { tuckHandleView.currentSymbolNameForTesting }
+    var tuckHandleConfiguredEdgeForTesting: CameraTuckEdge? { tuckHandleView.configuredEdgeForTesting }
+    var isTuckHandleHoveredForTesting: Bool { tuckHandleView.isHoveredForTesting }
+    var onTuckHandleHoverExited: (() -> Void)? {
+        get { tuckHandleView.onHoverExited }
+        set { tuckHandleView.onHoverExited = newValue }
+    }
     var captionAlphaForTesting: CGFloat { captionPillView.alphaValue }
     var isVideoHostHiddenForTesting: Bool { sharpVideoHostView.isHidden }
 
@@ -664,9 +1050,8 @@ final class CameraOverlayContentView: NSView {
     private let hoverBlurView: NSVisualEffectView
     private var wantsHoverBlur = false
 
-    // PiP-style edge tuck handle (interactive floating chrome shown when tucked to left/right screen edge)
-    private let tuckHandleView: NSGlassEffectView
-    private let tuckChevronView: NSImageView
+    // PiP-style edge tuck handle (dark smoked-glass tab flush to the screen bezel)
+    private let tuckHandleView: CameraPiPTuckTabView
     private var tuckedEdge: CameraTuckEdge? = nil
 
     // Drag tracking state
@@ -741,18 +1126,9 @@ final class CameraOverlayContentView: NSView {
         self.hoverBlurView.alphaValue = 0
         self.hoverBlurView.isHidden = true
 
-        self.tuckHandleView = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
-        self.tuckHandleView.style = .regular
-        self.tuckHandleView.cornerRadius = 11
-        self.tuckHandleView.effectIsInteractive = true
+        self.tuckHandleView = CameraPiPTuckTabView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 96))
         self.tuckHandleView.isHidden = true
         self.tuckHandleView.alphaValue = 0
-
-        self.tuckChevronView = NSImageView(frame: NSRect(x: 0, y: 0, width: CameraTuckEdge.handlePeekWidth, height: 64))
-        self.tuckChevronView.autoresizingMask = [.width, .height]
-        self.tuckChevronView.imageScaling = .scaleNone
-        self.tuckChevronView.contentTintColor = .labelColor
-        self.tuckHandleView.contentView = self.tuckChevronView
 
         super.init(frame: frame)
 
@@ -794,17 +1170,15 @@ final class CameraOverlayContentView: NSView {
         tuckedEdge = edge
         let isTucked = (edge != nil)
         if let edge {
-            let symbolName = (edge == .left) ? "chevron.right" : "chevron.left"
-            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
-            tuckChevronView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Show Camera")?
-                .withSymbolConfiguration(config)
             tuckHandleView.isHidden = false
             layoutTuckHandle()
+            tuckHandleView.configure(for: edge)
             wantsHoverBlur = false
             hoverBlurView.alphaValue = 0
             hoverBlurView.isHidden = true
             hoverBlurView.state = .inactive
         } else {
+            tuckHandleView.resetHoverState()
             sharpVideoHostView.isHidden = false
             sharpPreviewLayer.isHidden = false
             if profile.caption.hasVisibleText {
@@ -859,11 +1233,11 @@ final class CameraOverlayContentView: NSView {
         guard let edge = tuckedEdge else { return }
         let videoRect = sharpVideoHostView.frame.height > 1 ? sharpVideoHostView.frame : bounds
         let handleW = CameraTuckEdge.handlePeekWidth
-        let handleH = min(64, max(44, videoRect.height * 0.36))
+        let handleH = min(112, max(68, round(videoRect.height * 0.56)))
         let y = videoRect.minY + round((videoRect.height - handleH) * 0.5)
         let x: CGFloat = (edge == .left) ? (bounds.width - handleW) : 0
         tuckHandleView.frame = NSRect(x: x, y: y, width: handleW, height: handleH)
-        tuckChevronView.frame = tuckHandleView.bounds
+        tuckHandleView.configure(for: edge)
     }
 
     func setFullScreen(_ fullScreen: Bool, deferMaskRebuild: Bool = false) {

@@ -23,6 +23,7 @@ final class CanvasPanel: NSPanel {
     nonisolated static let keyboardCleaningHUDLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 6)
 
     var onKeyDown: ((NSEvent) -> Bool)?
+    var onDidBecomeKey: (() -> Void)?
     private var lastUnhandledCommandKeyEquivalent: (timestamp: TimeInterval, keyCode: UInt16)?
 
     init(screenFrame: NSRect) {
@@ -57,6 +58,11 @@ final class CanvasPanel: NSPanel {
 
     override var canBecomeKey: Bool { !ignoresMouseEvents }
     override var canBecomeMain: Bool { false }
+
+    override func becomeKey() {
+        super.becomeKey()
+        onDidBecomeKey?()
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command),

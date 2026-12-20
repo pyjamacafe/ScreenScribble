@@ -1729,4 +1729,50 @@ final class CameraOverlayTests: XCTestCase {
         XCTAssertTrue(panel.overlayContentView.isCaptionVisible)
         XCTAssertEqual(panel.overlayContentView.captionAlphaForTesting, 0.42, accuracy: 0.001)
     }
+
+    @MainActor
+    func testPiPTuckTabUsesCompactChevronBezelFlushMaskAndHoverState() {
+        XCTAssertEqual(CameraTuckEdge.handlePeekWidth, 32)
+
+        let tabRect = CGRect(x: 0, y: 0, width: 32, height: 100)
+        let rightPath = CameraPiPTuckTabView.bezelFlushTabPath(in: tabRect, edge: .right, cornerRadius: 12)
+        // Outer right bezel corners (maxX, minY) and (maxX, maxY) must be square (inside/on path bounds).
+        XCTAssertTrue(rightPath.contains(CGPoint(x: 31.5, y: 0.5)), "Right bezel bottom corner must be square")
+        XCTAssertTrue(rightPath.contains(CGPoint(x: 31.5, y: 99.5)), "Right bezel top corner must be square")
+        // Inner left corners must be rounded (pixel at (0.5, 0.5) clipped outside radius 12 curve).
+        XCTAssertFalse(rightPath.contains(CGPoint(x: 0.5, y: 0.5)), "Inner left bottom corner must be rounded")
+        XCTAssertFalse(rightPath.contains(CGPoint(x: 0.5, y: 99.5)), "Inner left top corner must be rounded")
+
+        let leftPath = CameraPiPTuckTabView.bezelFlushTabPath(in: tabRect, edge: .left, cornerRadius: 12)
+        XCTAssertTrue(leftPath.contains(CGPoint(x: 0.5, y: 0.5)), "Left bezel bottom corner must be square")
+        XCTAssertTrue(leftPath.contains(CGPoint(x: 0.5, y: 99.5)), "Left bezel top corner must be square")
+        XCTAssertFalse(leftPath.contains(CGPoint(x: 31.5, y: 0.5)), "Inner right bottom corner must be rounded")
+        XCTAssertFalse(leftPath.contains(CGPoint(x: 31.5, y: 99.5)), "Inner right top corner must be rounded")
+
+        let session = AVCaptureSession()
+        let panel = CameraOverlayPanel(
+            cameraID: "cam-pip-tab",
+            cameraName: "PiP Cam",
+            session: session,
+            profile: .default
+        )
+        defer {
+            panel.detachSession()
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        panel.tuck(to: .right, in: visible, animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel.overlayContentView.tuckHandleConfiguredEdgeForTesting, .right)
+        XCTAssertEqual(panel.overlayContentView.tuckHandleSymbolNameForTesting, "chevron.compact.left")
+        XCTAssertEqual(panel.overlayContentView.tuckHandleFrameInContent.width, 32, accuracy: 0.5)
+
+        panel.tuck(to: .left, in: visible, animated: false)
+        panel.overlayContentView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel.overlayContentView.tuckHandleConfiguredEdgeForTesting, .left)
+        XCTAssertEqual(panel.overlayContentView.tuckHandleSymbolNameForTesting, "chevron.compact.right")
+        XCTAssertEqual(panel.overlayContentView.tuckHandleFrameInContent.width, 32, accuracy: 0.5)
+    }
 }

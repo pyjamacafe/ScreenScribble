@@ -1175,8 +1175,8 @@ final class OverlayWindowManagerRegressionTests: XCTestCase {
         XCTAssertEqual(NewestFirstHStack.visibleTrailingCount(widths: [100, 900], spacing: 8, maxWidth: 500), 1, "Newest pill always shown")
     }
 
-    // M16 (board exit) + H2 (chrome exclusion) policy.
-    func testToolbarShownAsExitAffordanceOnOpaqueBoardAndCaptureExclusionPolicy() {
+    // Toolbar stays hidden unless explicitly toggled (including on Whiteboard/Blackboard) + H2 capture exclusion policy.
+    func testToolbarHiddenUnlessToggledAndCaptureExclusionPolicy() {
         let state = makeState()
         let wm = OverlayWindowManager(state: state)
         state.isOverlayVisible = true
@@ -1184,7 +1184,13 @@ final class OverlayWindowManagerRegressionTests: XCTestCase {
         state.boardMode = .transparent
         XCTAssertFalse(wm.shouldShowToolbarPanel)
         state.boardMode = .whiteboard
-        XCTAssertTrue(wm.shouldShowToolbarPanel, "Opaque board without any on-screen exit")
+        XCTAssertFalse(wm.shouldShowToolbarPanel, "Whiteboard must not show any toolbar options unless toggled on")
+        state.boardMode = .blackboard
+        XCTAssertFalse(wm.shouldShowToolbarPanel, "Blackboard must not show any toolbar options unless toggled on")
+        state.setToolbarVisible(true)
+        XCTAssertTrue(wm.shouldShowToolbarPanel)
+        state.boardMode = .whiteboard
+        XCTAssertTrue(wm.shouldShowToolbarPanel)
         state.isOverlayVisible = false
         XCTAssertFalse(wm.shouldShowToolbarPanel)
 
@@ -1195,6 +1201,24 @@ final class OverlayWindowManagerRegressionTests: XCTestCase {
         state.recordingHideToolbar = false
         XCTAssertFalse(wm.shouldExcludeToolbarFromCapture)
         wm.excludeChromeFromCapture = false
+    }
+
+    func testPointerOverNonCanvasChromeRespectsMenuBarInTransparentVsBoardModes() {
+        let state = makeState()
+        let wm = OverlayWindowManager(state: state)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.maxY > $0.visibleFrame.maxY }) else {
+            return
+        }
+        let menuBarPoint = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 2)
+        let canvasPoint = NSPoint(x: screen.frame.midX, y: screen.visibleFrame.midY)
+
+        state.boardMode = .transparent
+        XCTAssertTrue(wm.isPointerOverNonCanvasChrome(at: menuBarPoint))
+        XCTAssertFalse(wm.isPointerOverNonCanvasChrome(at: canvasPoint))
+
+        state.boardMode = .whiteboard
+        XCTAssertFalse(wm.isPointerOverNonCanvasChrome(at: menuBarPoint), "Whiteboard covers the menu bar")
+        XCTAssertFalse(wm.isPointerOverNonCanvasChrome(at: canvasPoint))
     }
 
     // L7: ⌃/⌥-modified `-` / `=` must not change pen width; plain keys still do.

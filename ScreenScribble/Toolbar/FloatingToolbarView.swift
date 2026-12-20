@@ -21,12 +21,6 @@ struct FloatingToolbarView: View {
         state.isOverlayVisible && state.isToolbarVisible
     }
 
-    /// M16: an opaque Whiteboard / Blackboard covers the macOS Menu Bar and Dock, so when the full toolbar
-    /// is hidden a compact pill stays on screen as the mouse / stylus-only way out.
-    private var showsCompactBoardExit: Bool {
-        !state.isToolbarVisible && state.boardMode != .transparent
-    }
-
     private var drawerTransition: AnyTransition {
         if reduceMotion {
             return .opacity
@@ -41,12 +35,7 @@ struct FloatingToolbarView: View {
     var body: some View {
         GlassEffectContainer(spacing: 6) {
             VStack(spacing: 8) {
-                if showsCompactBoardExit {
-                    ToolbarCompactBoardExitView(state: state, isActive: state.isOverlayVisible)
-                        .glassEffectID("compact-board-exit", in: glassNamespace)
-                } else {
-                    fullToolbarContent
-                }
+                fullToolbarContent
             }
             .padding(10)
         }
@@ -110,47 +99,6 @@ struct FloatingToolbarView: View {
                     isToolbarActive: isToolbarActive
                 )
                 .glassEffectID("main-toolbar", in: glassNamespace)
-    }
-}
-
-// MARK: - Compact Board Exit (M16)
-
-/// Minimal always-available controls while an opaque board hides the Menu Bar / Dock and the full
-/// toolbar is hidden: show the toolbar, return to the transparent overlay, or hide annotations.
-private struct ToolbarCompactBoardExitView: View {
-    @Bindable var state: SessionState
-    let isActive: Bool
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ToolbarActionButton(
-                symbol: "slider.horizontal.3",
-                help: "Show Floating Toolbar (\(state.shortcut(for: .toggleToolbar).displayString))",
-                isDisabled: false,
-                isToolbarActive: isActive
-            ) {
-                state.setToolbarVisible(true)
-            }
-            ToolbarActionButton(
-                symbol: BoardMode.transparent.symbolName,
-                help: "Exit \(state.boardMode.title) (\(state.shortcut(for: .toggleBoard).displayString))",
-                isDisabled: false,
-                isToolbarActive: isActive
-            ) {
-                state.setBoardMode(.transparent, updatePreference: false)
-            }
-            ToolbarActionButton(
-                symbol: "xmark",
-                help: "Hide Annotations (Esc)",
-                isDisabled: false,
-                isToolbarActive: isActive
-            ) {
-                state.hideOverlay()
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .glassEffect(.regular.interactive(), in: Capsule())
     }
 }
 
