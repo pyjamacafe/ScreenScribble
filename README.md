@@ -63,7 +63,7 @@ All shortcuts are customizable in **Settings → Shortcuts**.
 
 ### Quick Install (Terminal)
 
-Run one of the commands below in **Terminal** to download the latest release, verify its SHA-256 checksum, install **DemoRig.app** into `/Applications`, clear macOS quarantine attributes so Gatekeeper allows first launch, and open the app (see [scripts/install.sh](scripts/install.sh)):
+Run one of the commands below in **Terminal** to download the latest release, verify its SHA-256 checksum, install **DemoRig.app** into `/Applications`, automatically quit and remove any legacy `ScreenScribble.app` (`≤ v2.0.2`) and its stale `com.screenscribble.app` permissions, clear macOS quarantine attributes so Gatekeeper allows first launch, and open the app (see [scripts/install.sh](scripts/install.sh)):
 
 Using `curl` (built into macOS):
 
@@ -89,16 +89,20 @@ Or install directly inline with `curl` + `ditto` (clears Gatekeeper quarantine, 
   test -n "$URL"
   curl -fL "$URL" -o "$TMP/app.zip"
   ditto -xk "$TMP/app.zip" "$TMP"
-  rm -rf "/Applications/DemoRig.app"
+  pkill -TERM -x ScreenScribble 2>/dev/null || true
+  rm -rf "/Applications/DemoRig.app" "/Applications/ScreenScribble.app"
   mv "$TMP/DemoRig.app" "/Applications/DemoRig.app" 2>/dev/null || ditto "$TMP/DemoRig.app" "/Applications/DemoRig.app"
   xattr -dr com.apple.quarantine "/Applications/DemoRig.app"
   chmod -R a+rX "/Applications/DemoRig.app"
-  for svc in Accessibility ScreenCapture Camera Microphone; do tccutil reset "$svc" com.demorig.app || true; done
+  for svc in Accessibility ScreenCapture Camera Microphone; do
+    tccutil reset "$svc" com.demorig.app 2>/dev/null || true
+    tccutil reset "$svc" com.screenscribble.app 2>/dev/null || true
+  done
   echo "Installed DemoRig to /Applications/DemoRig.app"
 )
 ```
 
-> Future updates can be installed directly from the menu bar or **Settings → About** via the built-in updater.
+> **Upgrading from ScreenScribble (`≤ v2.0.2`)?** Run the Quick Install command above **once**. Because the app's bundle ID changed from `com.screenscribble.app` to `com.demorig.app`, older `ScreenScribble.app` builds fail-closed instead of overwriting themselves with `DemoRig.app`. Once `DemoRig.app` (`v2.0.3+`) is installed, all future updates work directly from the menu bar or **Settings → About** via the built-in updater.
 
 ### Manual Install
 

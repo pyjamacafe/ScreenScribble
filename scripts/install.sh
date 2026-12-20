@@ -3,8 +3,11 @@ set -euo pipefail
 
 REPO="pyjamacafe/DemoRig"
 APP_NAME="DemoRig.app"
+LEGACY_APP_NAME="ScreenScribble.app"
+LEGACY_BUNDLE_ID="com.screenscribble.app"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 TARGET_APP="${INSTALL_DIR}/${APP_NAME}"
+LEGACY_APP="${INSTALL_DIR}/${LEGACY_APP_NAME}"
 REQUESTED_VERSION="${1:-${VERSION:-}}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -234,6 +237,24 @@ while pgrep -x DemoRig >/dev/null 2>&1; do
   wait_count=$((wait_count + 1))
 done
 
+HAD_LEGACY=0
+if [[ -e "$LEGACY_APP" || -L "$LEGACY_APP" ]] || pgrep -x ScreenScribble >/dev/null 2>&1; then
+  HAD_LEGACY=1
+fi
+if pgrep -x ScreenScribble >/dev/null 2>&1; then
+  echo "    Asking legacy ScreenScribble to quit gracefully..."
+  pkill -TERM -x ScreenScribble 2>/dev/null || true
+fi
+legacy_wait=0
+while pgrep -x ScreenScribble >/dev/null 2>&1; do
+  if [[ "$legacy_wait" -ge 300 ]]; then
+    echo "Error: Legacy ScreenScribble did not exit within 30 seconds. Quit it manually (finish any recording) and re-run." >&2
+    exit 1
+  fi
+  sleep 0.1
+  legacy_wait=$((legacy_wait + 1))
+done
+
 if [[ ! -d "$INSTALL_DIR" ]]; then
   mkdir -p "$INSTALL_DIR" 2>/dev/null || sudo mkdir -p "$INSTALL_DIR"
 fi
@@ -284,6 +305,16 @@ fi
 
 if [[ "$HAD_EXISTING" -eq 1 && ( -e "$BACKUP_APP" || -L "$BACKUP_APP" ) ]]; then
   run_priv rm -rf "$BACKUP_APP"
+fi
+
+if [[ "$HAD_LEGACY" -eq 1 ]]; then
+  echo "==> Cleaning up legacy ScreenScribble installation and stale permissions..."
+  if [[ -e "$LEGACY_APP" || -L "$LEGACY_APP" ]]; then
+    run_priv rm -rf "$LEGACY_APP"
+  fi
+  for svc in Accessibility ScreenCapture Camera Microphone; do
+    run_as_user /usr/bin/tccutil reset "$svc" "$LEGACY_BUNDLE_ID" 2>/dev/null || true
+  done
 fi
 
 echo "==> Installed ${TARGET_APP}."
