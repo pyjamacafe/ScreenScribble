@@ -2292,6 +2292,7 @@ final class SessionState {
     // MARK: - Actions
 
     func toggleOverlay() {
+        guard isAppEnabled || isOverlayVisible else { return }
         onToggleOverlay?()
     }
 
@@ -2617,6 +2618,7 @@ final class SessionState {
     }
 
     func toggleKeystrokes() {
+        guard isAppEnabled else { return }
         showKeystrokes.toggle()
     }
 
@@ -2795,6 +2797,7 @@ final class SessionState {
     }
 
     func toggleCameraOverlay() {
+        guard isAppEnabled else { return }
         showCameraOverlay.toggle()
     }
 

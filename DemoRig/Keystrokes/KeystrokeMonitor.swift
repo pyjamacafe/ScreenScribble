@@ -302,7 +302,7 @@ final class KeystrokeMonitor {
         self.isRunning = true
 
         refreshPermissionStatus()
-        if !hasPermission && promptIfNeeded {
+        if !hasPermission && promptIfNeeded && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             requestPermissions()
         }
 
@@ -385,11 +385,13 @@ final class KeystrokeMonitor {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    _ = self?.processEvent(event)
+                    guard let self, self.isRunning else { return }
+                    _ = self.processEvent(event)
                 }
             } else {
                 DispatchQueue.main.async { [weak self] in
-                    _ = self?.processEvent(event)
+                    guard let self, self.isRunning else { return }
+                    _ = self.processEvent(event)
                 }
             }
         }

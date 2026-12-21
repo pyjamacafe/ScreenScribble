@@ -1246,4 +1246,50 @@ final class OverlayWindowManagerRegressionTests: XCTestCase {
         XCTAssertTrue(handler(try key(kVK_ANSI_Equal, "=", [])))
         XCTAssertNotEqual(state.penWidth, before)
     }
+
+    @MainActor
+    func testKeystrokesNeverRunOrDisplayWhileToolsDeactivated() {
+        let suiteName = "com.demorig.tests.keystrokesDeactivated.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = SessionState(defaults: defaults)
+        let controller = AppController(state: state)
+        let wm = controller.windowManager
+
+        // 1. Enabling keystrokes while tools are active starts the monitor.
+        state.showKeystrokes = true
+        XCTAssertTrue(wm.keystrokeMonitor.isRunning)
+
+        // 2. Deactivating tools stops the monitor, clears entries, and turns showKeystrokes off.
+        controller.setAppEnabled(false)
+        XCTAssertFalse(state.isAppEnabled)
+        XCTAssertFalse(state.showKeystrokes)
+        XCTAssertFalse(wm.keystrokeMonitor.isRunning)
+        XCTAssertTrue(wm.keystrokeStore.entries.isEmpty)
+
+        // 3. While deactivated, toggles/pref changes/resyncs never start the monitor or show entries.
+        state.toggleKeystrokes()
+        XCTAssertFalse(state.showKeystrokes)
+        XCTAssertFalse(wm.keystrokeMonitor.isRunning)
+
+        state.showKeystrokes = true
+        state.keystrokePosition = .topRight
+        wm.resyncPermissionDependentFeatures()
+        XCTAssertFalse(wm.keystrokeMonitor.isRunning)
+        XCTAssertTrue(wm.keystrokeStore.entries.isEmpty)
+
+        // 4. Reactivating tools restores keystrokes cleanly.
+        controller.setAppEnabled(true)
+        XCTAssertTrue(state.isAppEnabled)
+        XCTAssertTrue(state.showKeystrokes)
+        XCTAssertTrue(wm.keystrokeMonitor.isRunning)
+
+        // 5. Directly setting isAppEnabled = false immediately stops keystrokes and clears entries.
+        wm.keystrokeStore.record(label: "⌘K", maxCount: 5, duration: 2.0)
+        XCTAssertFalse(wm.keystrokeStore.entries.isEmpty)
+        state.isAppEnabled = false
+        XCTAssertFalse(wm.keystrokeMonitor.isRunning)
+        XCTAssertTrue(wm.keystrokeStore.entries.isEmpty)
+    }
 }

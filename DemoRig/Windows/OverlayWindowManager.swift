@@ -189,8 +189,14 @@ final class OverlayWindowManager {
         // (unregister all -> register all from the CURRENT `state.shortcuts`). Registering changed
         // bindings one-by-one collided with not-yet-unregistered old bindings (`eventHotKeyExistsErr`)
         // when shortcuts were swapped or reset, leaving primary global hotkeys dead.
-        state.onAppEnabledChanged = { [weak self] _ in
-            self?.reconcileActiveGlobalHotkeys()
+        state.onAppEnabledChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.reconcileActiveGlobalHotkeys()
+            if !enabled {
+                self.hideOverlay(suppressAutoClear: true)
+            }
+            self.syncKeystrokes(promptIfNeeded: false)
+            self.syncCameraOverlay(promptIfNeeded: false)
         }
         state.onAppEnabledHotkeyChanged = { [weak self] _ in
             self?.reconcileActiveGlobalHotkeys()
@@ -394,6 +400,7 @@ final class OverlayWindowManager {
     }
 
     func showOverlay() {
+        guard state.isAppEnabled else { return }
         reconcileScreens(createMissingPanels: true)
         guard !canvasPanels.isEmpty else { return }
 
@@ -880,10 +887,10 @@ final class OverlayWindowManager {
             )
         }
 
-        if state.showKeystrokes {
+        if state.isAppEnabled && state.showKeystrokes {
             if !keystrokeMonitor.isRunning {
                 keystrokeMonitor.start(promptIfNeeded: promptIfNeeded) { [weak self] label in
-                    guard let self, self.state.showKeystrokes else { return }
+                    guard let self, self.state.isAppEnabled, self.state.showKeystrokes else { return }
                     self.keystrokeStore.record(
                         label: label,
                         maxCount: self.state.keystrokeMaxCount,
@@ -922,7 +929,7 @@ final class OverlayWindowManager {
     }
 
     private func syncKeystrokeHUDPanel() {
-        guard state.showKeystrokes else {
+        guard state.isAppEnabled && state.showKeystrokes else {
             hudOrderOutTask?.cancel()
             hudOrderOutTask = nil
             closeKeystrokeHUDPanel()
@@ -1021,7 +1028,7 @@ final class OverlayWindowManager {
     }
 
     private func performCameraOverlaySync(promptIfNeeded: Bool) {
-        guard state.showCameraOverlay else {
+        guard state.isAppEnabled && state.showCameraOverlay else {
             stopCameraHoverMonitors()
             for panel in cameraOverlayPanels.values {
                 panel.detachSession()

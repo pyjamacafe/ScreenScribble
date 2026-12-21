@@ -1608,11 +1608,14 @@ private struct KeystrokesSettingsPane: View {
                 Toggle(isOn: $state.showKeystrokes) {
                     SettingsRowLabel(
                         title: "Show Keystrokes on Screen",
-                        subtitle: "Works independently of the drawing overlay. Toggle globally with \(state.shortcut(for: .toggleKeystrokes).displayString).",
+                        subtitle: state.isAppEnabled
+                            ? "Works independently of the drawing overlay. Toggle globally with \(state.shortcut(for: .toggleKeystrokes).displayString)."
+                            : "DemoRig Tools are deactivated. Activate Tools (\(state.shortcut(for: .toggleAppEnabled).displayString)) to show keystrokes.",
                         symbol: "keyboard",
                         color: .blue
                     )
                 }
+                .disabled(!state.isAppEnabled)
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -2291,11 +2294,14 @@ private struct CameraOverviewSectionsView: View {
             Toggle(isOn: $state.showCameraOverlay) {
                 SettingsRowLabel(
                     title: "Show Camera Overlays",
-                    subtitle: "Float your selected live cameras above annotations. Toggle globally with \(state.shortcut(for: .toggleCamera).displayString).",
+                    subtitle: state.isAppEnabled
+                        ? "Float your selected live cameras above annotations. Toggle globally with \(state.shortcut(for: .toggleCamera).displayString)."
+                        : "DemoRig Tools are deactivated. Activate Tools (\(state.shortcut(for: .toggleAppEnabled).displayString)) to show camera overlays.",
                     symbol: CameraDeviceInfo.featureSymbolName,
                     color: .blue
                 )
             }
+            .disabled(!state.isAppEnabled)
 
             if state.showCameraOverlay && selectedIDs.isEmpty {
                 HStack(spacing: 8) {
