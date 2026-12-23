@@ -440,6 +440,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                     action: { [state] in state.setBoardMode(.blackboard, ensureVisible: true, updatePreference: true) }
                 ))
 
+                boardMenu.addItem(makeItem(
+                    title: "Warm Paper (Light Board)",
+                    symbol: "cup.and.saucer",
+                    isOn: state.boardWarmPaper,
+                    action: { [state] in state.boardWarmPaper.toggle() }
+                ))
+
                 boardMenu.addItem(.separator())
 
                 boardMenu.addItem(makeSubmenuItem(

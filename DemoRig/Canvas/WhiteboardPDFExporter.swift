@@ -55,6 +55,9 @@ enum WhiteboardWBExporter {
         let presetIndex: Int
         let isCatmullRom: Bool
         let isSharpie: Bool
+        let isHighlighter: Bool
+        let zOrder: Int?
+        let groupId: UUID?
     }
 
     struct WBFill: Codable, Equatable, Sendable {
@@ -63,6 +66,8 @@ enum WhiteboardWBExporter {
         let color: WBCodableColor
         let opacity: Double
         let presetIndex: Int
+        let zOrder: Int?
+        let groupId: UUID?
     }
 
     struct WBScene: Codable, Equatable, Sendable {
@@ -239,24 +244,7 @@ enum WhiteboardWBExporter {
             )
         }
 
-        let wbStrokes: [WBStroke] = nonEmptyStrokes.compactMap { stroke in
-            let finitePoints = stroke.points.compactMap { p -> CGPoint? in
-                guard p.x.isFinite, p.y.isFinite else { return nil }
-                return toWBPoint(p)
-            }
-            guard !finitePoints.isEmpty else { return nil }
-            return WBStroke(
-                id: stroke.id,
-                points: finitePoints,
-                color: stroke.color,
-                lineWidth: stroke.lineWidth.isFinite ? stroke.lineWidth : 2.0,
-                isEraser: false,
-                presetIndex: stroke.presetIndex,
-                isCatmullRom: false,
-                isSharpie: stroke.isSharpie
-            )
-        }
-
+        var nextZOrder = 0
         let wbFills: [WBFill] = nonEmptyFills.compactMap { fill in
             let finiteContours: [[CGPoint]] = fill.contours.compactMap { loop in
                 let mapped = loop.compactMap { p -> CGPoint? in
@@ -266,12 +254,39 @@ enum WhiteboardWBExporter {
                 return mapped.isEmpty ? nil : mapped
             }
             guard !finiteContours.isEmpty else { return nil }
+            let z = nextZOrder
+            nextZOrder += 1
             return WBFill(
                 id: fill.id,
                 contours: finiteContours,
                 color: fill.color,
                 opacity: fill.opacity.isFinite ? fill.opacity : 0.85,
-                presetIndex: fill.presetIndex
+                presetIndex: fill.presetIndex,
+                zOrder: z,
+                groupId: nil
+            )
+        }
+
+        let wbStrokes: [WBStroke] = nonEmptyStrokes.compactMap { stroke in
+            let finitePoints = stroke.points.compactMap { p -> CGPoint? in
+                guard p.x.isFinite, p.y.isFinite else { return nil }
+                return toWBPoint(p)
+            }
+            guard !finitePoints.isEmpty else { return nil }
+            let z = nextZOrder
+            nextZOrder += 1
+            return WBStroke(
+                id: stroke.id,
+                points: finitePoints,
+                color: stroke.color,
+                lineWidth: stroke.lineWidth.isFinite ? stroke.lineWidth : 2.0,
+                isEraser: false,
+                presetIndex: stroke.presetIndex,
+                isCatmullRom: false,
+                isSharpie: stroke.isSharpie,
+                isHighlighter: false,
+                zOrder: z,
+                groupId: nil
             )
         }
 
@@ -472,7 +487,8 @@ enum WhiteboardPDFExporter {
     static func exportPDFData(
         strokes: [CommittedStroke],
         fills: [CommittedFill] = [],
-        boardMode: BoardMode
+        boardMode: BoardMode,
+        isWarmPaper: Bool = false
     ) -> Data? {
         let nonEmptyStrokes = strokes.filter { !$0.points.isEmpty && isValidBounds($0.boundingBox) }
         let nonEmptyFills = fills.filter {
@@ -514,7 +530,7 @@ enum WhiteboardPDFExporter {
         // Fill board backdrop (default to Whiteboard light if transparent was passed)
         let backdropColor: CGColor = (boardMode == .blackboard)
             ? BoardMode.blackboard.cgColor
-            : BoardMode.whiteboard.cgColor
+            : BoardMode.whiteboard.cgColor(warmPaper: isWarmPaper)
         ctx.setFillColor(backdropColor)
         ctx.fill(mediaBox)
 
@@ -602,6 +618,7 @@ enum WhiteboardPDFExporter {
         strokes: [CommittedStroke],
         fills: [CommittedFill] = [],
         boardMode: BoardMode,
+        isWarmPaper: Bool = false,
         directoryURL: URL? = nil
     ) -> Bool {
         let hasValidStroke = strokes.contains(where: { !$0.points.isEmpty && isValidBounds($0.boundingBox) })
@@ -636,7 +653,7 @@ enum WhiteboardPDFExporter {
             url.appendPathExtension("pdf")
         }
 
-        guard let data = exportPDFData(strokes: strokes, fills: fills, boardMode: boardMode) else {
+        guard let data = exportPDFData(strokes: strokes, fills: fills, boardMode: boardMode, isWarmPaper: isWarmPaper) else {
             return false
         }
 

@@ -1042,6 +1042,21 @@ private struct AnnotationsSettingsPane: View {
                     .accessibilityLabel("Stroke width")
                     .accessibilityValue("\(state.penWidth.title), \(state.penWidth.displayPoints)")
                 }
+
+                HStack {
+                    SettingsRowLabel(
+                        title: "Stroke Smoothing",
+                        subtitle: "Corner-preserving Taubin smoothing (Tissue-Box v3.2 curve).",
+                        symbol: "waveform.path",
+                        color: .indigo
+                    )
+                    Slider(value: $state.strokeSmoothing, in: SessionState.strokeSmoothingRange, step: 0.05)
+                    Text("\(SessionState.strokeSmoothingDescriptor(for: state.strokeSmoothing)) · \(Int((state.strokeSmoothing * 100).rounded()))%")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 82, alignment: .trailing)
+                }
             }
 
             Section("Flood Fill") {
@@ -1392,6 +1407,31 @@ private struct WhiteboardSettingsPane: View {
                     SettingsRowLabel(title: "Background Pattern", symbol: "grid", color: .teal)
                 }
                 .pickerStyle(.segmented)
+
+                HStack {
+                    SettingsRowLabel(title: "Pattern Size", symbol: "arrow.up.left.and.arrow.down.right", color: .teal)
+                    Slider(value: $state.boardPatternSize, in: SessionState.boardPatternSizeRange, step: 2)
+                        .disabled(state.boardPattern == .none)
+                    Text("\(Int(state.boardPatternSize.rounded())) pt")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                    if abs(state.boardPatternSize - SessionState.defaultBoardPatternSize) > 0.5 {
+                        Button("Reset") {
+                            state.boardPatternSize = SessionState.defaultBoardPatternSize
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Toggle(isOn: $state.boardWarmPaper) {
+                    SettingsRowLabel(
+                        title: "Warm Paper",
+                        subtitle: "Applies a soft warm paper tint and matching guide lines on Light Whiteboard.",
+                        symbol: "cup.and.saucer",
+                        color: .orange
+                    )
+                }
             }
 
             Section("Color Palettes") {

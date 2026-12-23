@@ -141,10 +141,17 @@ enum BoardMode: String, CaseIterable, Identifiable, Sendable {
     }
 
     var cgColor: CGColor {
+        cgColor(warmPaper: false)
+    }
+
+    func cgColor(warmPaper: Bool) -> CGColor {
         switch self {
         case .transparent:
             return CGColor(red: 0, green: 0, blue: 0, alpha: 0)
         case .whiteboard:
+            if warmPaper {
+                return CGColor(srgbRed: 250.0 / 255.0, green: 245.0 / 255.0, blue: 235.0 / 255.0, alpha: 1.0)
+            }
             return CGColor(red: 0.98, green: 0.98, blue: 0.985, alpha: 1.0)
         case .blackboard:
             return CGColor(red: 0.095, green: 0.10, blue: 0.115, alpha: 1.0)
@@ -835,6 +842,29 @@ final class SessionState {
     static let sharpieFadeDurationRange: ClosedRange<Double> = 0.35...3.0
     static let focusDimOpacityRange: ClosedRange<Double> = 0.20...0.90
     static let fillOpacityPresets: [Double] = [0.25, 0.50, 0.75, 1.0]
+    nonisolated static let boardPatternSizeRange: ClosedRange<Double> = 16.0...80.0
+    nonisolated static let defaultBoardPatternSize: Double = 30.0
+    nonisolated static let strokeSmoothingRange: ClosedRange<Double> = 0.0...1.0
+    nonisolated static let defaultStrokeSmoothing: Double = 0.50
+
+    nonisolated static func clampedBoardPatternSize(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultBoardPatternSize }
+        return min(max(value, boardPatternSizeRange.lowerBound), boardPatternSizeRange.upperBound)
+    }
+
+    nonisolated static func clampedStrokeSmoothing(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultStrokeSmoothing }
+        return min(max(value, strokeSmoothingRange.lowerBound), strokeSmoothingRange.upperBound)
+    }
+
+    nonisolated static func strokeSmoothingDescriptor(for value: Double) -> String {
+        let pct = Int((clampedStrokeSmoothing(value) * 100).rounded())
+        if pct == 0 { return "Light" }
+        if pct <= 35 { return "Natural" }
+        if pct <= 65 { return "Smooth" }
+        if pct <= 85 { return "Silky" }
+        return "Ultra"
+    }
 
     private enum DefaultsKey {
         static let penColor = "penColor"
@@ -853,6 +883,9 @@ final class SessionState {
         static let diagnosticLoggingEnabled = "diagnosticLoggingEnabled"
         static let defaultBoardStyle = "defaultBoardStyle"
         static let boardPattern = "boardPattern"
+        static let boardPatternSize = "boardPatternSize"
+        static let boardWarmPaper = "boardWarmPaper"
+        static let strokeSmoothing = "strokeSmoothing"
         static let whiteboardAutoSaveEnabled = "whiteboardAutoSaveEnabled"
         static let whiteboardSaveDirectoryPath = "whiteboardSaveDirectoryPath"
         static let globalHotkey = "globalHotkey"
@@ -1282,6 +1315,45 @@ final class SessionState {
             persist(boardPattern.rawValue, forKey: DefaultsKey.boardPattern)
             if !isResettingDefaults {
                 onToolOrBoardChanged?()
+            }
+        }
+    }
+
+    var boardPatternSize: Double {
+        didSet {
+            guard boardPatternSize != oldValue else { return }
+            let clamped = Self.clampedBoardPatternSize(boardPatternSize)
+            if clamped != boardPatternSize { boardPatternSize = clamped; return }
+            let value = boardPatternSize
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.boardPatternSize) {
+                defaults.set(value, forKey: DefaultsKey.boardPatternSize)
+            }
+            if !isResettingDefaults {
+                onToolOrBoardChanged?()
+            }
+        }
+    }
+
+    var boardWarmPaper: Bool {
+        didSet {
+            guard boardWarmPaper != oldValue else { return }
+            persist(boardWarmPaper, forKey: DefaultsKey.boardWarmPaper)
+            if !isResettingDefaults {
+                onToolOrBoardChanged?()
+            }
+        }
+    }
+
+    var strokeSmoothing: Double {
+        didSet {
+            guard strokeSmoothing != oldValue else { return }
+            let clamped = Self.clampedStrokeSmoothing(strokeSmoothing)
+            if clamped != strokeSmoothing { strokeSmoothing = clamped; return }
+            let value = strokeSmoothing
+            let defaults = self.defaults
+            scheduleDebouncedWrite(forKey: DefaultsKey.strokeSmoothing) {
+                defaults.set(value, forKey: DefaultsKey.strokeSmoothing)
             }
         }
     }
@@ -1823,6 +1895,17 @@ final class SessionState {
         let savedBoard = defaults.string(forKey: DefaultsKey.defaultBoardStyle).flatMap(BoardThemePreference.init(persistedValue:))
         self.boardThemePreference = savedBoard ?? .system
         self.boardPattern = defaults.string(forKey: DefaultsKey.boardPattern).flatMap(BoardPattern.init(rawValue:)) ?? .dots
+        if defaults.object(forKey: DefaultsKey.boardPatternSize) != nil {
+            self.boardPatternSize = Self.clampedBoardPatternSize(defaults.double(forKey: DefaultsKey.boardPatternSize))
+        } else {
+            self.boardPatternSize = Self.defaultBoardPatternSize
+        }
+        self.boardWarmPaper = defaults.bool(forKey: DefaultsKey.boardWarmPaper)
+        if defaults.object(forKey: DefaultsKey.strokeSmoothing) != nil {
+            self.strokeSmoothing = Self.clampedStrokeSmoothing(defaults.double(forKey: DefaultsKey.strokeSmoothing))
+        } else {
+            self.strokeSmoothing = Self.defaultStrokeSmoothing
+        }
         if defaults.object(forKey: DefaultsKey.whiteboardAutoSaveEnabled) != nil {
             self.whiteboardAutoSaveEnabled = defaults.bool(forKey: DefaultsKey.whiteboardAutoSaveEnabled)
         } else {
@@ -2108,6 +2191,9 @@ final class SessionState {
             DefaultsKey.diagnosticLoggingEnabled,
             DefaultsKey.defaultBoardStyle,
             DefaultsKey.boardPattern,
+            DefaultsKey.boardPatternSize,
+            DefaultsKey.boardWarmPaper,
+            DefaultsKey.strokeSmoothing,
             DefaultsKey.whiteboardAutoSaveEnabled,
             DefaultsKey.whiteboardSaveDirectoryPath,
             DefaultsKey.globalHotkey,
@@ -2160,6 +2246,8 @@ final class SessionState {
         let previousDiagnosticLogging = diagnosticLoggingEnabled
         let previousAppEnabled = isAppEnabled
         let previousBoardPattern = boardPattern
+        let previousBoardPatternSize = boardPatternSize
+        let previousBoardWarmPaper = boardWarmPaper
         let previousBoardMode = boardMode
         let previousShortcuts = shortcuts
 
@@ -2184,6 +2272,9 @@ final class SessionState {
         diagnosticLoggingEnabled = false
         boardThemePreference = .system
         boardPattern = .dots
+        boardPatternSize = Self.defaultBoardPatternSize
+        boardWarmPaper = false
+        strokeSmoothing = Self.defaultStrokeSmoothing
         whiteboardAutoSaveEnabled = true
         whiteboardSaveDirectoryPath = ""
         excludedDisplayIDs = []
@@ -2253,7 +2344,10 @@ final class SessionState {
                 boardMode = resolvedBoard
             }
         }
-        if boardPattern != previousBoardPattern || boardMode != previousBoardMode {
+        if boardPattern != previousBoardPattern
+            || boardPatternSize != previousBoardPatternSize
+            || boardWarmPaper != previousBoardWarmPaper
+            || boardMode != previousBoardMode {
             onToolOrBoardChanged?()
         }
         onCameraConfigChanged?()

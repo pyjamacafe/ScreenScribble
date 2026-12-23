@@ -1454,7 +1454,13 @@ final class OverlayWindowManager {
             } else {
                 return
             }
-            backdrop.sync(boardMode: state.boardMode, pattern: state.boardPattern, panOffset: panOffset)
+            backdrop.sync(
+                boardMode: state.boardMode,
+                pattern: state.boardPattern,
+                patternSize: CGFloat(state.boardPatternSize),
+                isWarmPaper: state.boardWarmPaper,
+                panOffset: panOffset
+            )
             if !backdrop.isVisible {
                 backdrop.orderFrontRegardless()
             }

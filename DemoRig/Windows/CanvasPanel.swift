@@ -125,8 +125,20 @@ final class BoardBackdropPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func sync(boardMode: BoardMode, pattern: BoardPattern, panOffset: CGPoint) {
-        backdropView.sync(boardMode: boardMode, pattern: pattern, panOffset: panOffset)
+    func sync(
+        boardMode: BoardMode,
+        pattern: BoardPattern,
+        patternSize: CGFloat = CGFloat(SessionState.defaultBoardPatternSize),
+        isWarmPaper: Bool = false,
+        panOffset: CGPoint
+    ) {
+        backdropView.sync(
+            boardMode: boardMode,
+            pattern: pattern,
+            patternSize: patternSize,
+            isWarmPaper: isWarmPaper,
+            panOffset: panOffset
+        )
     }
 }
 
@@ -136,7 +148,10 @@ final class BoardBackdropView: NSView {
     private let gridLayer = CALayer()
     private var lastBoardMode: BoardMode?
     private var lastPattern: BoardPattern?
+    private var lastPatternSize: CGFloat = CGFloat(SessionState.defaultBoardPatternSize)
+    private var lastWarmPaper: Bool = false
     private var lastScale: CGFloat = 0
+    private var activeSnappedSpacing: CGFloat = CGFloat(SessionState.defaultBoardPatternSize)
     private var currentPanOffset: CGPoint = .zero
 
     override init(frame frameRect: NSRect) {
@@ -188,22 +203,31 @@ final class BoardBackdropView: NSView {
         colorLayer.contentsScale = scale
         gridLayer.contentsScale = scale
         if let mode = lastBoardMode, let pattern = lastPattern {
-            updatePattern(boardMode: mode, pattern: pattern)
+            updatePattern(boardMode: mode, pattern: pattern, patternSize: lastPatternSize, isWarmPaper: lastWarmPaper, scale: scale)
+            layoutGridLayer()
         }
         CATransaction.commit()
     }
 
-    func sync(boardMode: BoardMode, pattern: BoardPattern, panOffset: CGPoint) {
+    func sync(
+        boardMode: BoardMode,
+        pattern: BoardPattern,
+        patternSize: CGFloat = CGFloat(SessionState.defaultBoardPatternSize),
+        isWarmPaper: Bool = false,
+        panOffset: CGPoint
+    ) {
         currentPanOffset = panOffset
         let shouldHideGrid = (pattern == .none || boardMode == .transparent)
         let currentScale = window?.backingScaleFactor ?? 2.0
         let modeChanged = (lastBoardMode != boardMode)
         let patternChanged = (lastPattern != pattern)
+        let sizeChanged = (abs(lastPatternSize - patternSize) > 0.01)
+        let warmPaperChanged = (lastWarmPaper != isWarmPaper)
         let scaleChanged = (lastScale != currentScale)
         let boundsChanged = (colorLayer.frame != bounds)
 
         // Fast path during pan when appearance is unchanged and grid is hidden.
-        if !modeChanged && !patternChanged && !scaleChanged && !boundsChanged && shouldHideGrid && gridLayer.isHidden {
+        if !modeChanged && !patternChanged && !sizeChanged && !warmPaperChanged && !scaleChanged && !boundsChanged && shouldHideGrid && gridLayer.isHidden {
             return
         }
 
@@ -212,20 +236,22 @@ final class BoardBackdropView: NSView {
         if boundsChanged {
             colorLayer.frame = bounds
         }
-        if modeChanged {
-            colorLayer.backgroundColor = boardMode.cgColor
+        if modeChanged || warmPaperChanged {
+            colorLayer.backgroundColor = boardMode.cgColor(warmPaper: isWarmPaper)
         }
         if gridLayer.isHidden != shouldHideGrid {
             gridLayer.isHidden = shouldHideGrid
         }
-        if modeChanged || patternChanged || scaleChanged {
+        if modeChanged || patternChanged || sizeChanged || warmPaperChanged || scaleChanged {
             lastBoardMode = boardMode
             lastPattern = pattern
+            lastPatternSize = patternSize
+            lastWarmPaper = isWarmPaper
             lastScale = currentScale
             layer?.contentsScale = currentScale
             colorLayer.contentsScale = currentScale
             gridLayer.contentsScale = currentScale
-            updatePattern(boardMode: boardMode, pattern: pattern)
+            updatePattern(boardMode: boardMode, pattern: pattern, patternSize: patternSize, isWarmPaper: isWarmPaper, scale: currentScale)
         }
         if !shouldHideGrid {
             layoutGridLayer()
@@ -235,72 +261,34 @@ final class BoardBackdropView: NSView {
 
     private func layoutGridLayer() {
         guard !gridLayer.isHidden else { return }
-        let spacing = AnnotationCanvasView.boardGridSpacing
+        let spacing = activeSnappedSpacing
         let targetSize = CGSize(width: bounds.width + spacing * 2, height: bounds.height + spacing * 2)
         if gridLayer.bounds.size != targetSize {
             gridLayer.bounds = CGRect(origin: .zero, size: targetSize)
         }
-        let wrappedX = currentPanOffset.x.truncatingRemainder(dividingBy: spacing)
-        let wrappedY = currentPanOffset.y.truncatingRemainder(dividingBy: spacing)
-        let targetPosition = CGPoint(x: bounds.midX + wrappedX, y: bounds.midY + wrappedY)
+        let snapped = BackgroundLineGeometry.snappedPanOffset(
+            currentPanOffset,
+            spacing: spacing,
+            displayScale: lastScale > 0 ? lastScale : (window?.backingScaleFactor ?? 2.0)
+        )
+        let targetPosition = CGPoint(x: bounds.midX + snapped.x, y: bounds.midY + snapped.y)
         if gridLayer.position != targetPosition {
             gridLayer.position = targetPosition
         }
     }
 
-    private func updatePattern(boardMode: BoardMode, pattern: BoardPattern) {
-        guard pattern != .none, boardMode != .transparent else {
+    private func updatePattern(boardMode: BoardMode, pattern: BoardPattern, patternSize: CGFloat, isWarmPaper: Bool, scale: CGFloat) {
+        guard let result = BoardPatternRenderer.makePatternTile(
+            boardMode: boardMode,
+            pattern: pattern,
+            spacing: patternSize,
+            isWarmPaper: isWarmPaper,
+            displayScale: scale
+        ) else {
             gridLayer.backgroundColor = NSColor.clear.cgColor
             return
         }
-
-        let spacing = AnnotationCanvasView.boardGridSpacing
-        let isDark = (boardMode == .blackboard)
-        let inkColor: NSColor
-        switch pattern {
-        case .grid:
-            inkColor = isDark ? NSColor(white: 1.0, alpha: 0.18) : NSColor(white: 0.0, alpha: 0.15)
-        case .dots:
-            inkColor = isDark ? NSColor(white: 1.0, alpha: 0.13) : NSColor(white: 0.0, alpha: 0.11)
-        case .ruled, .none:
-            inkColor = isDark ? NSColor(white: 1.0, alpha: 0.08) : NSColor(white: 0.0, alpha: 0.07)
-        }
-
-        let tile = NSImage(size: NSSize(width: spacing, height: spacing), flipped: false) { rect in
-            switch pattern {
-            case .dots:
-                inkColor.setFill()
-                let dotSize: CGFloat = 2.0
-                let dotRect = NSRect(
-                    x: (rect.width - dotSize) * 0.5,
-                    y: (rect.height - dotSize) * 0.5,
-                    width: dotSize,
-                    height: dotSize
-                )
-                NSBezierPath(ovalIn: dotRect).fill()
-            case .grid:
-                inkColor.setStroke()
-                let path = NSBezierPath()
-                path.lineWidth = 0.65
-                let dash: [CGFloat] = [3.0, 6.0]
-                path.setLineDash(dash, count: dash.count, phase: 0)
-                path.move(to: NSPoint(x: 0.325, y: 0))
-                path.line(to: NSPoint(x: 0.325, y: rect.height))
-                path.move(to: NSPoint(x: 0, y: 0.325))
-                path.line(to: NSPoint(x: rect.width, y: 0.325))
-                path.stroke()
-            case .ruled:
-                inkColor.setStroke()
-                let path = NSBezierPath()
-                path.lineWidth = 0.75
-                path.move(to: NSPoint(x: 0, y: 0.375))
-                path.line(to: NSPoint(x: rect.width, y: 0.375))
-                path.stroke()
-            case .none:
-                break
-            }
-            return true
-        }
-        gridLayer.backgroundColor = NSColor(patternImage: tile).cgColor
+        activeSnappedSpacing = result.snappedSpacing
+        gridLayer.backgroundColor = NSColor(patternImage: result.image).cgColor
     }
 }

@@ -99,7 +99,8 @@ final class AnnotationCanvasView: NSView {
 
     // Infinite whiteboard pan state
     /// Grid spacing chosen as an exact multiple of the `[3, 6]` dash period (9 pt) so Tissue Box dashed grid lines tile seamlessly.
-    static let boardGridSpacing: CGFloat = 27.0
+    static let boardGridSpacing: CGFloat = CGFloat(SessionState.defaultBoardPatternSize)
+    private var activeGridSnappedSpacing: CGFloat = CGFloat(SessionState.defaultBoardPatternSize)
     private(set) var boardPanOffset: CGPoint = .zero
     private var lastGridSignature: String = ""
     private var lastAppliedBoardPaletteSignature: String?
@@ -529,7 +530,7 @@ final class AnnotationCanvasView: NSView {
             boardLayer.opacity = 0
             boardGridLayer.isHidden = true
         } else {
-            boardLayer.backgroundColor = state.boardMode.cgColor
+            boardLayer.backgroundColor = state.boardMode.cgColor(warmPaper: state.boardWarmPaper)
             boardLayer.opacity = 1
             boardGridLayer.isHidden = (state.boardPattern == .none)
             updateBoardGridPatternIfNeeded()
@@ -568,74 +569,26 @@ final class AnnotationCanvasView: NSView {
 
     private func updateBoardGridPatternIfNeeded() {
         let pattern = state.boardPattern
+        let patternSize = CGFloat(state.boardPatternSize)
+        let isWarmPaper = state.boardWarmPaper
         let scale = window?.backingScaleFactor ?? 2.0
-        let signature = "\(state.boardMode.rawValue)_\(pattern.rawValue)_\(scale)"
+        let signature = "\(state.boardMode.rawValue)_\(pattern.rawValue)_\(Int(patternSize.rounded()))_\(isWarmPaper)_\(scale)"
         guard lastGridSignature != signature else { return }
         lastGridSignature = signature
         boardGridLayer.contentsScale = scale
 
-        guard pattern != .none else {
+        guard let result = BoardPatternRenderer.makePatternTile(
+            boardMode: state.boardMode,
+            pattern: pattern,
+            spacing: patternSize,
+            isWarmPaper: isWarmPaper,
+            displayScale: scale
+        ) else {
             boardGridLayer.backgroundColor = NSColor.clear.cgColor
             return
         }
-
-        let spacing = Self.boardGridSpacing
-        let isDark = (state.boardMode == .blackboard)
-        let inkColor: NSColor
-        switch pattern {
-        case .grid:
-            inkColor = isDark
-                ? NSColor(white: 1.0, alpha: 0.18)
-                : NSColor(white: 0.0, alpha: 0.15)
-        case .dots:
-            inkColor = isDark
-                ? NSColor(white: 1.0, alpha: 0.13)
-                : NSColor(white: 0.0, alpha: 0.11)
-        case .ruled, .none:
-            inkColor = isDark
-                ? NSColor(white: 1.0, alpha: 0.08)
-                : NSColor(white: 0.0, alpha: 0.07)
-        }
-
-        let tile = NSImage(size: NSSize(width: spacing, height: spacing), flipped: false) { rect in
-            switch pattern {
-            case .dots:
-                inkColor.setFill()
-                let dotSize: CGFloat = 2.0
-                let dotRect = NSRect(
-                    x: (rect.width - dotSize) * 0.5,
-                    y: (rect.height - dotSize) * 0.5,
-                    width: dotSize,
-                    height: dotSize
-                )
-                NSBezierPath(ovalIn: dotRect).fill()
-
-            case .grid:
-                inkColor.setStroke()
-                let path = NSBezierPath()
-                path.lineWidth = 0.65
-                let dash: [CGFloat] = [3.0, 6.0]
-                path.setLineDash(dash, count: dash.count, phase: 0)
-                path.move(to: NSPoint(x: 0.325, y: 0))
-                path.line(to: NSPoint(x: 0.325, y: rect.height))
-                path.move(to: NSPoint(x: 0, y: 0.325))
-                path.line(to: NSPoint(x: rect.width, y: 0.325))
-                path.stroke()
-
-            case .ruled:
-                inkColor.setStroke()
-                let path = NSBezierPath()
-                path.lineWidth = 0.75
-                path.move(to: NSPoint(x: 0, y: 0.375))
-                path.line(to: NSPoint(x: rect.width, y: 0.375))
-                path.stroke()
-
-            case .none:
-                break
-            }
-            return true
-        }
-        boardGridLayer.backgroundColor = NSColor(patternImage: tile).cgColor
+        activeGridSnappedSpacing = result.snappedSpacing
+        boardGridLayer.backgroundColor = NSColor(patternImage: result.image).cgColor
     }
 
     private func applyBoardPanTransform() {
@@ -657,14 +610,17 @@ final class AnnotationCanvasView: NSView {
         }
         selectionMarqueeLayer.transform = activeTransform
 
-        // Wrap the subtle dot grid modulo `boardGridSpacing` so it pans infinitely with zero memory growth.
+        // Wrap the pattern modulo `activeGridSnappedSpacing` on device pixels so it pans infinitely with zero moiré.
         if !boardGridLayer.isHidden {
-            let spacing = Self.boardGridSpacing
-            let wrappedX = boardPanOffset.x.truncatingRemainder(dividingBy: spacing)
-            let wrappedY = boardPanOffset.y.truncatingRemainder(dividingBy: spacing)
+            let spacing = activeGridSnappedSpacing
+            let snapped = BackgroundLineGeometry.snappedPanOffset(
+                boardPanOffset,
+                spacing: spacing,
+                displayScale: window?.backingScaleFactor ?? 2.0
+            )
             boardGridLayer.frame = bounds
                 .insetBy(dx: -spacing, dy: -spacing)
-                .offsetBy(dx: wrappedX, dy: wrappedY)
+                .offsetBy(dx: snapped.x, dy: snapped.y)
         }
     }
 
@@ -1349,9 +1305,10 @@ final class AnnotationCanvasView: NSView {
             let presetIndex = activeGestureSurface != nil
                 ? activeGesturePresetIndex
                 : (isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1)
+            let smoothedPoints = StrokeGeometry.smoothStrokePoints(strokeBuilder.points, amount: state.strokeSmoothing)
             let committed = CommittedStroke(
                 kind: .pen,
-                points: strokeBuilder.points,
+                points: smoothedPoints,
                 lineWidth: lineWidth,
                 color: color,
                 presetIndex: presetIndex,
@@ -1386,9 +1343,10 @@ final class AnnotationCanvasView: NSView {
                 : (isBoardSurfaceActive ? state.selectedBoardPaletteIndex : -1)
             let isPersistent = activeGestureSurface != nil ? activeGestureSharpiePersistent : state.sharpiePersistent
             let fadeDuration = activeGestureSurface != nil ? activeGestureSharpieFadeDuration : state.sharpieFadeDuration
+            let smoothedPoints = StrokeGeometry.smoothStrokePoints(strokeBuilder.points, amount: state.strokeSmoothing)
             let committed = CommittedStroke(
                 kind: .sharpie,
-                points: strokeBuilder.points,
+                points: smoothedPoints,
                 lineWidth: lineWidth,
                 color: color,
                 presetIndex: presetIndex,

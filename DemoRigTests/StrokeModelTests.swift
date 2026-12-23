@@ -2740,4 +2740,150 @@ final class StrokeModelTests: XCTestCase {
         }
         XCTAssertLessThan(maxExcess, 0.25, "Fill must not bleed past a diagonal stroke's centerline (max excess \(maxExcess) pt)")
     }
+
+    @MainActor
+    func testTissueBoxCoreCanvasSmoothingPatternAndWBParity() throws {
+        // 1. Taubin corner-preserving smoothing: endpoints pinned, <4 unchanged, non-finite unchanged,
+        //    sharp 90° corner preserved, jitter shrinks monotonically across 0.0 -> 0.5 -> 1.0.
+        let shortPts = [CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 5), CGPoint(x: 20, y: 0)]
+        XCTAssertEqual(StrokeGeometry.smoothStrokePoints(shortPts, amount: 1.0), shortPts)
+        XCTAssertEqual(StrokeGeometry.smoothStrokePoints(shortPts, amount: .nan), shortPts)
+
+        let cornerPts = [
+            CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0), CGPoint(x: 20, y: 0),
+            CGPoint(x: 20, y: 10), CGPoint(x: 20, y: 20), CGPoint(x: 20, y: 30)
+        ]
+        let smoothedCorner = StrokeGeometry.smoothStrokePoints(cornerPts, amount: 1.0)
+        XCTAssertEqual(smoothedCorner.first, cornerPts.first)
+        XCTAssertEqual(smoothedCorner.last, cornerPts.last)
+        XCTAssertEqual(smoothedCorner[2].x, 20, accuracy: 0.5)
+        XCTAssertEqual(smoothedCorner[2].y, 0, accuracy: 0.5)
+
+        let jitterPts: [CGPoint] = (0..<24).map { i in
+            CGPoint(x: CGFloat(i) * 8.0, y: (i % 2 == 0 ? 1.5 : -1.5))
+        }
+        func jitterEnergy(_ pts: [CGPoint]) -> Double {
+            pts.dropFirst().dropLast().reduce(0.0) { $0 + Double(abs($1.y)) }
+        }
+        let s0 = StrokeGeometry.smoothStrokePoints(jitterPts, amount: 0.0)
+        let s5 = StrokeGeometry.smoothStrokePoints(jitterPts, amount: 0.5)
+        let s1 = StrokeGeometry.smoothStrokePoints(jitterPts, amount: 1.0)
+        XCTAssertEqual(s0.first, jitterPts.first)
+        XCTAssertEqual(s0.last, jitterPts.last)
+        XCTAssertEqual(s1.first, jitterPts.first)
+        XCTAssertEqual(s1.last, jitterPts.last)
+        XCTAssertLessThan(jitterEnergy(s0), jitterEnergy(jitterPts))
+        XCTAssertLessThan(jitterEnergy(s5), jitterEnergy(s0))
+        XCTAssertLessThan(jitterEnergy(s1), jitterEnergy(s5))
+
+        // 2. Pixel-snapped background geometry & tiles + Warm Paper exact RGB.
+        XCTAssertEqual(BackgroundLineGeometry.lineThickness(displayScale: 1.0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(BackgroundLineGeometry.lineThickness(displayScale: 2.0), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(BackgroundLineGeometry.lineThickness(displayScale: 3.0), 1.0 / 3.0, accuracy: 0.0001)
+
+        for scale in [CGFloat(2.0), CGFloat(3.0)] {
+            let origins = BackgroundLineGeometry.snappedLineOrigins(offset: 13.37, span: 150, spacing: 30, displayScale: scale)
+            XCTAssertFalse(origins.isEmpty)
+            for o in origins {
+                XCTAssertEqual(o * scale, (o * scale).rounded(), accuracy: 0.0001)
+            }
+            let snappedPan = BackgroundLineGeometry.snappedPanOffset(CGPoint(x: 47.37, y: -19.83), spacing: 30, displayScale: scale)
+            XCTAssertEqual(snappedPan.x * scale, (snappedPan.x * scale).rounded(), accuracy: 0.0001)
+            XCTAssertEqual(snappedPan.y * scale, (snappedPan.y * scale).rounded(), accuracy: 0.0001)
+        }
+
+        XCTAssertNil(BoardPatternRenderer.makePatternTile(boardMode: .transparent, pattern: .grid, spacing: 30, isWarmPaper: false, displayScale: 2.0))
+        XCTAssertNil(BoardPatternRenderer.makePatternTile(boardMode: .whiteboard, pattern: .none, spacing: 30, isWarmPaper: false, displayScale: 2.0))
+        for mode in [BoardMode.whiteboard, BoardMode.blackboard] {
+            for pattern in [BoardPattern.dots, .grid, .ruled] {
+                for size in [CGFloat(16), CGFloat(30), CGFloat(80)] {
+                    for warm in [false, true] {
+                        let tile = try XCTUnwrap(BoardPatternRenderer.makePatternTile(
+                            boardMode: mode,
+                            pattern: pattern,
+                            spacing: size,
+                            isWarmPaper: warm,
+                            displayScale: 2.0
+                        ))
+                        XCTAssertEqual(tile.image.size.width, tile.snappedSpacing, accuracy: 0.001)
+                        XCTAssertEqual(tile.image.size.height, tile.snappedSpacing, accuracy: 0.001)
+                    }
+                }
+            }
+        }
+
+        let warmNS = try XCTUnwrap(NSColor(cgColor: BoardMode.whiteboard.cgColor(warmPaper: true))?.usingColorSpace(.sRGB))
+        XCTAssertEqual(warmNS.redComponent, 250.0 / 255.0, accuracy: 0.002)
+        XCTAssertEqual(warmNS.greenComponent, 245.0 / 255.0, accuracy: 0.002)
+        XCTAssertEqual(warmNS.blueComponent, 235.0 / 255.0, accuracy: 0.002)
+
+        // 3. SessionState persistence, clamping (including explicit 0.0 smoothing), descriptors & reset.
+        let (state, defaults, suiteName) = makeCanvasTestState("tb-align")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(state.boardPatternSize, 30.0, accuracy: 0.001)
+        XCTAssertFalse(state.boardWarmPaper)
+        XCTAssertEqual(state.strokeSmoothing, 0.50, accuracy: 0.001)
+        XCTAssertEqual(SessionState.strokeSmoothingDescriptor(for: 0.0), "Light")
+        XCTAssertEqual(SessionState.strokeSmoothingDescriptor(for: 0.25), "Natural")
+        XCTAssertEqual(SessionState.strokeSmoothingDescriptor(for: 0.50), "Smooth")
+        XCTAssertEqual(SessionState.strokeSmoothingDescriptor(for: 0.75), "Silky")
+        XCTAssertEqual(SessionState.strokeSmoothingDescriptor(for: 1.0), "Ultra")
+
+        state.boardPatternSize = 120.0
+        XCTAssertEqual(state.boardPatternSize, 80.0, accuracy: 0.001)
+        state.boardPatternSize = 4.0
+        XCTAssertEqual(state.boardPatternSize, 16.0, accuracy: 0.001)
+        state.boardPatternSize = 44.0
+        state.boardWarmPaper = true
+        state.strokeSmoothing = 0.0
+        state.flushPendingPersistence()
+
+        let reloaded = SessionState(defaults: defaults)
+        XCTAssertEqual(reloaded.boardPatternSize, 44.0, accuracy: 0.001)
+        XCTAssertTrue(reloaded.boardWarmPaper)
+        XCTAssertEqual(reloaded.strokeSmoothing, 0.0, accuracy: 0.001)
+
+        reloaded.resetAllSettingsToDefaults()
+        XCTAssertEqual(reloaded.boardPatternSize, 30.0, accuracy: 0.001)
+        XCTAssertFalse(reloaded.boardWarmPaper)
+        XCTAssertEqual(reloaded.strokeSmoothing, 0.50, accuracy: 0.001)
+
+        // 4. .wb metadata parity (isHighlighter, groupId, sequential zOrder) & Warm Paper PDF export.
+        let ink = BoardPaletteColor.defaultLightPalette[0].cgColor
+        let fill = CommittedFill(
+            contours: [[CGPoint(x: 0, y: 0), CGPoint(x: 80, y: 0), CGPoint(x: 80, y: 80), CGPoint(x: 0, y: 80)]],
+            color: ink,
+            opacity: 0.5,
+            presetIndex: 0,
+            contentsScale: 2.0
+        )
+        let stroke = CommittedStroke(
+            kind: .pen,
+            points: [CGPoint(x: 10, y: 10), CGPoint(x: 70, y: 70)],
+            lineWidth: 3.0,
+            color: ink,
+            presetIndex: 0,
+            contentsScale: 2.0
+        )
+        let wbData = try XCTUnwrap(WhiteboardWBExporter.exportWBData(strokes: [stroke], fills: [fill]))
+        let decoded = try JSONDecoder().decode(WhiteboardWBExporter.WBDocument.self, from: wbData)
+        XCTAssertEqual(decoded.fills.count, 1)
+        XCTAssertEqual(decoded.strokes.count, 1)
+        XCTAssertEqual(decoded.fills[0].zOrder, 0)
+        XCTAssertNil(decoded.fills[0].groupId)
+        XCTAssertEqual(decoded.strokes[0].zOrder, 1)
+        XCTAssertFalse(decoded.strokes[0].isHighlighter)
+        XCTAssertNil(decoded.strokes[0].groupId)
+
+        let pdfData = try XCTUnwrap(WhiteboardPDFExporter.exportPDFData(
+            strokes: [stroke],
+            fills: [fill],
+            boardMode: .whiteboard,
+            isWarmPaper: true
+        ))
+        XCTAssertGreaterThan(pdfData.count, 100)
+        let pdfDoc = try XCTUnwrap(CGPDFDocument(try XCTUnwrap(CGDataProvider(data: pdfData as CFData))))
+        XCTAssertEqual(pdfDoc.numberOfPages, 1)
+    }
 }

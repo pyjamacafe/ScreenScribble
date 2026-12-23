@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import QuartzCore
 
@@ -105,6 +106,88 @@ enum StrokeGeometry {
         if d3 == 0 && onBox(c, a, b) { return true }
         if d4 == 0 && onBox(d, a, b) { return true }
         return false
+    }
+
+    /// Shrink-free corner-preserving Taubin polyline smoother matching Tissue-Box v3.2.0.
+    /// Endpoints stay strictly pinned, sharp corners stay crisp, and sparse geometric strokes stay intact.
+    /// Recalibrated slider scale (`amount` clamped to `[0.0, 1.0]`):
+    /// - `0.0` maps to baseline 2 passes (`lambda = 0.24, mu = -0.16`).
+    /// - `0.5` maps to 2 passes (`lambda = 0.48, mu = -0.32`).
+    /// - `0.5...1.0` adds up to 14 zero-overshoot shrink-free Taubin passes (`lambda = 0.45, mu = -0.45`).
+    nonisolated static func smoothStrokePoints(_ points: [CGPoint], amount: Double) -> [CGPoint] {
+        let n = points.count
+        guard n >= 4, amount.isFinite else { return points }
+
+        let s = min(max(amount, 0.0), 1.0)
+        let base = min(0.5 + s, 1.0)
+        let cosSharp = cos(70.0 * Double.pi / 180.0)
+        let cosGentle = cos(20.0 * Double.pi / 180.0)
+
+        var lockWeight = [Double](repeating: 0.0, count: n)
+        for i in 1..<(n - 1) {
+            let prev = points[i - 1]
+            let curr = points[i]
+            let next = points[i + 1]
+            let v1x = Double(curr.x - prev.x)
+            let v1y = Double(curr.y - prev.y)
+            let v2x = Double(next.x - curr.x)
+            let v2y = Double(next.y - curr.y)
+            let d1 = hypot(v1x, v1y)
+            let d2 = hypot(v2x, v2y)
+            guard d1 >= 1e-4, d2 >= 1e-4, d1.isFinite, d2.isFinite else { continue }
+            let cosTheta = min(max((v1x * v2x + v1y * v2y) / (d1 * d2), -1.0), 1.0)
+            let cornerF = min(max((cosTheta - cosSharp) / (cosGentle - cosSharp), 0.0), 1.0)
+            let distRatio = max(d1, d2) / min(d1, d2)
+            let ratioF = min(max((4.0 - distRatio) / 2.0, 0.0), 1.0)
+            let avgD = 0.5 * (d1 + d2)
+            let sparseF = min(max((44.0 - avgD) / 16.0, 0.0), 1.0)
+            lockWeight[i] = cornerF * ratioF * sparseF
+        }
+
+        var cur = points
+        var nextBuf = points
+
+        func applyTaubinPass(lambda: Double, mu: Double) {
+            for k in [lambda, mu] {
+                nextBuf[0] = points[0]
+                nextBuf[n - 1] = points[n - 1]
+                for i in 1..<(n - 1) {
+                    let w = lockWeight[i] * k
+                    if abs(w) <= 1e-6 {
+                        nextBuf[i] = cur[i]
+                    } else {
+                        let mx = 0.5 * (Double(cur[i - 1].x) + Double(cur[i + 1].x))
+                        let my = 0.5 * (Double(cur[i - 1].y) + Double(cur[i + 1].y))
+                        nextBuf[i] = CGPoint(
+                            x: CGFloat(Double(cur[i].x) + w * (mx - Double(cur[i].x))),
+                            y: CGFloat(Double(cur[i].y) + w * (my - Double(cur[i].y)))
+                        )
+                    }
+                }
+                swap(&cur, &nextBuf)
+            }
+        }
+
+        let baseLambda = 0.48 * base
+        let baseMu = -0.32 * base
+        for _ in 0..<2 {
+            applyTaubinPass(lambda: baseLambda, mu: baseMu)
+        }
+
+        if s > 0.5 {
+            let extra = (s - 0.5) * 2.0
+            let total = extra * 14.0
+            let full = Int(floor(total))
+            let rem = total - Double(full)
+            for _ in 0..<full {
+                applyTaubinPass(lambda: 0.45, mu: -0.45)
+            }
+            if rem > 1e-4 {
+                applyTaubinPass(lambda: 0.45 * rem, mu: -0.45 * rem)
+            }
+        }
+
+        return cur
     }
 
     /// Computes a tight bounding box around points, padded for stroke width, rounded caps, and optional glow/shadow.
@@ -678,5 +761,171 @@ final class CommittedStroke {
             && abs(lc[1] - rc[1]) < 0.0005
             && abs(lc[2] - rc[2]) < 0.0005
             && abs(lc[3] - rc[3]) < 0.0005
+    }
+}
+
+// MARK: - Pixel-Snapped Board Pattern Geometry & Tile Renderer (Tissue-Box v3.4.2 Parity)
+
+/// Produces integer device-pixel-aligned line positions so ruled and grid backgrounds
+/// render with uniform 1-physical-pixel thickness and zero moiré.
+enum BackgroundLineGeometry {
+    nonisolated static func clampedScale(_ displayScale: CGFloat) -> CGFloat {
+        guard displayScale.isFinite, displayScale > 0 else { return 2.0 }
+        return min(max(displayScale, 1.0), 3.0)
+    }
+
+    nonisolated static func lineThickness(displayScale: CGFloat) -> CGFloat {
+        1.0 / clampedScale(displayScale)
+    }
+
+    nonisolated static func snappedSpacing(_ spacing: CGFloat, displayScale: CGFloat) -> CGFloat {
+        let clamped = spacing.isFinite
+            ? min(max(spacing, CGFloat(SessionState.boardPatternSizeRange.lowerBound)), CGFloat(SessionState.boardPatternSizeRange.upperBound))
+            : CGFloat(SessionState.defaultBoardPatternSize)
+        let safeScale = clampedScale(displayScale)
+        let px = max(2, Int((clamped * safeScale).rounded()))
+        return CGFloat(px) / safeScale
+    }
+
+    nonisolated static func snappedPanOffset(_ offset: CGPoint, spacing: CGFloat, displayScale: CGFloat) -> CGPoint {
+        guard spacing.isFinite, spacing > 0.5 else { return .zero }
+        let safeScale = clampedScale(displayScale)
+        let rawX = offset.x.isFinite ? offset.x.truncatingRemainder(dividingBy: spacing) : 0
+        let rawY = offset.y.isFinite ? offset.y.truncatingRemainder(dividingBy: spacing) : 0
+        return CGPoint(
+            x: (rawX * safeScale).rounded() / safeScale,
+            y: (rawY * safeScale).rounded() / safeScale
+        )
+    }
+
+    nonisolated static func snappedLineOrigins(
+        offset: CGFloat,
+        span: CGFloat,
+        spacing: CGFloat,
+        displayScale: CGFloat
+    ) -> [CGFloat] {
+        guard spacing.isFinite, span.isFinite, offset.isFinite, spacing > 0.5, span > 0 else {
+            return []
+        }
+        let safeDisplay = clampedScale(displayScale)
+        let rem = offset.truncatingRemainder(dividingBy: spacing)
+        var pos = rem < 0 ? rem + spacing : rem
+        var origins: [CGFloat] = []
+        origins.reserveCapacity(min(512, Int(ceil(span / spacing)) + 1))
+        var lastPx: Int?
+        while pos < span {
+            let px = Int(floor(pos * safeDisplay))
+            if px != lastPx {
+                origins.append(CGFloat(px) / safeDisplay)
+                lastPx = px
+            }
+            pos += spacing
+        }
+        return origins
+    }
+
+    nonisolated static func snappedStrokeCenters(
+        offset: CGFloat,
+        span: CGFloat,
+        spacing: CGFloat,
+        displayScale: CGFloat
+    ) -> [CGFloat] {
+        let safeDisplay = clampedScale(displayScale)
+        let halfPx = 0.5 / safeDisplay
+        return snappedLineOrigins(
+            offset: offset,
+            span: span,
+            spacing: spacing,
+            displayScale: safeDisplay
+        ).map { $0 + halfPx }
+    }
+}
+
+/// Renders seamless, pixel-snapped Dots / Grid / Ruled pattern tiles matching Tissue-Box v3.4.2.
+enum BoardPatternRenderer {
+    private nonisolated static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    nonisolated static func makePatternTile(
+        boardMode: BoardMode,
+        pattern: BoardPattern,
+        spacing: CGFloat,
+        isWarmPaper: Bool,
+        displayScale: CGFloat
+    ) -> (image: NSImage, snappedSpacing: CGFloat)? {
+        guard pattern != .none, boardMode != .transparent else { return nil }
+
+        let safeScale = BackgroundLineGeometry.clampedScale(displayScale)
+        let exactSpacing = BackgroundLineGeometry.snappedSpacing(spacing, displayScale: safeScale)
+        let targetPx = max(2, Int((exactSpacing * safeScale).rounded()))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetPx,
+            height: targetPx,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: targetPx, height: targetPx))
+        ctx.scaleBy(x: safeScale, y: safeScale)
+
+        let isDark = (boardMode == .blackboard)
+        let fgColor: CGColor
+        let gridColor: CGColor
+        if isDark {
+            fgColor = CGColor(srgbRed: 56.0 / 255.0, green: 56.0 / 255.0, blue: 58.0 / 255.0, alpha: 1.0)
+            gridColor = CGColor(srgbRed: 74.0 / 255.0, green: 74.0 / 255.0, blue: 78.0 / 255.0, alpha: 1.0)
+        } else if isWarmPaper {
+            fgColor = CGColor(srgbRed: 196.0 / 255.0, green: 184.0 / 255.0, blue: 164.0 / 255.0, alpha: 0.45)
+            gridColor = CGColor(srgbRed: 170.0 / 255.0, green: 156.0 / 255.0, blue: 132.0 / 255.0, alpha: 0.62)
+        } else {
+            fgColor = CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 0.20)
+            gridColor = CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 0.32)
+        }
+
+        let thickness = BackgroundLineGeometry.lineThickness(displayScale: safeScale)
+        let halfPx = 0.5 / safeScale
+
+        switch pattern {
+        case .none:
+            return nil
+        case .dots:
+            ctx.setFillColor(fgColor)
+            let r: CGFloat = 1.5
+            // Wrapped corner dots tile seamlessly across cell edges without clipping.
+            for cx in [CGFloat(0), exactSpacing] {
+                for cy in [CGFloat(0), exactSpacing] {
+                    ctx.fillEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+                }
+            }
+        case .ruled:
+            // Exact 1-physical-pixel horizontal band centered inside the tile so it never bleeds across row 0.
+            let rowPx = max(0, targetPx / 2)
+            let yPt = CGFloat(rowPx) / safeScale
+            ctx.setFillColor(fgColor)
+            ctx.fill(CGRect(x: 0, y: yPt, width: exactSpacing, height: thickness))
+        case .grid:
+            // Integer number of dash periods per cell so dashes repeat seamlessly at intersections.
+            let k = max(1, Int((exactSpacing / 9.0).rounded()))
+            let period = exactSpacing / CGFloat(k)
+            let dash = period / 3.0
+            let gap = dash * 2.0
+            ctx.setStrokeColor(gridColor)
+            ctx.setLineWidth(thickness)
+            ctx.setLineDash(phase: 0, lengths: [dash, gap])
+            ctx.move(to: CGPoint(x: halfPx, y: 0))
+            ctx.addLine(to: CGPoint(x: halfPx, y: exactSpacing))
+            ctx.move(to: CGPoint(x: 0, y: halfPx))
+            ctx.addLine(to: CGPoint(x: exactSpacing, y: halfPx))
+            ctx.strokePath()
+        }
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: exactSpacing, height: exactSpacing))
+        return (image: image, snappedSpacing: exactSpacing)
     }
 }
